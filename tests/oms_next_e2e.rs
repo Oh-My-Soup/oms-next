@@ -1,0 +1,690 @@
+//! End-to-end & unit integration tests for `oms-next` across lean default,
+//! custom picked module subsets, and full feature builds.
+
+#![forbid(unsafe_code)]
+
+use oms_next::config::{
+    resolve_workspace_policy, write_file_atomic_mode, ExecutionModeChoice, MemoryBackendChoice,
+    ObserverChoice, OmsNextConfig, ToolPackPreset,
+};
+use oms_next::modules::{
+    all_module_entries, compiled_module_features, format_enable_hint, normalize_feature_list,
+    resolve_module_features,
+};
+use oms_next::providers::{discover_provider_statuses, parse_model_target, ProviderKind};
+use oms_next::tools::all_tool_infos;
+use serde_json::Value;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "oms-next-e2e-{label}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn oms_next_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_oms-next"))
+}
+
+#[test]
+fn module_catalog_covers_all_24_opt_in_repos_and_resolves_aliases() {
+    let entries = all_module_entries();
+    assert_eq!(entries.len(), 24, "expected 9 providers + 10 tools + 5 other modules");
+
+    assert_eq!(resolve_module_features("anthropic").unwrap(), vec!["provider-anthropic"]);
+    assert_eq!(resolve_module_features("claude").unwrap(), vec!["provider-anthropic"]);
+    assert_eq!(resolve_module_features("gemini").unwrap(), vec!["provider-google"]);
+    assert_eq!(resolve_module_features("grok").unwrap(), vec!["provider-xai"]);
+    assert_eq!(resolve_module_features("beads").unwrap(), vec!["tool-board"]);
+    assert_eq!(resolve_module_features("mnemopi").unwrap(), vec!["memory-mnemopi"]);
+    assert_eq!(resolve_module_features("acp").unwrap(), vec!["frontend-acp"]);
+    assert_eq!(resolve_module_features("all-providers").unwrap().len(), 9);
+    assert_eq!(resolve_module_features("all-tools").unwrap().len(), 10);
+    assert!(resolve_module_features("nonexistent-widget").is_err());
+
+    let normalized = normalize_feature_list(&[
+        "anthropic".to_owned(),
+        "provider-anthropic".to_owned(),
+        "files".to_owned(),
+        "tui".to_owned(),
+    ]);
+    assert_eq!(
+        normalized,
+        vec![
+            "frontend-tui".to_owned(),
+            "provider-anthropic".to_owned(),
+            "tool-files".to_owned()
+        ]
+    );
+
+    let hint = format_enable_hint("tool-board", Some("oms/tool-board"));
+    assert!(hint.contains("oms-next module enable tool-board"));
+    assert!(hint.contains("oms/tool-board"));
+}
+
+#[test]
+fn parse_model_target_handles_efforts_ollama_tags_and_openrouter_slugs() {
+    assert_eq!(
+        parse_model_target("anthropic/claude-sonnet-4-6:high"),
+        (Some(ProviderKind::Anthropic), "claude-sonnet-4-6".to_owned(), Some("high".to_owned()))
+    );
+    // Ollama `:32b` tag must NOT be stripped as an effort level
+    assert_eq!(
+        parse_model_target("ollama/qwen3:32b"),
+        (Some(ProviderKind::Ollama), "qwen3:32b".to_owned(), None)
+    );
+    assert_eq!(
+        parse_model_target("ollama/qwen3:32b:low"),
+        (Some(ProviderKind::Ollama), "qwen3:32b".to_owned(), Some("low".to_owned()))
+    );
+    // OpenRouter multi-segment slugs preserve vendor/model
+    assert_eq!(
+        parse_model_target("openrouter/anthropic/claude-sonnet-4:medium"),
+        (
+            Some(ProviderKind::OpenRouter),
+            "anthropic/claude-sonnet-4".to_owned(),
+            Some("medium".to_owned())
+        )
+    );
+    // Bedrock `:0` version suffix preserved
+    assert_eq!(
+        parse_model_target("bedrock/us.anthropic.claude-sonnet-4-20250514-v1:0"),
+        (
+            Some(ProviderKind::Bedrock),
+            "us.anthropic.claude-sonnet-4-20250514-v1:0".to_owned(),
+            None
+        )
+    );
+    assert_eq!(
+        parse_model_target("gpt-5.4:xhigh"),
+        (None, "gpt-5.4".to_owned(), Some("xhigh".to_owned()))
+    );
+}
+
+#[test]
+fn config_saves_atomically_0600_refuses_symlinks_and_protects_workspace() {
+    let dir = temp_dir("cfg");
+    let cfg_path = dir.join("config.toml");
+
+    let cfg = OmsNextConfig {
+        enabled_modules: vec![
+            "frontend-tui".to_owned(),
+            "provider-anthropic".to_owned(),
+            "tool-files".to_owned(),
+        ],
+        default_provider: Some("anthropic".to_owned()),
+        default_model: Some("claude-sonnet-4-6".to_owned()),
+        memory: MemoryBackendChoice::Local,
+        observer: ObserverChoice::Off,
+        mode: ExecutionModeChoice::Plan,
+        theme: "amethyst".to_owned(),
+        composer_shape: "band".to_owned(),
+        ..OmsNextConfig::default()
+    };
+
+    cfg.save_to_path(&cfg_path).expect("save config");
+    let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let loaded = OmsNextConfig::load_from_path(&cfg_path).expect("load config");
+    assert_eq!(loaded, cfg);
+
+    // Symlink refusal
+    let victim = dir.join("victim.txt");
+    fs::write(&victim, b"untouched").unwrap();
+    let sym = dir.join("symlink.toml");
+    std::os::unix::fs::symlink(&victim, &sym).unwrap();
+    assert!(write_file_atomic_mode(&sym, b"overwrite", 0o600).is_err());
+    assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+
+    // Explicit data-dir inside workspace fails closed
+    let ws = dir.join("proj");
+    let data_inside = ws.join("data");
+    fs::create_dir_all(&data_inside).unwrap();
+    assert!(resolve_workspace_policy(&ws, &data_inside, true).is_err());
+
+    let data_outside = dir.join("data");
+    fs::create_dir_all(&data_outside).unwrap();
+    let (_, expose) = resolve_workspace_policy(&ws, &data_outside, true).expect("external data dir");
+    assert!(expose);
+
+    assert_eq!(ToolPackPreset::parse("files,board"), ToolPackPreset::Custom(vec!["files".to_owned(), "board".to_owned()]));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_doctor_init_module_toggle_providers_tools_and_memory_json_roundtrip() {
+    let dir = temp_dir("cli-roundtrip");
+    let cfg_path = dir.join("oms-next.toml");
+    let data_dir = dir.join("data");
+    let ws_dir = dir.join("workspace");
+    fs::create_dir_all(&ws_dir).unwrap();
+
+    // 1. `oms-next init --yes --modules tui,anthropic,files,mnemopi`
+    let init_out = Command::new(oms_next_bin())
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "init",
+            "--yes",
+            "--modules",
+            "tui,anthropic,files,mnemopi",
+            "--provider",
+            "anthropic",
+            "--model",
+            "claude-sonnet-4-6",
+            "--theme",
+            "amethyst",
+            "--shape",
+            "band",
+        ])
+        .output()
+        .expect("run init");
+    assert!(
+        init_out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let saved = OmsNextConfig::load_from_path(&cfg_path).unwrap();
+    assert_eq!(
+        saved.enabled_modules,
+        vec![
+            "frontend-tui".to_owned(),
+            "memory-mnemopi".to_owned(),
+            "provider-anthropic".to_owned(),
+            "tool-files".to_owned()
+        ]
+    );
+    assert_eq!(saved.default_provider.as_deref(), Some("anthropic"));
+    assert_eq!(saved.theme, "amethyst");
+
+    // 2. `oms-next module enable board` and `disable mnemopi`
+    let en_out = Command::new(oms_next_bin())
+        .args([
+            "--json",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "module",
+            "enable",
+            "board",
+        ])
+        .output()
+        .expect("module enable");
+    assert!(en_out.status.success());
+    let dis_out = Command::new(oms_next_bin())
+        .args([
+            "--json",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "module",
+            "disable",
+            "mnemopi",
+        ])
+        .output()
+        .expect("module disable");
+    assert!(dis_out.status.success());
+    let updated = OmsNextConfig::load_from_path(&cfg_path).unwrap();
+    assert!(updated.enabled_modules.contains(&"tool-board".to_owned()));
+    assert!(!updated.enabled_modules.contains(&"memory-mnemopi".to_owned()));
+
+    // 3. `oms-next doctor --json`
+    let doc_out = Command::new(oms_next_bin())
+        .args([
+            "--json",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "doctor",
+            "--workspace",
+            ws_dir.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run doctor");
+    assert!(
+        doc_out.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
+    let doc_json: Value = serde_json::from_slice(&doc_out.stdout).expect("doctor json");
+    assert_eq!(doc_json["verus"]["total_proofs"], 1312);
+    assert_eq!(doc_json["verus"]["kernels"].as_array().unwrap().len(), 8);
+    assert_eq!(doc_json["providers"].as_array().unwrap().len(), 9);
+    assert_eq!(doc_json["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(
+        doc_json["modules"]["compiled_features"].as_array().unwrap().len(),
+        compiled_module_features().len()
+    );
+
+    // 4. `oms-next providers --json`, `tools --json`, `memory status --json`
+    let prov_out = Command::new(oms_next_bin())
+        .args(["--json", "--config", cfg_path.to_str().unwrap(), "providers"])
+        .output()
+        .expect("providers");
+    assert!(prov_out.status.success());
+    let prov_json: Value = serde_json::from_slice(&prov_out.stdout).unwrap();
+    assert_eq!(
+        prov_json["providers"].as_array().unwrap().len(),
+        discover_provider_statuses(None).len()
+    );
+
+    let tools_out = Command::new(oms_next_bin())
+        .args(["--json", "tools"])
+        .output()
+        .expect("tools");
+    assert!(tools_out.status.success());
+    let tools_json: Value = serde_json::from_slice(&tools_out.stdout).unwrap();
+    assert_eq!(
+        tools_json["tools"].as_array().unwrap().len(),
+        all_tool_infos().len()
+    );
+
+    let mem_out = Command::new(oms_next_bin())
+        .args([
+            "--json",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "memory",
+            "status",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("memory status");
+    assert!(
+        mem_out.status.success(),
+        "memory status failed: {}",
+        String::from_utf8_lossy(&mem_out.stderr)
+    );
+    let mem_json: Value = serde_json::from_slice(&mem_out.stdout).unwrap();
+    assert!(mem_json["backend"].is_string());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "tool-board")]
+#[test]
+fn cli_beads_dag_lifecycle_add_dep_ready_claim_close() {
+    let dir = temp_dir("beads");
+    let ws = dir.join("proj");
+    fs::create_dir_all(&ws).unwrap();
+
+    // Add bead A (blocker) and bead B (child)
+    let add_a = Command::new(oms_next_bin())
+        .args([
+            "--json",
+            "beads",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "add",
+            "Build verified core",
+            "--priority",
+            "1",
+            "--actor",
+            "alice",
+        ])
+        .output()
+        .expect("add bead A");
+    assert!(add_a.status.success(), "{}", String::from_utf8_lossy(&add_a.stderr));
+    let a_json: Value = serde_json::from_slice(&add_a.stdout).unwrap();
+    let id_a = a_json["id"].as_str().unwrap().to_owned();
+
+    let add_b = Command::new(oms_next_bin())
+        .args([
+            "--json",
+            "beads",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "add",
+            "Publish release",
+            "--priority",
+            "2",
+            "--actor",
+            "alice",
+        ])
+        .output()
+        .expect("add bead B");
+    assert!(add_b.status.success());
+    let b_json: Value = serde_json::from_slice(&add_b.stdout).unwrap();
+    let id_b = b_json["id"].as_str().unwrap().to_owned();
+
+    // B depends on A
+    let dep = Command::new(oms_next_bin())
+        .args([
+            "--json",
+            "beads",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "dep",
+            &id_b,
+            &id_a,
+        ])
+        .output()
+        .expect("dep");
+    assert!(dep.status.success(), "{}", String::from_utf8_lossy(&dep.stderr));
+
+    // Only A should be in ready frontier!
+    let ready1 = Command::new(oms_next_bin())
+        .args(["--json", "beads", "--workspace", ws.to_str().unwrap(), "ready"])
+        .output()
+        .expect("ready1");
+    assert!(ready1.status.success());
+    let r1: Value = serde_json::from_slice(&ready1.stdout).unwrap();
+    let ready_ids: Vec<&str> = r1
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ready_ids, vec![id_a.as_str()]);
+
+    // Claim & close A -> B automatically becomes ready!
+    let claim_a = Command::new(oms_next_bin())
+        .args([
+            "--json",
+            "beads",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "claim",
+            &id_a,
+            "--actor",
+            "alice",
+        ])
+        .output()
+        .expect("claim A");
+    assert!(claim_a.status.success());
+
+    let close_a = Command::new(oms_next_bin())
+        .args([
+            "--json",
+            "beads",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "close",
+            &id_a,
+            "--reason",
+            "verified with 1,312 Verus proofs",
+        ])
+        .output()
+        .expect("close A");
+    assert!(close_a.status.success());
+
+    let ready2 = Command::new(oms_next_bin())
+        .args(["--json", "beads", "--workspace", ws.to_str().unwrap(), "ready"])
+        .output()
+        .expect("ready2");
+    assert!(ready2.status.success());
+    let r2: Value = serde_json::from_slice(&ready2.stdout).unwrap();
+    let ready_ids_after: Vec<&str> = r2
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ready_ids_after, vec![id_b.as_str()]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(feature = "tool-board"))]
+#[test]
+fn cli_beads_prints_clean_enable_hint_in_lean_build() {
+    let dir = temp_dir("beads-lean");
+    let out = Command::new(oms_next_bin())
+        .args(["beads", "--workspace", dir.to_str().unwrap(), "list"])
+        .output()
+        .expect("beads lean");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("oms-next module enable tool-board"),
+        "expected clean enable hint, got: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "frontend-tui")]
+#[test]
+fn cli_tui_offline_renders_oh_my_soup_chrome_in_real_pty_and_exits_cleanly() {
+    let dir = temp_dir("tui-pty");
+    let cfg_path = dir.join("config.toml");
+    let data_dir = dir.join("data");
+    let ws = dir.join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    // Drive a real 120x36 PTY using python3 pty to confirm 1:1 visual chrome + clean Ctrl+C exit
+    let py_script = r#"
+import fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time
+
+bin_path, cfg_path, data_dir, ws = sys.argv[1:5]
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
+env = os.environ.copy()
+env["TERM"] = "xterm-256color"
+env["COLORTERM"] = "truecolor"
+proc = subprocess.Popen(
+    [bin_path, "--config", cfg_path, "tui", "--offline", "--workspace", ws, "--data-dir", data_dir],
+    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+)
+os.close(slave)
+buf = bytearray()
+sent_quit = False
+deadline = time.time() + 10.0
+while time.time() < deadline:
+    r, _, _ = select.select([master], [], [], 0.1)
+    if r:
+        try:
+            chunk = os.read(master, 8192)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        except OSError:
+            break
+    if (not sent_quit) and (b"v0.2.0" in buf or b"offline" in buf):
+        time.sleep(0.15)
+        os.write(master, b"\x03")
+        sent_quit = True
+    if proc.poll() is not None:
+        break
+if proc.poll() is None:
+    os.write(master, b"\x03")
+    proc.wait(timeout=5)
+os.close(master)
+sys.stdout.buffer.write(buf)
+sys.exit(proc.returncode or 0)
+"#;
+
+    let out = Command::new("python3")
+        .args([
+            "-c",
+            py_script,
+            oms_next_bin().to_str().unwrap(),
+            cfg_path.to_str().unwrap(),
+            data_dir.to_str().unwrap(),
+            ws.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run pty script");
+    assert!(
+        out.status.success(),
+        "PTY TUI failed (rc={:?}): {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let raw = String::from_utf8_lossy(&out.stdout);
+    assert!(raw.contains("v0.2.0"), "expected welcome version in PTY frame");
+    assert!(raw.contains("offline"), "expected offline indicator in PTY frame");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "frontend-acp")]
+#[test]
+fn cli_acp_stdio_initialize_handshake_responds_with_valid_jsonrpc() {
+    use std::io::Write;
+    let dir = temp_dir("acp-stdio");
+    let ws = dir.join("workspace");
+    let data_dir = dir.join("data");
+    fs::create_dir_all(&ws).unwrap();
+
+    let mut child = Command::new(oms_next_bin())
+        .args([
+            "acp",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn oms-next acp");
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let init_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {}
+            }
+        });
+        writeln!(stdin, "{init_req}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    let output = child.wait_with_output().expect("wait acp");
+    assert!(
+        output.status.success(),
+        "acp failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout.lines().next().expect("expected JSON-RPC response line");
+    let resp: Value = serde_json::from_str(line).expect("valid JSON-RPC response");
+    assert_eq!(resp["jsonrpc"], "2.0");
+    assert_eq!(resp["id"], 1);
+    assert!(resp["result"]["agentInfo"]["name"].is_string());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(feature = "provider-openai", feature = "tool-files"))]
+#[tokio::test]
+async fn cli_run_executes_confined_file_read_against_local_mock_chat_completions_server() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let dir = temp_dir("run-mock");
+    let ws = dir.join("workspace");
+    let data_dir = dir.join("data");
+    let cfg_path = dir.join("config.toml");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("secret_greeting.txt"), "OMS-NEXT-MODULAR-OK-777\n").unwrap();
+
+    // Minimal local HTTP/1.1 mock OpenAI Chat Completions SSE server:
+    // Turn 1: asks to call `read_file` on workspace/secret_greeting.txt
+    // Turn 2: echoes back the read content
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        for turn in 0..2 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 65536];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = if turn == 0 {
+                concat!(
+                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_rf_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"root_handle\\\":\\\"workspace\\\",\\\"path\\\":\\\"secret_greeting.txt\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8,\"total_tokens\":18}}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .to_owned()
+            } else {
+                assert!(
+                    req.contains("OMS-NEXT-MODULAR-OK-777"),
+                    "Turn 2 request should contain file tool output: {req}"
+                );
+                concat!(
+                    "data: {\"id\":\"chatcmpl-2\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Read verified: OMS-NEXT-MODULAR-OK-777\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"chatcmpl-2\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":12,\"total_tokens\":32}}\n\n",
+                    "data: [DONE]\n\n"
+                )
+                .to_owned()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.shutdown().await.unwrap();
+        }
+    });
+
+    let endpoint = format!("http://{addr}/v1/chat/completions");
+    let bin = oms_next_bin();
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .env("OPENAI_API_KEY", "sk-test-local-mock-key-99999")
+            .args([
+                "--json",
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "run",
+                "Read secret_greeting.txt from the workspace",
+                "--workspace",
+                ws.to_str().unwrap(),
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+                "--provider",
+                "openai",
+                "--model",
+                "mock-model",
+                "--endpoint",
+                &endpoint,
+                "--tools",
+                "files",
+                "--memory",
+                "local",
+                "--observer",
+                "off",
+                "--auto-approve",
+            ])
+            .output()
+            .expect("run oms-next run")
+    })
+    .await
+    .unwrap();
+
+    server_task.await.unwrap();
+    assert!(
+        out.status.success(),
+        "oms-next run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).expect("run json output");
+    assert_eq!(json["final_text"], "Read verified: OMS-NEXT-MODULAR-OK-777");
+    assert_eq!(json["steps_executed"], 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}

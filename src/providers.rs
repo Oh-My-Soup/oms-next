@@ -1,0 +1,2611 @@
+//! Modular Slot 1 provider discovery, model target parsing, and brokered provider
+//! construction for lean-by-default `oms-next`.
+//!
+//! # Security Invariants
+//! - `#![forbid(unsafe_code)]`
+//! - Every optional provider crate (`oms-provider-*`) is strictly `#[cfg(feature = "...")]`-gated.
+//! - All provider credentials flow strictly through [`ScopedHttpCredentialBroker`] (or
+//!   `ScopedAwsCredentialBroker` for AWS Bedrock SigV4) with `RedirectPolicy::DenyAll`
+//!   and [`StreamingLiteralRedactor`] scrubbing. Raw keys are NEVER echoed in errors or `Debug`.
+
+#![forbid(unsafe_code)]
+
+use crate::config::{OmsNextConfig, OmsResult};
+use crate::modules;
+use oms_contracts::SessionId;
+use oms_sdk::Provider;
+use oms_security_runtime::{LiveEpochFence, StreamingLiteralRedactor};
+use oms_storage_sqlite::SqliteSessionStore;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[cfg(any(
+    feature = "provider-openai",
+    feature = "provider-anthropic",
+    feature = "provider-google",
+    feature = "provider-bedrock",
+    feature = "provider-ollama",
+    feature = "provider-azure",
+    feature = "provider-vertex",
+    feature = "provider-openrouter",
+    feature = "provider-xai",
+))]
+use oms_contracts::{InjectionReceipt, ProviderAccountAffinity, RedirectPolicy, SecretHandleId};
+#[cfg(any(
+    feature = "provider-openai",
+    feature = "provider-anthropic",
+    feature = "provider-google",
+    feature = "provider-bedrock",
+    feature = "provider-ollama",
+    feature = "provider-azure",
+    feature = "provider-vertex",
+    feature = "provider-openrouter",
+    feature = "provider-xai",
+))]
+use oms_sdk::HttpCredentialBroker;
+#[cfg(any(
+    feature = "provider-openai",
+    feature = "provider-anthropic",
+    feature = "provider-google",
+    feature = "provider-bedrock",
+    feature = "provider-ollama",
+    feature = "provider-azure",
+    feature = "provider-vertex",
+    feature = "provider-openrouter",
+    feature = "provider-xai",
+))]
+use oms_security_runtime::{
+    canonical_origin, BrokerSecretEntry, ProtectedSecret, ScopedHttpCredentialBroker,
+    DEFAULT_MAX_PATTERN_BYTES,
+};
+#[cfg(any(
+    feature = "provider-openai",
+    feature = "provider-anthropic",
+    feature = "provider-google",
+    feature = "provider-bedrock",
+    feature = "provider-ollama",
+    feature = "provider-azure",
+    feature = "provider-vertex",
+    feature = "provider-openrouter",
+    feature = "provider-xai",
+))]
+use url::Url;
+
+/// Live callback invoked with redacted thinking/reasoning deltas emitted by providers.
+pub type ThinkingDeltaHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Supported opt-in LLM provider modules in `oms-next`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    OpenAi,
+    Anthropic,
+    Google,
+    Bedrock,
+    Ollama,
+    Azure,
+    Vertex,
+    OpenRouter,
+    Xai,
+}
+
+impl ProviderKind {
+    /// Complete ordered list of all 9 opt-in provider kinds.
+    pub const ALL: [Self; 9] = [
+        Self::OpenAi,
+        Self::Anthropic,
+        Self::Google,
+        Self::Bedrock,
+        Self::Ollama,
+        Self::Azure,
+        Self::Vertex,
+        Self::OpenRouter,
+        Self::Xai,
+    ];
+
+    /// Parse a provider identifier or common alias (case-insensitive).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "openai" | "openai-compat" | "openai-responses" | "openai-completions"
+            | "oms-catalog" => Some(Self::OpenAi),
+            "anthropic" | "claude" => Some(Self::Anthropic),
+            "google" | "gemini" | "google-gemini" => Some(Self::Google),
+            "bedrock" | "aws" | "aws-bedrock" => Some(Self::Bedrock),
+            "ollama" => Some(Self::Ollama),
+            "azure" | "azure-openai" => Some(Self::Azure),
+            "vertex" | "google-vertex" => Some(Self::Vertex),
+            "openrouter" => Some(Self::OpenRouter),
+            "xai" | "grok" => Some(Self::Xai),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase provider identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Google => "google",
+            Self::Bedrock => "bedrock",
+            Self::Ollama => "ollama",
+            Self::Azure => "azure",
+            Self::Vertex => "vertex",
+            Self::OpenRouter => "openrouter",
+            Self::Xai => "xai",
+        }
+    }
+
+    /// Cargo feature flag enabling this provider module in `oms-next/Cargo.toml`.
+    pub const fn feature_name(self) -> &'static str {
+        match self {
+            Self::OpenAi => "provider-openai",
+            Self::Anthropic => "provider-anthropic",
+            Self::Google => "provider-google",
+            Self::Bedrock => "provider-bedrock",
+            Self::Ollama => "provider-ollama",
+            Self::Azure => "provider-azure",
+            Self::Vertex => "provider-vertex",
+            Self::OpenRouter => "provider-openrouter",
+            Self::Xai => "provider-xai",
+        }
+    }
+
+    /// Whether this provider crate is compiled into the currently running binary.
+    pub const fn is_compiled(self) -> bool {
+        match self {
+            Self::OpenAi => cfg!(feature = "provider-openai"),
+            Self::Anthropic => cfg!(feature = "provider-anthropic"),
+            Self::Google => cfg!(feature = "provider-google"),
+            Self::Bedrock => cfg!(feature = "provider-bedrock"),
+            Self::Ollama => cfg!(feature = "provider-ollama"),
+            Self::Azure => cfg!(feature = "provider-azure"),
+            Self::Vertex => cfg!(feature = "provider-vertex"),
+            Self::OpenRouter => cfg!(feature = "provider-openrouter"),
+            Self::Xai => cfg!(feature = "provider-xai"),
+        }
+    }
+
+    /// Modern default model identifier for this provider.
+    pub const fn default_model(self) -> &'static str {
+        match self {
+            Self::OpenAi => "gpt-5.4",
+            Self::Anthropic => "claude-sonnet-4-6",
+            Self::Google => "gemini-2.5-pro",
+            Self::Bedrock => "us.anthropic.claude-sonnet-4-20250514-v1:0",
+            Self::Ollama => "qwen3:32b",
+            Self::Azure => "gpt-5.4",
+            Self::Vertex => "gemini-2.5-pro",
+            Self::OpenRouter => "anthropic/claude-sonnet-4",
+            Self::Xai => "grok-4",
+        }
+    }
+
+    /// Default nominal context window in tokens for display telemetry.
+    pub const fn default_context_window(self) -> u64 {
+        match self {
+            Self::OpenAi => 256_000,
+            Self::Anthropic => 200_000,
+            Self::Google => 1_000_000,
+            Self::Bedrock => 200_000,
+            Self::Ollama => 128_000,
+            Self::Azure => 256_000,
+            Self::Vertex => 1_000_000,
+            Self::OpenRouter => 200_000,
+            Self::Xai => 256_000,
+        }
+    }
+
+    /// Environment variable / catalog hints surfaced in diagnostics and error messages.
+    pub const fn env_var_hints(self) -> &'static [&'static str] {
+        match self {
+            Self::OpenAi => &["OPENAI_API_KEY", "OPENAI_BASE_URL", "~/.oms/agent/models.yml"],
+            Self::Anthropic => &["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_BASE_URL"],
+            Self::Google => &["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_OAUTH_ACCESS_TOKEN"],
+            Self::Bedrock => &[
+                "AWS_BEARER_TOKEN_BEDROCK",
+                "AWS_ACCESS_KEY_ID",
+                "AWS_SECRET_ACCESS_KEY",
+                "AWS_REGION",
+            ],
+            Self::Ollama => &["OLLAMA_HOST", "OLLAMA_BASE_URL", "OLLAMA_API_KEY"],
+            Self::Azure => &[
+                "AZURE_OPENAI_API_KEY",
+                "AZURE_OPENAI_ENTRA_TOKEN",
+                "AZURE_OPENAI_ENDPOINT",
+                "AZURE_OPENAI_RESOURCE_NAME",
+            ],
+            Self::Vertex => &[
+                "GOOGLE_CLOUD_PROJECT",
+                "GOOGLE_CLOUD_LOCATION",
+                "VERTEX_ACCESS_TOKEN",
+                "GOOGLE_OAUTH_ACCESS_TOKEN",
+            ],
+            Self::OpenRouter => &["OPENROUTER_API_KEY"],
+            Self::Xai => &["XAI_API_KEY", "XAI_BASE_URL", "XAI_REGION"],
+        }
+    }
+}
+
+/// Compile-time and runtime credential discovery status for one provider.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderStatus {
+    pub kind: ProviderKind,
+    pub compiled: bool,
+    pub configured: bool,
+    pub source: String,
+    pub default_model: String,
+    pub env_hints: Vec<String>,
+}
+
+/// Secret-free resolved provider specification ready for display or [`build_provider`].
+#[derive(Debug, Clone, Serialize)]
+pub struct ResolvedProviderSpec {
+    pub kind: ProviderKind,
+    pub provider_id: String,
+    pub model_id: String,
+    pub display_name: String,
+    pub endpoint_url: String,
+    pub thinking_effort: String,
+    pub context_window_tokens: u64,
+    pub source: String,
+    pub from_oms_catalog: bool,
+}
+
+/// Instantiated Slot 1 [`Provider`] paired with its [`ResolvedProviderSpec`] and
+/// [`StreamingLiteralRedactor`] bound to any active credentials.
+pub struct BuiltProvider {
+    pub spec: ResolvedProviderSpec,
+    pub provider: Arc<dyn Provider>,
+    pub redactor: StreamingLiteralRedactor,
+}
+
+impl fmt::Debug for BuiltProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BuiltProvider")
+            .field("spec", &self.spec)
+            .field("provider_id", &self.provider.provider_id())
+            .field("redactor", &self.redactor)
+            .finish()
+    }
+}
+
+const VALID_EFFORT_SUFFIXES: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+fn is_valid_effort_token(token: &str) -> bool {
+    let lower = token.trim().to_ascii_lowercase();
+    VALID_EFFORT_SUFFIXES.contains(&lower.as_str())
+}
+
+/// Parse a target string of the form `[provider/]model[:effort]`.
+///
+/// Only strips a trailing `:effort` suffix when the suffix matches
+/// `off|minimal|low|medium|high|xhigh|max`, preserving model tags like `ollama/qwen3:32b`
+/// and Bedrock inference IDs like `us.anthropic.claude-sonnet-4-20250514-v1:0`.
+pub fn parse_model_target(raw: &str) -> (Option<ProviderKind>, String, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, String::new(), None);
+    }
+
+    let (without_effort, effort) = match trimmed.rsplit_once(':') {
+        Some((head, tail)) if !head.is_empty() && is_valid_effort_token(tail) => {
+            (head, Some(tail.trim().to_ascii_lowercase()))
+        }
+        _ => (trimmed, None),
+    };
+
+    if let Some((prefix, rest)) = without_effort.split_once('/') {
+        if !rest.trim().is_empty() {
+            if let Some(kind) = ProviderKind::parse(prefix) {
+                return (Some(kind), rest.trim().to_owned(), effort);
+            }
+        }
+    }
+
+    (None, without_effort.trim().to_owned(), effort)
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn resolve_oms_agent_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p.to_path_buf());
+    }
+    if let Some(env_dir) = non_empty_env("OMS_AGENT_DIR") {
+        return Some(PathBuf::from(env_dir));
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".oms").join("agent"))
+}
+
+fn oms_catalog_models_file(agent_dir: Option<&Path>) -> Option<PathBuf> {
+    let dir = resolve_oms_agent_dir(agent_dir)?;
+    let models_path = dir.join("models.yml");
+    models_path.is_file().then_some(models_path)
+}
+
+/// Discover compile-time feature presence and runtime credential/catalog configuration
+/// for all 9 `ProviderKind`s without ever exposing secret values.
+pub fn discover_provider_statuses(oms_agent_dir: Option<&Path>) -> Vec<ProviderStatus> {
+    let resolved_agent_dir = resolve_oms_agent_dir(oms_agent_dir);
+    let catalog_exists = resolved_agent_dir
+        .as_deref()
+        .map(|d| d.join("models.yml").is_file())
+        .unwrap_or(false);
+
+    ProviderKind::ALL
+        .into_iter()
+        .map(|kind| {
+            let (configured, source, default_model) = match kind {
+                ProviderKind::OpenAi => {
+                    let base_model = kind.default_model().to_owned();
+                    if catalog_exists {
+                        #[cfg(feature = "provider-openai")]
+                        {
+                            if let Some(dir) = resolved_agent_dir.as_deref() {
+                                match oms_provider_openai::load_live_model_from_agent_dir(
+                                    dir, None, None,
+                                ) {
+                                    Ok(loaded) => (
+                                        true,
+                                        format!(
+                                            "~/.oms/agent/models.yml ({}/{})",
+                                            loaded.profile.provider_id, loaded.profile.model_id
+                                        ),
+                                        loaded.profile.model_id,
+                                    ),
+                                    Err(_) if non_empty_env("OPENAI_API_KEY").is_some() => (
+                                        true,
+                                        "env:OPENAI_API_KEY".to_owned(),
+                                        base_model,
+                                    ),
+                                    Err(_) => (
+                                        true,
+                                        "~/.oms/agent/models.yml (catalog detected)".to_owned(),
+                                        base_model,
+                                    ),
+                                }
+                            } else {
+                                (false, "not configured".to_owned(), base_model)
+                            }
+                        }
+                        #[cfg(not(feature = "provider-openai"))]
+                        {
+                            (
+                                true,
+                                "~/.oms/agent/models.yml (catalog detected; enable provider-openai)"
+                                    .to_owned(),
+                                base_model,
+                            )
+                        }
+                    } else if non_empty_env("OPENAI_API_KEY").is_some() {
+                        (true, "env:OPENAI_API_KEY".to_owned(), base_model)
+                    } else {
+                        (false, "not configured".to_owned(), base_model)
+                    }
+                }
+                ProviderKind::Anthropic => {
+                    let base_model = kind.default_model().to_owned();
+                    if non_empty_env("ANTHROPIC_API_KEY").is_some() {
+                        (true, "env:ANTHROPIC_API_KEY".to_owned(), base_model)
+                    } else if non_empty_env("ANTHROPIC_OAUTH_TOKEN").is_some() {
+                        (true, "env:ANTHROPIC_OAUTH_TOKEN".to_owned(), base_model)
+                    } else {
+                        (false, "not configured".to_owned(), base_model)
+                    }
+                }
+                ProviderKind::Google => {
+                    let base_model = kind.default_model().to_owned();
+                    if non_empty_env("GEMINI_API_KEY").is_some() {
+                        (true, "env:GEMINI_API_KEY".to_owned(), base_model)
+                    } else if non_empty_env("GOOGLE_API_KEY").is_some() {
+                        (true, "env:GOOGLE_API_KEY".to_owned(), base_model)
+                    } else if non_empty_env("GOOGLE_OAUTH_ACCESS_TOKEN").is_some() {
+                        (true, "env:GOOGLE_OAUTH_ACCESS_TOKEN".to_owned(), base_model)
+                    } else {
+                        (false, "not configured".to_owned(), base_model)
+                    }
+                }
+                ProviderKind::Bedrock => {
+                    let base_model = kind.default_model().to_owned();
+                    if non_empty_env("AWS_BEARER_TOKEN_BEDROCK").is_some() {
+                        (true, "env:AWS_BEARER_TOKEN_BEDROCK".to_owned(), base_model)
+                    } else if non_empty_env("AWS_ACCESS_KEY_ID").is_some()
+                        && non_empty_env("AWS_SECRET_ACCESS_KEY").is_some()
+                    {
+                        (
+                            true,
+                            "env:AWS_ACCESS_KEY_ID+AWS_SECRET_ACCESS_KEY".to_owned(),
+                            base_model,
+                        )
+                    } else {
+                        (false, "not configured".to_owned(), base_model)
+                    }
+                }
+                ProviderKind::Ollama => {
+                    let base_model = kind.default_model().to_owned();
+                    if non_empty_env("OLLAMA_HOST").is_some() {
+                        (true, "env:OLLAMA_HOST".to_owned(), base_model)
+                    } else if non_empty_env("OLLAMA_BASE_URL").is_some() {
+                        (true, "env:OLLAMA_BASE_URL".to_owned(), base_model)
+                    } else if non_empty_env("OLLAMA_API_KEY").is_some() {
+                        (true, "env:OLLAMA_API_KEY".to_owned(), base_model)
+                    } else {
+                        (
+                            false,
+                            "local default http://127.0.0.1:11434".to_owned(),
+                            base_model,
+                        )
+                    }
+                }
+                ProviderKind::Azure => {
+                    let base_model = kind.default_model().to_owned();
+                    let has_auth = non_empty_env("AZURE_OPENAI_API_KEY").is_some()
+                        || non_empty_env("AZURE_OPENAI_ENTRA_TOKEN").is_some();
+                    let has_target = non_empty_env("AZURE_OPENAI_ENDPOINT").is_some()
+                        || non_empty_env("AZURE_OPENAI_BASE_URL").is_some()
+                        || non_empty_env("AZURE_OPENAI_RESOURCE_NAME").is_some();
+                    if has_auth && has_target {
+                        let auth_src = if non_empty_env("AZURE_OPENAI_API_KEY").is_some() {
+                            "AZURE_OPENAI_API_KEY"
+                        } else {
+                            "AZURE_OPENAI_ENTRA_TOKEN"
+                        };
+                        (true, format!("env:{auth_src}"), base_model)
+                    } else {
+                        (false, "not configured".to_owned(), base_model)
+                    }
+                }
+                ProviderKind::Vertex => {
+                    let base_model = kind.default_model().to_owned();
+                    let has_project = non_empty_env("GOOGLE_CLOUD_PROJECT").is_some();
+                    let has_token = non_empty_env("VERTEX_ACCESS_TOKEN").is_some()
+                        || non_empty_env("GOOGLE_OAUTH_ACCESS_TOKEN").is_some();
+                    if has_project && has_token {
+                        let tok_src = if non_empty_env("VERTEX_ACCESS_TOKEN").is_some() {
+                            "VERTEX_ACCESS_TOKEN"
+                        } else {
+                            "GOOGLE_OAUTH_ACCESS_TOKEN"
+                        };
+                        (
+                            true,
+                            format!("env:GOOGLE_CLOUD_PROJECT+{tok_src}"),
+                            base_model,
+                        )
+                    } else {
+                        (false, "not configured".to_owned(), base_model)
+                    }
+                }
+                ProviderKind::OpenRouter => {
+                    let base_model = kind.default_model().to_owned();
+                    if non_empty_env("OPENROUTER_API_KEY").is_some() {
+                        (true, "env:OPENROUTER_API_KEY".to_owned(), base_model)
+                    } else {
+                        (false, "not configured".to_owned(), base_model)
+                    }
+                }
+                ProviderKind::Xai => {
+                    let base_model = kind.default_model().to_owned();
+                    if non_empty_env("XAI_API_KEY").is_some() {
+                        (true, "env:XAI_API_KEY".to_owned(), base_model)
+                    } else {
+                        (false, "not configured".to_owned(), base_model)
+                    }
+                }
+            };
+
+            ProviderStatus {
+                kind,
+                compiled: kind.is_compiled(),
+                configured,
+                source,
+                default_model,
+                env_hints: kind
+                    .env_var_hints()
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+fn default_endpoint_for_provider(kind: ProviderKind, model_id: &str) -> String {
+    match kind {
+        ProviderKind::OpenAi => {
+            if let Some(base) = non_empty_env("OPENAI_BASE_URL") {
+                normalize_openai_endpoint(&base)
+            } else {
+                "https://api.openai.com/v1/responses".to_owned()
+            }
+        }
+        ProviderKind::Anthropic => {
+            if let Some(base) = non_empty_env("ANTHROPIC_BASE_URL") {
+                normalize_anthropic_endpoint(&base)
+            } else {
+                "https://api.anthropic.com/v1/messages".to_owned()
+            }
+        }
+        ProviderKind::Google => non_empty_env("GEMINI_API_BASE_URL")
+            .or_else(|| non_empty_env("GOOGLE_GEMINI_BASE_URL"))
+            .unwrap_or_else(|| "https://generativelanguage.googleapis.com/v1beta".to_owned()),
+        ProviderKind::Bedrock => {
+            if let Some(base) = non_empty_env("AWS_BEDROCK_ENDPOINT")
+                .or_else(|| non_empty_env("BEDROCK_BASE_URL"))
+            {
+                base
+            } else {
+                let region = non_empty_env("AWS_REGION")
+                    .or_else(|| non_empty_env("AWS_DEFAULT_REGION"))
+                    .unwrap_or_else(|| "us-east-1".to_owned());
+                format!(
+                    "https://bedrock-runtime.{region}.amazonaws.com/model/{model_id}/converse-stream"
+                )
+            }
+        }
+        ProviderKind::Ollama => {
+            let base = non_empty_env("OLLAMA_HOST")
+                .or_else(|| non_empty_env("OLLAMA_BASE_URL"))
+                .unwrap_or_else(|| "http://127.0.0.1:11434".to_owned());
+            normalize_ollama_endpoint(&base)
+        }
+        ProviderKind::Azure => {
+            if let Some(ep) = non_empty_env("AZURE_OPENAI_ENDPOINT")
+                .or_else(|| non_empty_env("AZURE_OPENAI_BASE_URL"))
+            {
+                ep
+            } else if let Some(res) = non_empty_env("AZURE_OPENAI_RESOURCE_NAME") {
+                format!("https://{res}.openai.azure.com/openai/v1/responses")
+            } else {
+                "https://<resource>.openai.azure.com/openai/v1/responses".to_owned()
+            }
+        }
+        ProviderKind::Vertex => {
+            if let Some(ov) = non_empty_env("VERTEX_ENDPOINT_OVERRIDE") {
+                ov
+            } else {
+                let project = non_empty_env("GOOGLE_CLOUD_PROJECT")
+                    .unwrap_or_else(|| "<project>".to_owned());
+                let location = non_empty_env("GOOGLE_CLOUD_LOCATION")
+                    .unwrap_or_else(|| "global".to_owned());
+                let host = if location == "global" {
+                    "aiplatform.googleapis.com".to_owned()
+                } else if location == "us" || location == "eu" {
+                    format!("aiplatform.{location}.rep.googleapis.com")
+                } else {
+                    format!("{location}-aiplatform.googleapis.com")
+                };
+                format!(
+                    "https://{host}/v1/projects/{project}/locations/{location}/publishers/google/models/{model_id}:streamGenerateContent?alt=sse"
+                )
+            }
+        }
+        ProviderKind::OpenRouter => {
+            let base = non_empty_env("OPENROUTER_BASE_URL")
+                .unwrap_or_else(|| "https://openrouter.ai/api/v1/chat/completions".to_owned());
+            normalize_openrouter_endpoint(&base)
+        }
+        ProviderKind::Xai => {
+            if let Some(base) = non_empty_env("XAI_BASE_URL") {
+                normalize_xai_endpoint_str(&base)
+            } else {
+                let base = match non_empty_env("XAI_REGION")
+                    .as_deref()
+                    .map(str::to_ascii_lowercase)
+                    .as_deref()
+                {
+                    Some("us-east-1") => "https://us-east-1.api.x.ai/v1",
+                    Some("eu-west-1") => "https://eu-west-1.api.x.ai/v1",
+                    _ => "https://api.x.ai/v1",
+                };
+                format!("{base}/chat/completions")
+            }
+        }
+    }
+}
+
+fn normalize_openai_endpoint(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.ends_with("/responses") || trimmed.ends_with("/chat/completions") {
+        trimmed.to_owned()
+    } else if trimmed.ends_with("/v1") {
+        format!("{trimmed}/responses")
+    } else {
+        format!("{trimmed}/v1/responses")
+    }
+}
+
+fn normalize_anthropic_endpoint(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.ends_with("/messages") {
+        trimmed.to_owned()
+    } else if trimmed.ends_with("/v1") {
+        format!("{trimmed}/messages")
+    } else {
+        format!("{trimmed}/v1/messages")
+    }
+}
+
+fn normalize_ollama_endpoint(raw: &str) -> String {
+    let mut trimmed = raw.trim().trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_suffix("/api/chat") {
+        trimmed = rest.trim_end_matches('/');
+    } else if let Some(rest) = trimmed.strip_suffix("/api") {
+        trimmed = rest.trim_end_matches('/');
+    }
+    if trimmed.is_empty() {
+        "http://127.0.0.1:11434/api/chat".to_owned()
+    } else {
+        format!("{trimmed}/api/chat")
+    }
+}
+
+fn normalize_openrouter_endpoint(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.ends_with("/chat/completions") {
+        trimmed.to_owned()
+    } else if trimmed.ends_with("/api/v1") || trimmed.ends_with("/v1") {
+        format!("{trimmed}/chat/completions")
+    } else {
+        format!("{trimmed}/api/v1/chat/completions")
+    }
+}
+
+fn normalize_xai_endpoint_str(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.ends_with("/chat/completions") || trimmed.ends_with("/responses") {
+        trimmed.to_owned()
+    } else if trimmed.ends_with("/v1") {
+        format!("{trimmed}/chat/completions")
+    } else {
+        format!("{trimmed}/v1/chat/completions")
+    }
+}
+
+fn resolve_endpoint_for_spec(
+    kind: ProviderKind,
+    model_id: &str,
+    cli_endpoint: Option<&str>,
+    cfg_endpoint: Option<&str>,
+) -> String {
+    let explicit = cli_endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| cfg_endpoint.map(str::trim).filter(|s| !s.is_empty()));
+
+    match explicit {
+        Some(raw) => match kind {
+            ProviderKind::OpenAi => normalize_openai_endpoint(raw),
+            ProviderKind::Anthropic => normalize_anthropic_endpoint(raw),
+            ProviderKind::Ollama => normalize_ollama_endpoint(raw),
+            ProviderKind::OpenRouter => normalize_openrouter_endpoint(raw),
+            ProviderKind::Xai => normalize_xai_endpoint_str(raw),
+            ProviderKind::Google
+            | ProviderKind::Bedrock
+            | ProviderKind::Azure
+            | ProviderKind::Vertex => raw.to_owned(),
+        },
+        None => default_endpoint_for_provider(kind, model_id),
+    }
+}
+
+#[cfg(feature = "provider-openai")]
+fn try_resolve_oms_catalog(
+    agent_dir: &Path,
+    selector: Option<&str>,
+    cli_endpoint: Option<&str>,
+    cfg_endpoint: Option<&str>,
+    fallback_effort: &str,
+) -> Option<ResolvedProviderSpec> {
+    if !agent_dir.join("models.yml").is_file() {
+        return None;
+    }
+    let loaded =
+        oms_provider_openai::load_live_model_from_agent_dir(agent_dir, selector, None).ok()?;
+    let endpoint_url = cli_endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| cfg_endpoint.map(str::trim).filter(|s| !s.is_empty()))
+        .map(|ov| match loaded.profile.api_kind {
+            oms_provider_openai::OpenAiApiKind::ChatCompletions => {
+                oms_provider_openai::resolve_chat_completions_endpoint(ov)
+            }
+            oms_provider_openai::OpenAiApiKind::Responses => {
+                oms_provider_openai::resolve_responses_endpoint(ov)
+            }
+        })
+        .unwrap_or_else(|| loaded.profile.endpoint_url.clone());
+
+    let thinking_effort = if loaded.profile.thinking_effort.trim().is_empty() {
+        fallback_effort.to_owned()
+    } else {
+        loaded.profile.thinking_effort.clone()
+    };
+
+    Some(ResolvedProviderSpec {
+        kind: ProviderKind::OpenAi,
+        provider_id: loaded.profile.provider_id.clone(),
+        model_id: loaded.profile.model_id.clone(),
+        display_name: loaded.profile.display_name.clone(),
+        endpoint_url,
+        thinking_effort,
+        context_window_tokens: loaded.profile.context_window_tokens,
+        source: "~/.oms/agent/models.yml".to_owned(),
+        from_oms_catalog: true,
+    })
+}
+
+fn no_compiled_providers_error() -> String {
+    let hint = modules::format_enable_hint("provider-anthropic", None);
+    format!(
+        "No LLM provider module is compiled into this lean `oms-next` build.\n\
+         Pick one or more providers (provider-openai, provider-anthropic, provider-google, \
+         provider-bedrock, provider-ollama, provider-azure, provider-vertex, \
+         provider-openrouter, provider-xai) or run `oms-next init`.\n\
+         {hint}"
+    )
+}
+
+fn build_spec_for_kind(
+    kind: ProviderKind,
+    model_id: String,
+    effort: String,
+    cli_endpoint: Option<&str>,
+    cfg_endpoint: Option<&str>,
+    source: String,
+) -> ResolvedProviderSpec {
+    let effective_model = if model_id.trim().is_empty() {
+        kind.default_model().to_owned()
+    } else {
+        model_id
+    };
+    let endpoint_url =
+        resolve_endpoint_for_spec(kind, &effective_model, cli_endpoint, cfg_endpoint);
+    let display_name = format!("{}/{}", kind.as_str(), effective_model);
+    ResolvedProviderSpec {
+        kind,
+        provider_id: kind.as_str().to_owned(),
+        model_id: effective_model,
+        display_name,
+        endpoint_url,
+        thinking_effort: effort,
+        context_window_tokens: kind.default_context_window(),
+        source,
+        from_oms_catalog: false,
+    }
+}
+
+/// Resolve the active provider specification following strict priority:
+/// 1. CLI `--provider` / `--model`
+/// 2. Persistent `cfg.default_provider` / `cfg.default_model`
+/// 3. `~/.oms/agent/` catalog when `provider-openai` is compiled and `models.yml` exists
+/// 4. First compiled AND env-configured provider (or local Ollama if compiled and no env keys exist)
+/// 5. Crisp error with [`modules::format_enable_hint`] when no provider is compiled or configured.
+pub fn resolve_active_provider_spec(
+    cfg: &OmsNextConfig,
+    cli_provider: Option<&str>,
+    cli_model: Option<&str>,
+    cli_endpoint: Option<&str>,
+    oms_agent_dir: Option<&Path>,
+) -> OmsResult<ResolvedProviderSpec> {
+    let effective_agent_dir = resolve_oms_agent_dir(
+        oms_agent_dir.or_else(|| cfg.oms_agent_dir.as_deref().map(Path::new)),
+    );
+    let cfg_endpoint = cfg.endpoint_override.as_deref();
+    let default_effort = if cfg.thinking_effort.trim().is_empty() {
+        "high".to_owned()
+    } else {
+        cfg.thinking_effort.trim().to_ascii_lowercase()
+    };
+
+    let cli_provider_raw = cli_provider.map(str::trim).filter(|s| !s.is_empty());
+    let cli_model_raw = cli_model.map(str::trim).filter(|s| !s.is_empty());
+    let cfg_provider_raw = cfg
+        .default_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cfg_model_raw = cfg
+        .default_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let cli_explicit_catalog = cli_provider_raw
+        .map(|p| p.eq_ignore_ascii_case("oms-catalog"))
+        .unwrap_or(false);
+    let cfg_explicit_catalog = cfg_provider_raw
+        .map(|p| p.eq_ignore_ascii_case("oms-catalog"))
+        .unwrap_or(false);
+
+    let cli_provider_kind = match cli_provider_raw {
+        Some(raw) => Some(ProviderKind::parse(raw).ok_or_else(|| {
+            format!(
+                "unknown provider `{raw}` (expected one of: openai, anthropic, google, bedrock, ollama, azure, vertex, openrouter, xai, oms-catalog)"
+            )
+        })?),
+        None => None,
+    };
+
+    let cfg_provider_kind = match cfg_provider_raw {
+        Some(raw) => Some(ProviderKind::parse(raw).ok_or_else(|| {
+            format!(
+                "unknown default_provider `{raw}` in config (expected one of: openai, anthropic, google, bedrock, ollama, azure, vertex, openrouter, xai, oms-catalog)"
+            )
+        })?),
+        None => None,
+    };
+
+    let (cli_model_kind, cli_model_id, cli_model_effort) = cli_model_raw
+        .map(parse_model_target)
+        .unwrap_or((None, String::new(), None));
+    let (cfg_model_kind, cfg_model_id, cfg_model_effort) = cfg_model_raw
+        .map(parse_model_target)
+        .unwrap_or((None, String::new(), None));
+
+    let statuses = discover_provider_statuses(effective_agent_dir.as_deref());
+    let first_compiled_configured = statuses
+        .iter()
+        .find(|s| s.compiled && s.configured)
+        .map(|s| s.kind);
+    let any_compiled = ProviderKind::ALL.iter().any(|k| k.is_compiled());
+
+    // Priority 1: Explicit CLI `--provider` and/or `--model`
+    if cli_provider_kind.is_some() || cli_model_raw.is_some() {
+        let chosen_kind = cli_provider_kind
+            .or(cli_model_kind)
+            .or(cfg_provider_kind)
+            .or(cfg_model_kind)
+            .or(first_compiled_configured)
+            .or_else(|| ProviderKind::Ollama.is_compiled().then_some(ProviderKind::Ollama))
+            .or_else(|| ProviderKind::ALL.into_iter().find(|k| k.is_compiled()))
+            .ok_or_else(no_compiled_providers_error)?;
+
+        if !chosen_kind.is_compiled() {
+            return Err(modules::format_enable_hint(chosen_kind.feature_name(), None));
+        }
+
+        // If OpenAI is selected via `oms-catalog` (or implicitly with a catalog present and no direct `--provider openai` override), try `~/.oms/agent/models.yml`.
+        #[cfg(feature = "provider-openai")]
+        if chosen_kind == ProviderKind::OpenAi
+            && (cli_explicit_catalog
+                || (cli_provider_kind.is_none()
+                    && cli_model_kind.is_none()
+                    && oms_catalog_models_file(effective_agent_dir.as_deref()).is_some()))
+        {
+            if let Some(dir) = effective_agent_dir.as_deref() {
+                if let Some(spec) = try_resolve_oms_catalog(
+                    dir,
+                    cli_model_raw,
+                    cli_endpoint,
+                    cfg_endpoint,
+                    cli_model_effort.as_deref().unwrap_or(&default_effort),
+                ) {
+                    return Ok(spec);
+                }
+            }
+        }
+
+        let effort = cli_model_effort.unwrap_or(default_effort);
+        let model = if !cli_model_id.is_empty() {
+            cli_model_id
+        } else if cfg_provider_kind == Some(chosen_kind) && !cfg_model_id.is_empty() {
+            cfg_model_id
+        } else {
+            chosen_kind.default_model().to_owned()
+        };
+        return Ok(build_spec_for_kind(
+            chosen_kind,
+            model,
+            effort,
+            cli_endpoint,
+            cfg_endpoint,
+            "cli".to_owned(),
+        ));
+    }
+
+    // Priority 2: Persistent config `default_provider` / `default_model`
+    if cfg_provider_kind.is_some() || cfg_model_raw.is_some() {
+        let chosen_kind = cfg_provider_kind
+            .or(cfg_model_kind)
+            .or(first_compiled_configured)
+            .or_else(|| ProviderKind::Ollama.is_compiled().then_some(ProviderKind::Ollama))
+            .or_else(|| ProviderKind::ALL.into_iter().find(|k| k.is_compiled()))
+            .ok_or_else(no_compiled_providers_error)?;
+
+        if !chosen_kind.is_compiled() {
+            return Err(modules::format_enable_hint(chosen_kind.feature_name(), None));
+        }
+
+        #[cfg(feature = "provider-openai")]
+        if chosen_kind == ProviderKind::OpenAi
+            && (cfg_explicit_catalog
+                || (cfg_provider_kind.is_none()
+                    && cfg_model_kind.is_none()
+                    && oms_catalog_models_file(effective_agent_dir.as_deref()).is_some()))
+        {
+            if let Some(dir) = effective_agent_dir.as_deref() {
+                if let Some(spec) = try_resolve_oms_catalog(
+                    dir,
+                    cfg_model_raw,
+                    cli_endpoint,
+                    cfg_endpoint,
+                    cfg_model_effort.as_deref().unwrap_or(&default_effort),
+                ) {
+                    return Ok(spec);
+                }
+            }
+        }
+
+        let effort = cfg_model_effort.unwrap_or(default_effort);
+        let model = if !cfg_model_id.is_empty() {
+            cfg_model_id
+        } else {
+            chosen_kind.default_model().to_owned()
+        };
+        return Ok(build_spec_for_kind(
+            chosen_kind,
+            model,
+            effort,
+            cli_endpoint,
+            cfg_endpoint,
+            "config".to_owned(),
+        ));
+    }
+
+    // Silence unused variable lints when `provider-openai` is not compiled.
+    let _ = (cli_explicit_catalog, cfg_explicit_catalog);
+
+    // Priority 3: `~/.oms/agent/models.yml` catalog when `provider-openai` is compiled
+    #[cfg(feature = "provider-openai")]
+    if let Some(dir) = effective_agent_dir.as_deref() {
+        if let Some(spec) =
+            try_resolve_oms_catalog(dir, None, cli_endpoint, cfg_endpoint, &default_effort)
+        {
+            return Ok(spec);
+        }
+    }
+
+    // Priority 4: First compiled AND env-configured provider
+    if let Some(status) = statuses.iter().find(|s| s.compiled && s.configured) {
+        return Ok(build_spec_for_kind(
+            status.kind,
+            status.default_model.clone(),
+            default_effort,
+            cli_endpoint,
+            cfg_endpoint,
+            status.source.clone(),
+        ));
+    }
+
+    // Local Ollama needs no API key: if compiled and no env-configured cloud provider exists, default to local Ollama.
+    if ProviderKind::Ollama.is_compiled() {
+        return Ok(build_spec_for_kind(
+            ProviderKind::Ollama,
+            ProviderKind::Ollama.default_model().to_owned(),
+            default_effort,
+            cli_endpoint,
+            cfg_endpoint,
+            "local-default:ollama".to_owned(),
+        ));
+    }
+
+    // Priority 5: No compiled providers vs compiled-but-unconfigured providers
+    if !any_compiled {
+        if oms_catalog_models_file(effective_agent_dir.as_deref()).is_some() {
+            return Err(format!(
+                "Detected `~/.oms/agent/models.yml`, but `provider-openai` is not enabled in this lean build.\n{}",
+                modules::format_enable_hint("provider-openai", None)
+            ));
+        }
+        return Err(no_compiled_providers_error());
+    }
+
+    let compiled_hints: Vec<String> = statuses
+        .iter()
+        .filter(|s| s.compiled)
+        .map(|s| format!("  - {} (set {})", s.kind.as_str(), s.env_hints.join(" / ")))
+        .collect();
+    Err(format!(
+        "No configured provider credentials found for compiled provider(s):\n{}\nRun `oms-next init` or export one of the environment variables above.",
+        compiled_hints.join("\n")
+    ))
+}
+
+// ============================================================================
+// Shared Broker / Redactor Helpers (compiled only when >=1 provider is enabled)
+// ============================================================================
+
+#[cfg(any(
+    feature = "provider-openai",
+    feature = "provider-anthropic",
+    feature = "provider-google",
+    feature = "provider-bedrock",
+    feature = "provider-ollama",
+    feature = "provider-azure",
+    feature = "provider-vertex",
+    feature = "provider-openrouter",
+    feature = "provider-xai",
+))]
+fn build_redactor_for_secrets(secrets: &[(&str, &str)]) -> OmsResult<StreamingLiteralRedactor> {
+    let mut protected = Vec::new();
+    let mut max_len = DEFAULT_MAX_PATTERN_BYTES;
+    for &(id, val) in secrets {
+        if !val.is_empty() {
+            max_len = max_len.max(val.len());
+            protected.push(ProtectedSecret::new(
+                id,
+                val.as_bytes().to_vec(),
+                b"[REDACTED]".to_vec(),
+            ));
+        }
+    }
+    StreamingLiteralRedactor::new(protected, max_len)
+        .map_err(|e| format!("failed to build streaming secret redactor: {e}"))
+}
+
+#[cfg(any(
+    feature = "provider-openai",
+    feature = "provider-anthropic",
+    feature = "provider-google",
+    feature = "provider-bedrock",
+    feature = "provider-ollama",
+    feature = "provider-azure",
+    feature = "provider-vertex",
+    feature = "provider-openrouter",
+    feature = "provider-xai",
+))]
+fn build_account_affinity(tag: &str) -> OmsResult<ProviderAccountAffinity> {
+    let mut sanitized = String::with_capacity(tag.len());
+    for ch in tag.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | ':') {
+            sanitized.push(ch);
+        } else {
+            sanitized.push('-');
+        }
+        if sanitized.len() >= 64 {
+            break;
+        }
+    }
+    if sanitized.is_empty() {
+        sanitized.push_str("oms-next");
+    }
+    ProviderAccountAffinity::new(sanitized)
+        .map_err(|e| format!("invalid provider account affinity: {e}"))
+}
+
+#[cfg(any(
+    feature = "provider-openai",
+    feature = "provider-anthropic",
+    feature = "provider-google",
+    feature = "provider-bedrock",
+    feature = "provider-ollama",
+    feature = "provider-azure",
+    feature = "provider-vertex",
+    feature = "provider-openrouter",
+    feature = "provider-xai",
+))]
+fn build_http_broker(
+    epochs: LiveEpochFence,
+    redactor: &StreamingLiteralRedactor,
+    secret: Option<(SecretHandleId, String, &str, Vec<String>)>,
+) -> OmsResult<Arc<ScopedHttpCredentialBroker>> {
+    let broker = ScopedHttpCredentialBroker::new(epochs)
+        .map_err(|e| format!("failed to construct HTTP credential broker: {e}"))?
+        .with_redactor(redactor.clone());
+
+    if let Some((handle, value, target_url, allowed_paths)) = secret {
+        let parsed = Url::parse(target_url)
+            .map_err(|e| format!("invalid provider endpoint URL `{target_url}`: {e}"))?;
+        let origin = canonical_origin(&parsed)
+            .map_err(|e| format!("invalid provider endpoint origin `{target_url}`: {e}"))?;
+        let entry = BrokerSecretEntry::new(handle, value, vec![origin], allowed_paths)
+            .map_err(|e| format!("failed to register scoped provider credential: {e}"))?;
+        broker
+            .register_secret(entry)
+            .map_err(|e| format!("failed to store credential in HTTP broker: {e}"))?;
+    }
+
+    Ok(Arc::new(broker))
+}
+
+#[cfg(any(
+    feature = "provider-openai",
+    feature = "provider-anthropic",
+    feature = "provider-google",
+    feature = "provider-bedrock",
+    feature = "provider-azure",
+    feature = "provider-vertex",
+    feature = "provider-openrouter",
+    feature = "provider-xai",
+))]
+fn require_first_env(vars: &[&str], provider_label: &str) -> OmsResult<(&'static str, String)> {
+    // Preserve static names via lookup across provided slice.
+    for &name in vars {
+        if let Some(val) = non_empty_env(name) {
+            return Ok((
+                match name {
+                    "OPENAI_API_KEY" => "OPENAI_API_KEY",
+                    "ANTHROPIC_API_KEY" => "ANTHROPIC_API_KEY",
+                    "ANTHROPIC_OAUTH_TOKEN" => "ANTHROPIC_OAUTH_TOKEN",
+                    "GEMINI_API_KEY" => "GEMINI_API_KEY",
+                    "GOOGLE_API_KEY" => "GOOGLE_API_KEY",
+                    "GOOGLE_OAUTH_ACCESS_TOKEN" => "GOOGLE_OAUTH_ACCESS_TOKEN",
+                    "AWS_BEARER_TOKEN_BEDROCK" => "AWS_BEARER_TOKEN_BEDROCK",
+                    "AWS_ACCESS_KEY_ID" => "AWS_ACCESS_KEY_ID",
+                    "AWS_SECRET_ACCESS_KEY" => "AWS_SECRET_ACCESS_KEY",
+                    "AZURE_OPENAI_API_KEY" => "AZURE_OPENAI_API_KEY",
+                    "AZURE_OPENAI_ENTRA_TOKEN" => "AZURE_OPENAI_ENTRA_TOKEN",
+                    "GOOGLE_CLOUD_PROJECT" => "GOOGLE_CLOUD_PROJECT",
+                    "VERTEX_ACCESS_TOKEN" => "VERTEX_ACCESS_TOKEN",
+                    "OPENROUTER_API_KEY" => "OPENROUTER_API_KEY",
+                    "XAI_API_KEY" => "XAI_API_KEY",
+                    _ => "PROVIDER_SECRET",
+                },
+                val,
+            ));
+        }
+    }
+    Err(format!(
+        "missing credentials for `{provider_label}` provider: set {}",
+        vars.join(" or ")
+    ))
+}
+
+#[cfg(any(
+    feature = "provider-openai",
+    feature = "provider-ollama",
+    feature = "provider-openrouter",
+    feature = "provider-xai",
+))]
+fn wrap_redacted_thinking_hook(
+    hook: Option<ThinkingDeltaHook>,
+    redactor: StreamingLiteralRedactor,
+) -> Option<ThinkingDeltaHook> {
+    hook.map(|inner| -> ThinkingDeltaHook {
+        Arc::new(move |delta: &str| {
+            if delta.is_empty() {
+                return;
+            }
+            let clean = String::from_utf8_lossy(&redactor.redact_bytes(delta.as_bytes()))
+                .into_owned();
+            if !clean.is_empty() {
+                inner(&clean);
+            }
+        })
+    })
+}
+
+#[cfg(any(
+    feature = "provider-openai",
+    feature = "provider-anthropic",
+    feature = "provider-google",
+    feature = "provider-bedrock",
+    feature = "provider-ollama",
+    feature = "provider-azure",
+    feature = "provider-vertex",
+    feature = "provider-openrouter",
+    feature = "provider-xai",
+))]
+fn resolve_sqlite_receipt(
+    store: &SqliteSessionStore,
+    session_id: SessionId,
+    receipt: &InjectionReceipt,
+) -> Option<String> {
+    let bytes = store
+        .load_receipt_content(&receipt.injection_id, session_id)
+        .ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+// ============================================================================
+// Per-Provider Builders (strictly `#[cfg(feature = "provider-...")]`-gated)
+// ============================================================================
+
+#[cfg(feature = "provider-openai")]
+fn build_openai_provider(
+    spec: &ResolvedProviderSpec,
+    epochs: LiveEpochFence,
+    store: SqliteSessionStore,
+    session_id: SessionId,
+    system_instructions: Option<String>,
+    thinking_hook: Option<ThinkingDeltaHook>,
+    oms_agent_dir: Option<&Path>,
+) -> OmsResult<BuiltProvider> {
+    use oms_provider_openai::{
+        default_oms_agent_dir, load_live_model_from_agent_dir, resolve_chat_completions_endpoint,
+        resolve_responses_endpoint, AnyOpenAiProvider, ChatCompletionsCompat,
+        ContributionResolver, EpochProvider, EpochSnapshot, OpenAiApiKind,
+        OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider, OpenAiResponsesConfig,
+        OpenAiResponsesProvider,
+    };
+
+    struct OpenAiEpochAdapter {
+        fence: LiveEpochFence,
+    }
+    impl EpochProvider for OpenAiEpochAdapter {
+        fn current_epochs(&self) -> EpochSnapshot {
+            let cur = self.fence.current();
+            EpochSnapshot {
+                lease_epoch: cur.lease_epoch,
+                policy_epoch: cur.policy_epoch,
+                capability_epoch: cur.capability_epoch,
+            }
+        }
+    }
+
+    struct OpenAiContribAdapter {
+        store: SqliteSessionStore,
+        session_id: SessionId,
+    }
+    impl ContributionResolver for OpenAiContribAdapter {
+        fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String> {
+            resolve_sqlite_receipt(&self.store, self.session_id, receipt)
+        }
+    }
+
+    let epoch_adapter: Arc<dyn EpochProvider> = Arc::new(OpenAiEpochAdapter {
+        fence: epochs.clone(),
+    });
+    let contrib_adapter: Arc<dyn ContributionResolver> = Arc::new(OpenAiContribAdapter {
+        store,
+        session_id,
+    });
+
+    if spec.from_oms_catalog {
+        let dir = oms_agent_dir
+            .map(Path::to_path_buf)
+            .or_else(default_oms_agent_dir)
+            .ok_or_else(|| "cannot resolve `~/.oms/agent` catalog directory".to_owned())?;
+        let full_selector = format!("{}/{}:{}", spec.provider_id, spec.model_id, spec.thinking_effort);
+        let mut loaded = load_live_model_from_agent_dir(
+            &dir,
+            Some(full_selector.as_str()),
+            Some(epochs.clone()),
+        )
+        .or_else(|_| {
+            load_live_model_from_agent_dir(&dir, Some(spec.model_id.as_str()), Some(epochs.clone()))
+        })
+        .or_else(|_| load_live_model_from_agent_dir(&dir, None, Some(epochs)))
+        .map_err(|e| format!("failed to load brokered live model from `~/.oms/agent`: {e}"))?;
+
+        let desired_url = match loaded.profile.api_kind {
+            OpenAiApiKind::ChatCompletions => resolve_chat_completions_endpoint(&spec.endpoint_url),
+            OpenAiApiKind::Responses => resolve_responses_endpoint(&spec.endpoint_url),
+        };
+        if !desired_url.is_empty() && desired_url != loaded.profile.endpoint_url {
+            let parsed = Url::parse(&desired_url)
+                .map_err(|e| format!("invalid catalog endpoint override `{desired_url}`: {e}"))?;
+            let origin = canonical_origin(&parsed)
+                .map_err(|e| format!("invalid catalog endpoint origin: {e}"))?;
+            let allowed_paths = if parsed.path().starts_with('/') && !parsed.path().is_empty() {
+                vec![parsed.path().to_owned()]
+            } else {
+                Vec::new()
+            };
+            let secret_str = String::from_utf8(loaded.protected_secret.literal.clone())
+                .map_err(|_| "brokered catalog API key is not valid UTF-8".to_owned())?;
+            loaded
+                .http_broker
+                .register_secret(
+                    BrokerSecretEntry::new(
+                        loaded.profile.secret_handle.clone(),
+                        secret_str,
+                        vec![origin],
+                        allowed_paths,
+                    )
+                    .map_err(|e| format!("failed to re-register brokered catalog secret: {e}"))?,
+                )
+                .map_err(|e| format!("failed to update catalog HTTP broker: {e}"))?;
+            loaded.profile.endpoint_url = desired_url;
+        }
+
+        let broker: Arc<dyn HttpCredentialBroker> = Arc::clone(&loaded.http_broker) as _;
+        let redactor = loaded.redactor.clone();
+        let any_provider = match loaded.profile.api_kind {
+            OpenAiApiKind::ChatCompletions => {
+                let mut cfg = loaded
+                    .profile
+                    .to_chat_completions_config()
+                    .map_err(|e| format!("invalid OpenAI Chat Completions catalog config: {e}"))?;
+                cfg.instructions_override = system_instructions;
+                let mut p = OpenAiChatCompletionsProvider::new(cfg, broker)
+                    .map_err(|e| format!("failed to construct OpenAiChatCompletionsProvider: {e}"))?
+                    .with_epoch_provider(epoch_adapter)
+                    .with_contribution_resolver(contrib_adapter);
+                if let Some(cb) = wrap_redacted_thinking_hook(thinking_hook, redactor.clone()) {
+                    p = p.with_thinking_callback(cb);
+                }
+                AnyOpenAiProvider::ChatCompletions(p)
+            }
+            OpenAiApiKind::Responses => {
+                let mut cfg = loaded
+                    .profile
+                    .to_responses_config()
+                    .map_err(|e| format!("invalid OpenAI Responses catalog config: {e}"))?;
+                cfg.instructions_override = system_instructions;
+                let p = OpenAiResponsesProvider::new(cfg, broker)
+                    .map_err(|e| format!("failed to construct OpenAiResponsesProvider: {e}"))?
+                    .with_epoch_provider(epoch_adapter)
+                    .with_contribution_resolver(contrib_adapter);
+                AnyOpenAiProvider::Responses(p)
+            }
+        };
+
+        return Ok(BuiltProvider {
+            spec: spec.clone(),
+            provider: any_provider.into_arc_provider(),
+            redactor,
+        });
+    }
+
+    // Direct `OPENAI_API_KEY` mode (Responses API or Chat Completions when endpoint ends with `/chat/completions`).
+    let (_, api_key) = require_first_env(&["OPENAI_API_KEY"], "openai")?;
+    let redactor = build_redactor_for_secrets(&[("openai_api_key", &api_key)])?;
+    let secret_handle = SecretHandleId::new("openai-api-key")
+        .map_err(|e| format!("invalid secret handle: {e}"))?;
+    let use_chat = spec
+        .endpoint_url
+        .trim()
+        .trim_end_matches('/')
+        .ends_with("/chat/completions");
+    let resolved_endpoint = if use_chat {
+        resolve_chat_completions_endpoint(&spec.endpoint_url)
+    } else {
+        resolve_responses_endpoint(&spec.endpoint_url)
+    };
+    let parsed = Url::parse(&resolved_endpoint)
+        .map_err(|e| format!("invalid OpenAI endpoint URL `{resolved_endpoint}`: {e}"))?;
+    let allowed_paths = if parsed.path().starts_with('/') && !parsed.path().is_empty() {
+        vec![parsed.path().to_owned()]
+    } else {
+        Vec::new()
+    };
+    let broker: Arc<dyn HttpCredentialBroker> = build_http_broker(
+        epochs,
+        &redactor,
+        Some((secret_handle.clone(), api_key, &resolved_endpoint, allowed_paths)),
+    )? as _;
+    let affinity = build_account_affinity("oms-next-openai")?;
+
+    let any_provider = if use_chat {
+        let mut cfg = OpenAiChatCompletionsConfig::new(
+            resolved_endpoint,
+            spec.model_id.clone(),
+            affinity,
+            secret_handle,
+        )
+        .with_compat(ChatCompletionsCompat::default())
+        .with_redirect_policy(RedirectPolicy::DenyAll);
+        if let Some(sys) = system_instructions {
+            cfg = cfg.with_instructions_override(sys);
+        }
+        if !spec.thinking_effort.eq_ignore_ascii_case("off")
+            && !spec.thinking_effort.trim().is_empty()
+        {
+            cfg = cfg.with_reasoning_effort(spec.thinking_effort.clone());
+        }
+        let mut p = OpenAiChatCompletionsProvider::new(cfg, broker)
+            .map_err(|e| format!("failed to construct OpenAiChatCompletionsProvider: {e}"))?
+            .with_epoch_provider(epoch_adapter)
+            .with_contribution_resolver(contrib_adapter);
+        if let Some(cb) = wrap_redacted_thinking_hook(thinking_hook, redactor.clone()) {
+            p = p.with_thinking_callback(cb);
+        }
+        AnyOpenAiProvider::ChatCompletions(p)
+    } else {
+        let mut cfg = OpenAiResponsesConfig::new(
+            resolved_endpoint,
+            spec.model_id.clone(),
+            affinity,
+            secret_handle,
+        )
+        .with_redirect_policy(RedirectPolicy::DenyAll);
+        if let Some(sys) = system_instructions {
+            cfg = cfg.with_instructions_override(sys);
+        }
+        let p = OpenAiResponsesProvider::new(cfg, broker)
+            .map_err(|e| format!("failed to construct OpenAiResponsesProvider: {e}"))?
+            .with_epoch_provider(epoch_adapter)
+            .with_contribution_resolver(contrib_adapter);
+        AnyOpenAiProvider::Responses(p)
+    };
+
+    Ok(BuiltProvider {
+        spec: spec.clone(),
+        provider: any_provider.into_arc_provider(),
+        redactor,
+    })
+}
+
+#[cfg(feature = "provider-anthropic")]
+fn build_anthropic_provider(
+    spec: &ResolvedProviderSpec,
+    epochs: LiveEpochFence,
+    store: SqliteSessionStore,
+    session_id: SessionId,
+    system_instructions: Option<String>,
+) -> OmsResult<BuiltProvider> {
+    use oms_provider_anthropic::{
+        AnthropicAuthMode, AnthropicMessagesConfig, AnthropicMessagesProvider,
+        AnthropicThinkingConfig, ContributionResolver, EpochProvider, EpochSnapshot,
+    };
+
+    struct AnthropicEpochAdapter {
+        fence: LiveEpochFence,
+    }
+    impl EpochProvider for AnthropicEpochAdapter {
+        fn current_epochs(&self) -> EpochSnapshot {
+            let cur = self.fence.current();
+            EpochSnapshot {
+                lease_epoch: cur.lease_epoch,
+                policy_epoch: cur.policy_epoch,
+                capability_epoch: cur.capability_epoch,
+            }
+        }
+    }
+
+    struct AnthropicContribAdapter {
+        store: SqliteSessionStore,
+        session_id: SessionId,
+    }
+    impl ContributionResolver for AnthropicContribAdapter {
+        fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String> {
+            resolve_sqlite_receipt(&self.store, self.session_id, receipt)
+        }
+    }
+
+    let (env_name, secret_val) =
+        require_first_env(&["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"], "anthropic")?;
+    let auth_mode = if env_name == "ANTHROPIC_OAUTH_TOKEN" {
+        AnthropicAuthMode::OAuthBearer
+    } else {
+        AnthropicAuthMode::ApiKey
+    };
+
+    let redactor = build_redactor_for_secrets(&[("anthropic_secret", &secret_val)])?;
+    let secret_handle = SecretHandleId::new("anthropic-api-key")
+        .map_err(|e| format!("invalid secret handle: {e}"))?;
+    let endpoint = normalize_anthropic_endpoint(&spec.endpoint_url);
+    let parsed = Url::parse(&endpoint)
+        .map_err(|e| format!("invalid Anthropic endpoint URL `{endpoint}`: {e}"))?;
+    let allowed_paths = if parsed.path().starts_with('/') && !parsed.path().is_empty() {
+        vec![parsed.path().to_owned()]
+    } else {
+        Vec::new()
+    };
+    let broker: Arc<dyn HttpCredentialBroker> = build_http_broker(
+        epochs.clone(),
+        &redactor,
+        Some((secret_handle.clone(), secret_val, &endpoint, allowed_paths)),
+    )? as _;
+
+    let affinity = build_account_affinity("oms-next-anthropic")?;
+    let mut cfg =
+        AnthropicMessagesConfig::new(endpoint, spec.model_id.clone(), affinity, secret_handle)
+            .with_auth_mode(auth_mode)
+            .with_prompt_caching(true)
+            .with_redirect_policy(RedirectPolicy::DenyAll);
+
+    if let Some(sys) = system_instructions {
+        cfg = cfg.with_system_override(sys);
+    }
+
+    let thinking_budget = match spec.thinking_effort.trim().to_ascii_lowercase().as_str() {
+        "minimal" => Some(1_024u32),
+        "low" => Some(2_048u32),
+        "medium" => Some(4_096u32),
+        "high" => Some(8_192u32),
+        "xhigh" | "max" => Some(16_384u32),
+        _ => None,
+    };
+    if let Some(budget) = thinking_budget {
+        cfg = cfg
+            .with_thinking(AnthropicThinkingConfig::enabled_with_budget(budget))
+            .with_max_tokens(budget.saturating_add(4_096).max(8_192));
+    }
+
+    let provider = AnthropicMessagesProvider::new(cfg, broker)
+        .map_err(|e| format!("failed to construct AnthropicMessagesProvider: {e}"))?
+        .with_epoch_provider(Arc::new(AnthropicEpochAdapter { fence: epochs }))
+        .with_contribution_resolver(Arc::new(AnthropicContribAdapter { store, session_id }));
+
+    Ok(BuiltProvider {
+        spec: spec.clone(),
+        provider: Arc::new(provider),
+        redactor,
+    })
+}
+
+#[cfg(feature = "provider-google")]
+fn build_google_provider(
+    spec: &ResolvedProviderSpec,
+    epochs: LiveEpochFence,
+    store: SqliteSessionStore,
+    session_id: SessionId,
+    system_instructions: Option<String>,
+) -> OmsResult<BuiltProvider> {
+    use oms_provider_google::{
+        ContributionResolver, EpochProvider, EpochSnapshot, GoogleAuthMode, GoogleGeminiConfig,
+        GoogleGeminiProvider, GoogleThinkingConfig, GoogleThinkingLevel,
+    };
+
+    struct GoogleEpochAdapter {
+        fence: LiveEpochFence,
+    }
+    impl EpochProvider for GoogleEpochAdapter {
+        fn current_epochs(&self) -> EpochSnapshot {
+            let cur = self.fence.current();
+            EpochSnapshot {
+                lease_epoch: cur.lease_epoch,
+                policy_epoch: cur.policy_epoch,
+                capability_epoch: cur.capability_epoch,
+            }
+        }
+    }
+
+    struct GoogleContribAdapter {
+        store: SqliteSessionStore,
+        session_id: SessionId,
+    }
+    impl ContributionResolver for GoogleContribAdapter {
+        fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String> {
+            resolve_sqlite_receipt(&self.store, self.session_id, receipt)
+        }
+    }
+
+    let (env_name, secret_val) = require_first_env(
+        &[
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_OAUTH_ACCESS_TOKEN",
+        ],
+        "google",
+    )?;
+    let auth_mode = if env_name == "GOOGLE_OAUTH_ACCESS_TOKEN" {
+        GoogleAuthMode::OAuthBearer
+    } else {
+        GoogleAuthMode::ApiKeyHeader
+    };
+
+    let redactor = build_redactor_for_secrets(&[("google_api_key", &secret_val)])?;
+    let secret_handle = SecretHandleId::new("google-api-key")
+        .map_err(|e| format!("invalid secret handle: {e}"))?;
+    let base_url = spec.endpoint_url.trim().to_owned();
+    let broker: Arc<dyn HttpCredentialBroker> = build_http_broker(
+        epochs.clone(),
+        &redactor,
+        Some((secret_handle.clone(), secret_val, &base_url, Vec::new())),
+    )? as _;
+
+    let affinity = build_account_affinity("oms-next-google")?;
+    let mut cfg = GoogleGeminiConfig::new(base_url, spec.model_id.clone(), affinity, secret_handle)
+        .with_auth_mode(auth_mode)
+        .with_redirect_policy(RedirectPolicy::DenyAll);
+
+    if let Some(sys) = system_instructions {
+        cfg = cfg.with_system_instruction_override(sys);
+    }
+
+    let level = match spec.thinking_effort.trim().to_ascii_lowercase().as_str() {
+        "minimal" => Some(GoogleThinkingLevel::Minimal),
+        "low" => Some(GoogleThinkingLevel::Low),
+        "medium" => Some(GoogleThinkingLevel::Medium),
+        "high" | "xhigh" | "max" => Some(GoogleThinkingLevel::High),
+        _ => None,
+    };
+    if let Some(lvl) = level {
+        cfg = cfg.with_thinking(GoogleThinkingConfig::with_level(lvl));
+    }
+
+    let provider = GoogleGeminiProvider::new(cfg, broker)
+        .map_err(|e| format!("failed to construct GoogleGeminiProvider: {e}"))?
+        .with_epoch_provider(Arc::new(GoogleEpochAdapter { fence: epochs }))
+        .with_contribution_resolver(Arc::new(GoogleContribAdapter { store, session_id }));
+
+    Ok(BuiltProvider {
+        spec: spec.clone(),
+        provider: Arc::new(provider),
+        redactor,
+    })
+}
+
+#[cfg(feature = "provider-bedrock")]
+fn build_bedrock_provider(
+    spec: &ResolvedProviderSpec,
+    epochs: LiveEpochFence,
+    store: SqliteSessionStore,
+    session_id: SessionId,
+    system_instructions: Option<String>,
+) -> OmsResult<BuiltProvider> {
+    use oms_provider_bedrock::{
+        AwsBrokerSecretEntry, AwsCredentials, BedrockAdaptiveEffort, BedrockAuthMode,
+        BedrockConfig, BedrockConverseProvider, BedrockThinkingConfig, ContributionResolver,
+        EpochProvider, EpochSnapshot, ScopedAwsCredentialBroker, DEFAULT_BEDROCK_REGION,
+    };
+
+    struct BedrockEpochAdapter {
+        fence: LiveEpochFence,
+    }
+    impl EpochProvider for BedrockEpochAdapter {
+        fn current_epochs(&self) -> EpochSnapshot {
+            let cur = self.fence.current();
+            EpochSnapshot {
+                lease_epoch: cur.lease_epoch,
+                policy_epoch: cur.policy_epoch,
+                capability_epoch: cur.capability_epoch,
+            }
+        }
+    }
+
+    struct BedrockContribAdapter {
+        store: SqliteSessionStore,
+        session_id: SessionId,
+    }
+    impl ContributionResolver for BedrockContribAdapter {
+        fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String> {
+            resolve_sqlite_receipt(&self.store, self.session_id, receipt)
+        }
+    }
+
+    let region = non_empty_env("AWS_REGION")
+        .or_else(|| non_empty_env("AWS_DEFAULT_REGION"))
+        .unwrap_or_else(|| DEFAULT_BEDROCK_REGION.to_owned());
+
+    // Derive optional custom base URL if caller overrode endpoint (strip `/model/.../converse-stream`).
+    let custom_base = non_empty_env("AWS_BEDROCK_ENDPOINT")
+        .or_else(|| non_empty_env("BEDROCK_BASE_URL"))
+        .or_else(|| {
+            let trimmed = spec.endpoint_url.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Some(idx) = trimmed.find("/model/") {
+                let prefix = &trimmed[..idx];
+                if prefix == format!("https://bedrock-runtime.{region}.amazonaws.com") {
+                    None
+                } else {
+                    Some(prefix.to_owned())
+                }
+            } else {
+                Some(trimmed.to_owned())
+            }
+        });
+
+    let affinity = build_account_affinity(&format!("oms-next-bedrock-{region}"))?;
+    let epoch_adapter: Arc<dyn EpochProvider> = Arc::new(BedrockEpochAdapter {
+        fence: epochs.clone(),
+    });
+    let contrib_adapter: Arc<dyn ContributionResolver> = Arc::new(BedrockContribAdapter {
+        store,
+        session_id,
+    });
+
+    let thinking_cfg = match spec.thinking_effort.trim().to_ascii_lowercase().as_str() {
+        "off" => Some(BedrockThinkingConfig::Disabled),
+        "minimal" | "low" => Some(BedrockThinkingConfig::Adaptive {
+            effort: BedrockAdaptiveEffort::Low,
+            display: None,
+        }),
+        "medium" => Some(BedrockThinkingConfig::Adaptive {
+            effort: BedrockAdaptiveEffort::Medium,
+            display: None,
+        }),
+        "high" => Some(BedrockThinkingConfig::Adaptive {
+            effort: BedrockAdaptiveEffort::High,
+            display: None,
+        }),
+        "xhigh" | "max" => Some(BedrockThinkingConfig::Adaptive {
+            effort: BedrockAdaptiveEffort::Max,
+            display: None,
+        }),
+        _ => None,
+    };
+    let is_claude = spec.model_id.to_ascii_lowercase().contains("claude");
+
+    if let Some(bearer) = non_empty_env("AWS_BEARER_TOKEN_BEDROCK") {
+        let redactor = build_redactor_for_secrets(&[("bedrock_bearer", &bearer)])?;
+        let secret_handle = SecretHandleId::new("bedrock-bearer-token")
+            .map_err(|e| format!("invalid secret handle: {e}"))?;
+        let mut cfg = BedrockConfig::new(
+            region,
+            spec.model_id.clone(),
+            affinity,
+            BedrockAuthMode::BearerToken {
+                secret_handle: secret_handle.clone(),
+            },
+        )
+        .with_redirect_policy(RedirectPolicy::DenyAll);
+        if let Some(base) = custom_base {
+            cfg = cfg.with_base_url(base);
+        }
+        if let Some(sys) = system_instructions {
+            cfg = cfg.with_system_override(sys);
+        }
+        if is_claude {
+            if let Some(t) = thinking_cfg {
+                cfg = cfg.with_thinking(t);
+            }
+        }
+        let resolved_url = cfg
+            .endpoint_url_for_model(&spec.model_id)
+            .map_err(|e| format!("invalid Bedrock endpoint configuration: {e}"))?;
+        let broker: Arc<dyn HttpCredentialBroker> = build_http_broker(
+            epochs,
+            &redactor,
+            Some((secret_handle, bearer, &resolved_url, Vec::new())),
+        )? as _;
+        let provider = BedrockConverseProvider::new_with_bearer(cfg, broker)
+            .map_err(|e| format!("failed to construct BedrockConverseProvider (bearer): {e}"))?
+            .with_epoch_provider(epoch_adapter)
+            .with_contribution_resolver(contrib_adapter);
+        return Ok(BuiltProvider {
+            spec: spec.clone(),
+            provider: Arc::new(provider),
+            redactor,
+        });
+    }
+
+    let (_, access_key_id) = require_first_env(&["AWS_ACCESS_KEY_ID"], "bedrock")?;
+    let (_, secret_access_key) = require_first_env(&["AWS_SECRET_ACCESS_KEY"], "bedrock")?;
+    let session_token = non_empty_env("AWS_SESSION_TOKEN");
+
+    let mut secret_pairs: Vec<(&str, &str)> = vec![("aws_secret_access_key", &secret_access_key)];
+    if let Some(ref st) = session_token {
+        secret_pairs.push(("aws_session_token", st.as_str()));
+    }
+    let redactor = build_redactor_for_secrets(&secret_pairs)?;
+    let secret_handle = SecretHandleId::new("bedrock-sigv4-creds")
+        .map_err(|e| format!("invalid secret handle: {e}"))?;
+
+    let mut cfg = BedrockConfig::new(
+        region,
+        spec.model_id.clone(),
+        affinity,
+        BedrockAuthMode::SigV4 {
+            secret_handle: secret_handle.clone(),
+        },
+    )
+    .with_redirect_policy(RedirectPolicy::DenyAll);
+    if let Some(base) = custom_base {
+        cfg = cfg.with_base_url(base);
+    }
+    if let Some(sys) = system_instructions {
+        cfg = cfg.with_system_override(sys);
+    }
+    if is_claude {
+        if let Some(t) = thinking_cfg {
+            cfg = cfg.with_thinking(t);
+        }
+    }
+
+    let resolved_url = cfg
+        .endpoint_url_for_model(&spec.model_id)
+        .map_err(|e| format!("invalid Bedrock endpoint configuration: {e}"))?;
+    let parsed = Url::parse(&resolved_url)
+        .map_err(|e| format!("invalid Bedrock endpoint URL `{resolved_url}`: {e}"))?;
+    let origin = canonical_origin(&parsed)
+        .map_err(|e| format!("invalid Bedrock endpoint origin: {e}"))?;
+
+    let underlying_http: Arc<dyn HttpCredentialBroker> =
+        build_http_broker(epochs.clone(), &redactor, None)? as _;
+    let aws_broker = ScopedAwsCredentialBroker::new(epochs, underlying_http);
+    aws_broker
+        .register_credentials(
+            AwsBrokerSecretEntry::new(
+                secret_handle,
+                AwsCredentials::new(access_key_id, secret_access_key, session_token),
+                vec![origin],
+                Vec::new(),
+            )
+            .map_err(|e| format!("failed to register AWS SigV4 credentials in broker: {e}"))?,
+        )
+        .map_err(|e| format!("failed to store AWS SigV4 credentials in broker: {e}"))?;
+
+    let provider = BedrockConverseProvider::new_with_sigv4(cfg, Arc::new(aws_broker))
+        .map_err(|e| format!("failed to construct BedrockConverseProvider (SigV4): {e}"))?
+        .with_epoch_provider(epoch_adapter)
+        .with_contribution_resolver(contrib_adapter);
+
+    Ok(BuiltProvider {
+        spec: spec.clone(),
+        provider: Arc::new(provider),
+        redactor,
+    })
+}
+
+#[cfg(feature = "provider-ollama")]
+fn build_ollama_provider(
+    spec: &ResolvedProviderSpec,
+    epochs: LiveEpochFence,
+    store: SqliteSessionStore,
+    session_id: SessionId,
+    system_instructions: Option<String>,
+    thinking_hook: Option<ThinkingDeltaHook>,
+) -> OmsResult<BuiltProvider> {
+    use oms_provider_ollama::{
+        ContributionResolver, EpochProvider, EpochSnapshot, OllamaChatConfig, OllamaChatProvider,
+        OllamaReasoningEffort,
+    };
+
+    struct OllamaEpochAdapter {
+        fence: LiveEpochFence,
+    }
+    impl EpochProvider for OllamaEpochAdapter {
+        fn current_epochs(&self) -> EpochSnapshot {
+            let cur = self.fence.current();
+            EpochSnapshot {
+                lease_epoch: cur.lease_epoch,
+                policy_epoch: cur.policy_epoch,
+                capability_epoch: cur.capability_epoch,
+            }
+        }
+    }
+
+    struct OllamaContribAdapter {
+        store: SqliteSessionStore,
+        session_id: SessionId,
+    }
+    impl ContributionResolver for OllamaContribAdapter {
+        fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String> {
+            resolve_sqlite_receipt(&self.store, self.session_id, receipt)
+        }
+    }
+
+    let affinity = build_account_affinity("oms-next-ollama")?;
+    let mut cfg = OllamaChatConfig::new(Some(&spec.endpoint_url), spec.model_id.clone(), affinity)
+        .with_redirect_policy(RedirectPolicy::DenyAll);
+
+    if let Some(sys) = system_instructions {
+        cfg = cfg.with_system_override(sys);
+    }
+
+    let effort = match spec.thinking_effort.trim().to_ascii_lowercase().as_str() {
+        "off" => Some(OllamaReasoningEffort::Off),
+        "minimal" => Some(OllamaReasoningEffort::Minimal),
+        "low" => Some(OllamaReasoningEffort::Low),
+        "medium" => Some(OllamaReasoningEffort::Medium),
+        "high" => Some(OllamaReasoningEffort::High),
+        "xhigh" => Some(OllamaReasoningEffort::XHigh),
+        "max" => Some(OllamaReasoningEffort::Max),
+        _ => None,
+    };
+    if let Some(e) = effort {
+        cfg = cfg.with_reasoning_effort(e);
+    }
+
+    let (redactor, broker): (StreamingLiteralRedactor, Arc<dyn HttpCredentialBroker>) =
+        if let Some(api_key) = non_empty_env("OLLAMA_API_KEY") {
+            let redactor = build_redactor_for_secrets(&[("ollama_api_key", &api_key)])?;
+            let secret_handle = SecretHandleId::new("ollama-api-key")
+                .map_err(|e| format!("invalid secret handle: {e}"))?;
+            let parsed = Url::parse(&cfg.endpoint_url).map_err(|e| {
+                format!("invalid Ollama endpoint URL `{}`: {e}", cfg.endpoint_url)
+            })?;
+            let allowed_paths = if parsed.path().starts_with('/') && !parsed.path().is_empty() {
+                vec![parsed.path().to_owned()]
+            } else {
+                Vec::new()
+            };
+            let b = build_http_broker(
+                epochs.clone(),
+                &redactor,
+                Some((
+                    secret_handle.clone(),
+                    api_key,
+                    &cfg.endpoint_url,
+                    allowed_paths,
+                )),
+            )? as _;
+            cfg = cfg.with_secret_handle(secret_handle);
+            (redactor, b)
+        } else {
+            let redactor = build_redactor_for_secrets(&[])?;
+            let b = build_http_broker(epochs.clone(), &redactor, None)? as _;
+            (redactor, b)
+        };
+
+    let mut provider = OllamaChatProvider::new(cfg, broker)
+        .map_err(|e| format!("failed to construct OllamaChatProvider: {e}"))?
+        .with_epoch_provider(Arc::new(OllamaEpochAdapter { fence: epochs }))
+        .with_contribution_resolver(Arc::new(OllamaContribAdapter { store, session_id }));
+
+    if let Some(cb) = wrap_redacted_thinking_hook(thinking_hook, redactor.clone()) {
+        provider = provider.with_thinking_callback(cb);
+    }
+
+    Ok(BuiltProvider {
+        spec: spec.clone(),
+        provider: Arc::new(provider),
+        redactor,
+    })
+}
+
+#[cfg(feature = "provider-azure")]
+fn build_azure_provider(
+    spec: &ResolvedProviderSpec,
+    epochs: LiveEpochFence,
+    store: SqliteSessionStore,
+    session_id: SessionId,
+    system_instructions: Option<String>,
+) -> OmsResult<BuiltProvider> {
+    use oms_provider_azure::{
+        AzureAuthKind, AzureOpenAiResponsesConfig, AzureOpenAiResponsesProvider,
+        AzureReasoningEffort, ContributionResolver, EpochProvider, EpochSnapshot,
+    };
+
+    struct AzureEpochAdapter {
+        fence: LiveEpochFence,
+    }
+    impl EpochProvider for AzureEpochAdapter {
+        fn current_epochs(&self) -> EpochSnapshot {
+            let cur = self.fence.current();
+            EpochSnapshot {
+                lease_epoch: cur.lease_epoch,
+                policy_epoch: cur.policy_epoch,
+                capability_epoch: cur.capability_epoch,
+            }
+        }
+    }
+
+    struct AzureContribAdapter {
+        store: SqliteSessionStore,
+        session_id: SessionId,
+    }
+    impl ContributionResolver for AzureContribAdapter {
+        fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String> {
+            resolve_sqlite_receipt(&self.store, self.session_id, receipt)
+        }
+    }
+
+    let (env_name, secret_val) = require_first_env(
+        &["AZURE_OPENAI_API_KEY", "AZURE_OPENAI_ENTRA_TOKEN"],
+        "azure",
+    )?;
+    let auth_kind = if env_name == "AZURE_OPENAI_ENTRA_TOKEN" {
+        AzureAuthKind::EntraBearer
+    } else {
+        AzureAuthKind::ApiKeyHeader
+    };
+
+    let redactor = build_redactor_for_secrets(&[("azure_openai_secret", &secret_val)])?;
+    let secret_handle = SecretHandleId::new("azure-openai-secret")
+        .map_err(|e| format!("invalid secret handle: {e}"))?;
+    let affinity = build_account_affinity("oms-next-azure")?;
+
+    let explicit_endpoint = if !spec.endpoint_url.contains("<resource>")
+        && !spec.endpoint_url.trim().is_empty()
+    {
+        Some(spec.endpoint_url.trim().to_owned())
+    } else {
+        non_empty_env("AZURE_OPENAI_ENDPOINT").or_else(|| non_empty_env("AZURE_OPENAI_BASE_URL"))
+    };
+
+    let mut cfg = if let Some(ep) = explicit_endpoint {
+        AzureOpenAiResponsesConfig::from_base_url(
+            ep,
+            spec.model_id.clone(),
+            affinity,
+            secret_handle.clone(),
+        )
+    } else if let Some(resource) = non_empty_env("AZURE_OPENAI_RESOURCE_NAME") {
+        AzureOpenAiResponsesConfig::from_resource(
+            resource,
+            spec.model_id.clone(),
+            affinity,
+            secret_handle.clone(),
+        )
+    } else {
+        return Err(
+            "missing Azure OpenAI target: set AZURE_OPENAI_ENDPOINT or AZURE_OPENAI_RESOURCE_NAME"
+                .to_owned(),
+        );
+    }
+    .with_auth_kind(auth_kind)
+    .with_redirect_policy(RedirectPolicy::DenyAll);
+
+    if let Some(ver) = non_empty_env("AZURE_OPENAI_API_VERSION") {
+        cfg = cfg.with_api_version(ver);
+    }
+    if let Some(dep) = non_empty_env("AZURE_OPENAI_DEPLOYMENT_NAME") {
+        cfg = cfg.with_deployment_name(dep);
+    }
+    if let Some(map_str) = non_empty_env("AZURE_OPENAI_DEPLOYMENT_NAME_MAP") {
+        cfg = cfg.with_deployment_name_map_str(&map_str);
+    }
+    if let Some(sys) = system_instructions {
+        cfg = cfg.with_instructions_override(sys);
+    }
+    let effort = match spec.thinking_effort.trim().to_ascii_lowercase().as_str() {
+        "minimal" => Some(AzureReasoningEffort::Minimal),
+        "low" => Some(AzureReasoningEffort::Low),
+        "medium" => Some(AzureReasoningEffort::Medium),
+        "high" => Some(AzureReasoningEffort::High),
+        "xhigh" | "max" => Some(AzureReasoningEffort::XHigh),
+        _ => None,
+    };
+    if let Some(e) = effort {
+        cfg = cfg.with_reasoning_effort(e);
+    }
+
+    let resolved_url = cfg
+        .resolve_endpoint()
+        .map_err(|e| format!("invalid Azure OpenAI endpoint: {e}"))?;
+    let allowed_paths = if resolved_url.path().starts_with('/') && !resolved_url.path().is_empty() {
+        vec![resolved_url.path().to_owned()]
+    } else {
+        Vec::new()
+    };
+    let broker: Arc<dyn HttpCredentialBroker> = build_http_broker(
+        epochs.clone(),
+        &redactor,
+        Some((
+            secret_handle,
+            secret_val,
+            resolved_url.as_str(),
+            allowed_paths,
+        )),
+    )? as _;
+
+    let provider = AzureOpenAiResponsesProvider::new(cfg, broker)
+        .map_err(|e| format!("failed to construct AzureOpenAiResponsesProvider: {e}"))?
+        .with_epoch_provider(Arc::new(AzureEpochAdapter { fence: epochs }))
+        .with_contribution_resolver(Arc::new(AzureContribAdapter { store, session_id }));
+
+    Ok(BuiltProvider {
+        spec: spec.clone(),
+        provider: Arc::new(provider),
+        redactor,
+    })
+}
+
+#[cfg(feature = "provider-vertex")]
+fn build_vertex_provider(
+    spec: &ResolvedProviderSpec,
+    epochs: LiveEpochFence,
+    store: SqliteSessionStore,
+    session_id: SessionId,
+    system_instructions: Option<String>,
+) -> OmsResult<BuiltProvider> {
+    use oms_provider_vertex::{
+        ContributionResolver, EpochProvider, EpochSnapshot, VertexGeminiConfig,
+        VertexGeminiProvider, VertexLocation, VertexThinkingConfig, VertexThinkingLevel,
+    };
+
+    struct VertexEpochAdapter {
+        fence: LiveEpochFence,
+    }
+    impl EpochProvider for VertexEpochAdapter {
+        fn current_epochs(&self) -> EpochSnapshot {
+            let cur = self.fence.current();
+            EpochSnapshot {
+                lease_epoch: cur.lease_epoch,
+                policy_epoch: cur.policy_epoch,
+                capability_epoch: cur.capability_epoch,
+            }
+        }
+    }
+
+    struct VertexContribAdapter {
+        store: SqliteSessionStore,
+        session_id: SessionId,
+    }
+    impl ContributionResolver for VertexContribAdapter {
+        fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String> {
+            resolve_sqlite_receipt(&self.store, self.session_id, receipt)
+        }
+    }
+
+    let (_, project_id) = require_first_env(&["GOOGLE_CLOUD_PROJECT"], "vertex")?;
+    let (_, access_token) = require_first_env(
+        &["VERTEX_ACCESS_TOKEN", "GOOGLE_OAUTH_ACCESS_TOKEN"],
+        "vertex",
+    )?;
+    let location_raw =
+        non_empty_env("GOOGLE_CLOUD_LOCATION").unwrap_or_else(|| "global".to_owned());
+    let location = VertexLocation::parse(&location_raw)
+        .map_err(|e| format!("invalid GOOGLE_CLOUD_LOCATION `{location_raw}`: {e}"))?;
+
+    let redactor = build_redactor_for_secrets(&[("vertex_access_token", &access_token)])?;
+    let secret_handle = SecretHandleId::new("vertex-oauth-token")
+        .map_err(|e| format!("invalid secret handle: {e}"))?;
+    let affinity = build_account_affinity(&format!("oms-next-vertex-{project_id}"))?;
+
+    let mut cfg = VertexGeminiConfig::new(
+        project_id,
+        location,
+        spec.model_id.clone(),
+        affinity,
+        secret_handle.clone(),
+    )
+    .with_redirect_policy(RedirectPolicy::DenyAll);
+
+    if let Some(override_url) = non_empty_env("VERTEX_ENDPOINT_OVERRIDE") {
+        cfg = cfg.with_endpoint_override(override_url);
+    } else if !spec.endpoint_url.trim().is_empty()
+        && !spec.endpoint_url.contains(":streamGenerateContent")
+        && !spec.endpoint_url.contains("<project>")
+    {
+        cfg = cfg.with_endpoint_override(spec.endpoint_url.trim().to_owned());
+    }
+    if let Some(quota_proj) = non_empty_env("GOOGLE_CLOUD_QUOTA_PROJECT") {
+        cfg = cfg.with_quota_project_id(quota_proj);
+    }
+    if let Some(sys) = system_instructions {
+        cfg = cfg.with_system_instruction_override(sys);
+    }
+
+    let level = match spec.thinking_effort.trim().to_ascii_lowercase().as_str() {
+        "minimal" => Some(VertexThinkingLevel::Minimal),
+        "low" => Some(VertexThinkingLevel::Low),
+        "medium" => Some(VertexThinkingLevel::Medium),
+        "high" | "xhigh" | "max" => Some(VertexThinkingLevel::High),
+        _ => None,
+    };
+    if let Some(lvl) = level {
+        cfg = cfg.with_thinking(VertexThinkingConfig::with_level(lvl));
+    }
+
+    let resolved_url = cfg
+        .endpoint_url_for_model(&spec.model_id)
+        .map_err(|e| format!("invalid Vertex AI endpoint configuration: {e}"))?;
+    let broker: Arc<dyn HttpCredentialBroker> = build_http_broker(
+        epochs.clone(),
+        &redactor,
+        Some((
+            secret_handle,
+            access_token,
+            resolved_url.as_str(),
+            Vec::new(),
+        )),
+    )? as _;
+
+    let provider = VertexGeminiProvider::new(cfg, broker)
+        .map_err(|e| format!("failed to construct VertexGeminiProvider: {e}"))?
+        .with_epoch_provider(Arc::new(VertexEpochAdapter { fence: epochs }))
+        .with_contribution_resolver(Arc::new(VertexContribAdapter { store, session_id }));
+
+    Ok(BuiltProvider {
+        spec: spec.clone(),
+        provider: Arc::new(provider),
+        redactor,
+    })
+}
+
+#[cfg(feature = "provider-openrouter")]
+fn build_openrouter_provider(
+    spec: &ResolvedProviderSpec,
+    epochs: LiveEpochFence,
+    store: SqliteSessionStore,
+    session_id: SessionId,
+    system_instructions: Option<String>,
+    thinking_hook: Option<ThinkingDeltaHook>,
+) -> OmsResult<BuiltProvider> {
+    use oms_provider_openrouter::{
+        ContributionResolver, EpochProvider, EpochSnapshot, OpenRouterConfig, OpenRouterProvider,
+    };
+
+    struct OpenRouterEpochAdapter {
+        fence: LiveEpochFence,
+    }
+    impl EpochProvider for OpenRouterEpochAdapter {
+        fn current_epochs(&self) -> EpochSnapshot {
+            let cur = self.fence.current();
+            EpochSnapshot {
+                lease_epoch: cur.lease_epoch,
+                policy_epoch: cur.policy_epoch,
+                capability_epoch: cur.capability_epoch,
+            }
+        }
+    }
+
+    struct OpenRouterContribAdapter {
+        store: SqliteSessionStore,
+        session_id: SessionId,
+    }
+    impl ContributionResolver for OpenRouterContribAdapter {
+        fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String> {
+            resolve_sqlite_receipt(&self.store, self.session_id, receipt)
+        }
+    }
+
+    let (_, api_key) = require_first_env(&["OPENROUTER_API_KEY"], "openrouter")?;
+    let redactor = build_redactor_for_secrets(&[("openrouter_api_key", &api_key)])?;
+    let secret_handle = SecretHandleId::new("openrouter-api-key")
+        .map_err(|e| format!("invalid secret handle: {e}"))?;
+    let affinity = build_account_affinity("oms-next-openrouter")?;
+
+    let mut cfg = OpenRouterConfig::with_endpoint(
+        spec.endpoint_url.clone(),
+        spec.model_id.clone(),
+        affinity,
+        secret_handle.clone(),
+    )
+    .with_app_title("oms-next")
+    .with_anthropic_cache_control(true)
+    .with_redirect_policy(RedirectPolicy::DenyAll);
+
+    if let Some(sys) = system_instructions {
+        cfg = cfg.with_instructions_override(sys);
+    }
+    if !spec.thinking_effort.eq_ignore_ascii_case("off") && !spec.thinking_effort.trim().is_empty()
+    {
+        cfg = cfg.with_reasoning_effort(spec.thinking_effort.clone());
+    }
+
+    let broker: Arc<dyn HttpCredentialBroker> = build_http_broker(
+        epochs.clone(),
+        &redactor,
+        Some((secret_handle, api_key, &cfg.endpoint_url, Vec::new())),
+    )? as _;
+
+    let mut provider = OpenRouterProvider::new(cfg, broker)
+        .map_err(|e| format!("failed to construct OpenRouterProvider: {e}"))?
+        .with_epoch_provider(Arc::new(OpenRouterEpochAdapter { fence: epochs }))
+        .with_contribution_resolver(Arc::new(OpenRouterContribAdapter { store, session_id }));
+
+    if let Some(cb) = wrap_redacted_thinking_hook(thinking_hook, redactor.clone()) {
+        provider = provider.with_thinking_callback(cb);
+    }
+
+    Ok(BuiltProvider {
+        spec: spec.clone(),
+        provider: Arc::new(provider),
+        redactor,
+    })
+}
+
+#[cfg(feature = "provider-xai")]
+fn build_xai_provider(
+    spec: &ResolvedProviderSpec,
+    epochs: LiveEpochFence,
+    store: SqliteSessionStore,
+    session_id: SessionId,
+    system_instructions: Option<String>,
+    thinking_hook: Option<ThinkingDeltaHook>,
+) -> OmsResult<BuiltProvider> {
+    use oms_provider_xai::{
+        ContributionResolver, EpochProvider, EpochSnapshot, XaiApiDialect, XaiConfig, XaiProvider,
+        XaiReasoningEffort, XaiRegion, XAI_DEFAULT_BASE_URL, XAI_EU_WEST_1_BASE_URL,
+        XAI_US_EAST_1_BASE_URL,
+    };
+
+    struct XaiEpochAdapter {
+        fence: LiveEpochFence,
+    }
+    impl EpochProvider for XaiEpochAdapter {
+        fn current_epochs(&self) -> EpochSnapshot {
+            let cur = self.fence.current();
+            EpochSnapshot {
+                lease_epoch: cur.lease_epoch,
+                policy_epoch: cur.policy_epoch,
+                capability_epoch: cur.capability_epoch,
+            }
+        }
+    }
+
+    struct XaiContribAdapter {
+        store: SqliteSessionStore,
+        session_id: SessionId,
+    }
+    impl ContributionResolver for XaiContribAdapter {
+        fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String> {
+            resolve_sqlite_receipt(&self.store, self.session_id, receipt)
+        }
+    }
+
+    let (_, api_key) = require_first_env(&["XAI_API_KEY"], "xai")?;
+    let redactor = build_redactor_for_secrets(&[("xai_api_key", &api_key)])?;
+    let secret_handle = SecretHandleId::new("xai-api-key")
+        .map_err(|e| format!("invalid secret handle: {e}"))?;
+    let affinity = build_account_affinity("oms-next-xai")?;
+
+    let trimmed_ep = spec.endpoint_url.trim().trim_end_matches('/');
+    let dialect = if trimmed_ep.ends_with("/responses") {
+        XaiApiDialect::Responses
+    } else {
+        XaiApiDialect::ChatCompletions
+    };
+    let base_candidate = trimmed_ep
+        .strip_suffix("/chat/completions")
+        .or_else(|| trimmed_ep.strip_suffix("/responses"))
+        .unwrap_or(trimmed_ep);
+
+    let region = if base_candidate.is_empty() || base_candidate == XAI_DEFAULT_BASE_URL {
+        match non_empty_env("XAI_REGION")
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("us-east-1") => XaiRegion::UsEast1,
+            Some("eu-west-1") => XaiRegion::EuWest1,
+            _ => XaiRegion::Default,
+        }
+    } else if base_candidate == XAI_US_EAST_1_BASE_URL {
+        XaiRegion::UsEast1
+    } else if base_candidate == XAI_EU_WEST_1_BASE_URL {
+        XaiRegion::EuWest1
+    } else {
+        XaiRegion::Custom {
+            base_url: base_candidate.to_owned(),
+        }
+    };
+
+    let mut cfg = XaiConfig::new(region, spec.model_id.clone(), affinity, secret_handle.clone())
+        .with_dialect(dialect)
+        .with_redirect_policy(RedirectPolicy::DenyAll);
+
+    if let Some(sys) = system_instructions {
+        cfg = cfg.with_instructions_override(sys);
+    }
+    let effort = match spec.thinking_effort.trim().to_ascii_lowercase().as_str() {
+        "minimal" | "low" => Some(XaiReasoningEffort::Low),
+        "medium" | "high" | "xhigh" | "max" => Some(XaiReasoningEffort::High),
+        _ => None,
+    };
+    if let Some(e) = effort {
+        cfg = cfg.with_reasoning_effort(e);
+    }
+
+    let resolved_url = cfg
+        .resolved_endpoint_url()
+        .map_err(|e| format!("invalid xAI endpoint configuration: {e}"))?;
+    let parsed = Url::parse(&resolved_url)
+        .map_err(|e| format!("invalid xAI endpoint URL `{resolved_url}`: {e}"))?;
+    let allowed_paths = if parsed.path().starts_with('/') && !parsed.path().is_empty() {
+        vec![parsed.path().to_owned()]
+    } else {
+        Vec::new()
+    };
+    let broker: Arc<dyn HttpCredentialBroker> = build_http_broker(
+        epochs.clone(),
+        &redactor,
+        Some((secret_handle, api_key, &resolved_url, allowed_paths)),
+    )? as _;
+
+    let mut provider = XaiProvider::new(cfg, broker)
+        .map_err(|e| format!("failed to construct XaiProvider: {e}"))?
+        .with_epoch_provider(Arc::new(XaiEpochAdapter { fence: epochs }))
+        .with_contribution_resolver(Arc::new(XaiContribAdapter { store, session_id }));
+
+    if let Some(cb) = wrap_redacted_thinking_hook(thinking_hook, redactor.clone()) {
+        provider = provider.with_thinking_callback(cb);
+    }
+
+    Ok(BuiltProvider {
+        spec: spec.clone(),
+        provider: Arc::new(provider),
+        redactor,
+    })
+}
+
+/// Instantiate the resolved Slot 1 provider behind a scoped HTTP (or AWS SigV4) credential
+/// broker with `RedirectPolicy::DenyAll` and streaming secret redaction.
+#[allow(unused_variables)]
+pub fn build_provider(
+    spec: &ResolvedProviderSpec,
+    epochs: LiveEpochFence,
+    store: SqliteSessionStore,
+    session_id: SessionId,
+    system_instructions: Option<String>,
+    thinking_hook: Option<ThinkingDeltaHook>,
+    oms_agent_dir: Option<&Path>,
+) -> OmsResult<BuiltProvider> {
+    match spec.kind {
+        ProviderKind::OpenAi => {
+            #[cfg(feature = "provider-openai")]
+            {
+                build_openai_provider(
+                    spec,
+                    epochs,
+                    store,
+                    session_id,
+                    system_instructions,
+                    thinking_hook,
+                    oms_agent_dir,
+                )
+            }
+            #[cfg(not(feature = "provider-openai"))]
+            {
+                Err(modules::format_enable_hint(
+                    ProviderKind::OpenAi.feature_name(),
+                    None,
+                ))
+            }
+        }
+        ProviderKind::Anthropic => {
+            #[cfg(feature = "provider-anthropic")]
+            {
+                build_anthropic_provider(spec, epochs, store, session_id, system_instructions)
+            }
+            #[cfg(not(feature = "provider-anthropic"))]
+            {
+                Err(modules::format_enable_hint(
+                    ProviderKind::Anthropic.feature_name(),
+                    None,
+                ))
+            }
+        }
+        ProviderKind::Google => {
+            #[cfg(feature = "provider-google")]
+            {
+                build_google_provider(spec, epochs, store, session_id, system_instructions)
+            }
+            #[cfg(not(feature = "provider-google"))]
+            {
+                Err(modules::format_enable_hint(
+                    ProviderKind::Google.feature_name(),
+                    None,
+                ))
+            }
+        }
+        ProviderKind::Bedrock => {
+            #[cfg(feature = "provider-bedrock")]
+            {
+                build_bedrock_provider(spec, epochs, store, session_id, system_instructions)
+            }
+            #[cfg(not(feature = "provider-bedrock"))]
+            {
+                Err(modules::format_enable_hint(
+                    ProviderKind::Bedrock.feature_name(),
+                    None,
+                ))
+            }
+        }
+        ProviderKind::Ollama => {
+            #[cfg(feature = "provider-ollama")]
+            {
+                build_ollama_provider(
+                    spec,
+                    epochs,
+                    store,
+                    session_id,
+                    system_instructions,
+                    thinking_hook,
+                )
+            }
+            #[cfg(not(feature = "provider-ollama"))]
+            {
+                Err(modules::format_enable_hint(
+                    ProviderKind::Ollama.feature_name(),
+                    None,
+                ))
+            }
+        }
+        ProviderKind::Azure => {
+            #[cfg(feature = "provider-azure")]
+            {
+                build_azure_provider(spec, epochs, store, session_id, system_instructions)
+            }
+            #[cfg(not(feature = "provider-azure"))]
+            {
+                Err(modules::format_enable_hint(
+                    ProviderKind::Azure.feature_name(),
+                    None,
+                ))
+            }
+        }
+        ProviderKind::Vertex => {
+            #[cfg(feature = "provider-vertex")]
+            {
+                build_vertex_provider(spec, epochs, store, session_id, system_instructions)
+            }
+            #[cfg(not(feature = "provider-vertex"))]
+            {
+                Err(modules::format_enable_hint(
+                    ProviderKind::Vertex.feature_name(),
+                    None,
+                ))
+            }
+        }
+        ProviderKind::OpenRouter => {
+            #[cfg(feature = "provider-openrouter")]
+            {
+                build_openrouter_provider(
+                    spec,
+                    epochs,
+                    store,
+                    session_id,
+                    system_instructions,
+                    thinking_hook,
+                )
+            }
+            #[cfg(not(feature = "provider-openrouter"))]
+            {
+                Err(modules::format_enable_hint(
+                    ProviderKind::OpenRouter.feature_name(),
+                    None,
+                ))
+            }
+        }
+        ProviderKind::Xai => {
+            #[cfg(feature = "provider-xai")]
+            {
+                build_xai_provider(
+                    spec,
+                    epochs,
+                    store,
+                    session_id,
+                    system_instructions,
+                    thinking_hook,
+                )
+            }
+            #[cfg(not(feature = "provider-xai"))]
+            {
+                Err(modules::format_enable_hint(
+                    ProviderKind::Xai.feature_name(),
+                    None,
+                ))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_model_target_handles_prefixes_tags_and_effort_suffixes() {
+        assert_eq!(
+            parse_model_target("anthropic/claude-sonnet-4-6:high"),
+            (
+                Some(ProviderKind::Anthropic),
+                "claude-sonnet-4-6".to_owned(),
+                Some("high".to_owned()),
+            )
+        );
+        assert_eq!(
+            parse_model_target("openrouter/anthropic/claude-sonnet-4:medium"),
+            (
+                Some(ProviderKind::OpenRouter),
+                "anthropic/claude-sonnet-4".to_owned(),
+                Some("medium".to_owned()),
+            )
+        );
+        assert_eq!(
+            parse_model_target("ollama/qwen3:32b"),
+            (Some(ProviderKind::Ollama), "qwen3:32b".to_owned(), None)
+        );
+        assert_eq!(
+            parse_model_target("ollama/qwen3:32b:xhigh"),
+            (
+                Some(ProviderKind::Ollama),
+                "qwen3:32b".to_owned(),
+                Some("xhigh".to_owned()),
+            )
+        );
+        assert_eq!(
+            parse_model_target("gpt-5.4:high"),
+            (None, "gpt-5.4".to_owned(), Some("high".to_owned()))
+        );
+        assert_eq!(
+            parse_model_target("bedrock/us.anthropic.claude-sonnet-4-20250514-v1:0"),
+            (
+                Some(ProviderKind::Bedrock),
+                "us.anthropic.claude-sonnet-4-20250514-v1:0".to_owned(),
+                None,
+            )
+        );
+    }
+
+    #[test]
+    fn provider_kind_parse_accepts_all_aliases() {
+        assert_eq!(ProviderKind::parse("openai"), Some(ProviderKind::OpenAi));
+        assert_eq!(
+            ProviderKind::parse("openai-compat"),
+            Some(ProviderKind::OpenAi)
+        );
+        assert_eq!(ProviderKind::parse("claude"), Some(ProviderKind::Anthropic));
+        assert_eq!(ProviderKind::parse("gemini"), Some(ProviderKind::Google));
+        assert_eq!(ProviderKind::parse("aws"), Some(ProviderKind::Bedrock));
+        assert_eq!(ProviderKind::parse("grok"), Some(ProviderKind::Xai));
+        assert_eq!(ProviderKind::parse("unknown-xyz"), None);
+    }
+}

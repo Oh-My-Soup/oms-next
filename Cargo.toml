@@ -1,0 +1,161 @@
+[package]
+name = "oms-next"
+version = "0.2.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "OMS v2 (oms-next) — lean-by-default, formally verified, pick-your-own-modules Rust coding agent (opt-in providers, tools, memory, observers, middleware, and frontends)"
+repository = "https://github.com/Oh-My-Soup/oms-next"
+
+[[bin]]
+name = "oms-next"
+path = "src/main.rs"
+
+[lib]
+name = "oms_next"
+path = "src/lib.rs"
+
+[features]
+# Lean by default: ONLY the verified core engine + local memory + store/confinement + 1:1 TUI.
+# Zero providers, zero heavy tools, zero extra SDKs are compiled until you pick them!
+default = ["frontend-tui"]
+
+# Optional convenience presets (strictly opt-in; never enabled by default)
+preset-openai = ["frontend-tui", "provider-openai", "tool-files"]
+preset-anthropic = ["frontend-tui", "provider-anthropic", "tool-files", "tool-shell"]
+preset-google = ["frontend-tui", "provider-google", "tool-files"]
+preset-local = ["frontend-tui", "provider-ollama", "tool-files", "tool-board", "memory-mnemopi"]
+full = [
+    "all-providers",
+    "all-tools",
+    "memory-mnemopi",
+    "observer-observational",
+    "middleware-core",
+    "frontend-tui",
+    "frontend-acp",
+]
+
+# Opt-in Providers (1 independent repo per provider)
+all-providers = [
+    "provider-openai",
+    "provider-anthropic",
+    "provider-google",
+    "provider-bedrock",
+    "provider-ollama",
+    "provider-azure",
+    "provider-vertex",
+    "provider-openrouter",
+    "provider-xai",
+]
+provider-openai = ["dep:oms-provider-openai"]
+provider-anthropic = ["dep:oms-provider-anthropic"]
+provider-google = ["dep:oms-provider-google"]
+provider-bedrock = ["dep:oms-provider-bedrock"]
+provider-ollama = ["dep:oms-provider-ollama"]
+provider-azure = ["dep:oms-provider-azure"]
+provider-vertex = ["dep:oms-provider-vertex"]
+provider-openrouter = ["dep:oms-provider-openrouter"]
+provider-xai = ["dep:oms-provider-xai"]
+
+# Opt-in Static Tools (any tool can ALSO be loaded dynamically from signed stores without compiling it in)
+all-tools = [
+    "tool-files",
+    "tool-shell",
+    "tool-board",
+    "tool-mcp-bridge",
+    "tool-lsp",
+    "tool-dap",
+    "tool-re-disasm",
+    "tool-ssh",
+    "tool-browser",
+    "tool-desktop",
+]
+tool-files = ["dep:oms-tool-files"]
+tool-shell = ["dep:oms-tool-shell"]
+tool-board = ["dep:oms-tool-board", "dep:oms-beads-kernel", "dep:oms-board-kernel"]
+tool-mcp-bridge = ["dep:oms-tool-mcp-bridge"]
+tool-lsp = ["dep:oms-tool-lsp"]
+tool-dap = ["dep:oms-tool-dap"]
+tool-re-disasm = ["dep:oms-tool-re-disasm"]
+tool-ssh = ["dep:oms-tool-ssh"]
+tool-browser = ["dep:oms-tool-browser"]
+tool-desktop = ["dep:oms-tool-desktop"]
+
+# Opt-in Memory, Observer, Middleware & Frontends
+memory-mnemopi = ["dep:oms-memory-mnemopi"]
+observer-observational = ["dep:oms-observer-observational"]
+middleware-core = ["dep:oms-middleware-core"]
+frontend-tui = ["dep:oms-frontend-tui"]
+frontend-acp = ["dep:oms-frontend-acp"]
+
+[dependencies]
+# Minimal verified core engine, contracts, confinement, SQLite WAL, local memory, store & runtime
+oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
+oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
+oms-wire = { path = "../oms-contracts/crates/oms-wire" }
+oms-confinement = { path = "../oms-engine/crates/oms-confinement" }
+oms-kernel = { path = "../oms-engine/crates/oms-kernel" }
+oms-move-kernel = { path = "../oms-engine/crates/oms-move-kernel" }
+oms-storage-sqlite = { path = "../oms-engine/crates/oms-storage-sqlite" }
+oms-memory-local = { path = "../oms-engine/crates/oms-memory-local" }
+oms-security-runtime = { path = "../oms-engine/crates/oms-security-runtime" }
+oms-store = { path = "../oms-engine/crates/oms-store" }
+oms-daemon = { path = "../oms-engine/crates/oms-daemon" }
+oms-profile-builder = { path = "../oms-engine/crates/oms-profile-builder" }
+oms-runtime = { path = "../oms-engine/crates/oms-runtime" }
+
+# Optional Verus kernels for board/beads
+oms-beads-kernel = { path = "../oms-engine/crates/oms-beads-kernel", optional = true }
+oms-board-kernel = { path = "../oms-engine/crates/oms-board-kernel", optional = true }
+
+# Optional Providers (1 independent repo per provider)
+oms-provider-openai = { path = "../oms-provider-openai", optional = true }
+oms-provider-anthropic = { path = "../oms-provider-anthropic", optional = true }
+oms-provider-google = { path = "../oms-provider-google", optional = true }
+oms-provider-bedrock = { path = "../oms-provider-bedrock", optional = true }
+oms-provider-ollama = { path = "../oms-provider-ollama", optional = true }
+oms-provider-azure = { path = "../oms-provider-azure", optional = true }
+oms-provider-vertex = { path = "../oms-provider-vertex", optional = true }
+oms-provider-openrouter = { path = "../oms-provider-openrouter", optional = true }
+oms-provider-xai = { path = "../oms-provider-xai", optional = true }
+
+# Optional Tools (10 independent tool repos)
+oms-tool-files = { path = "../oms-tool-files", optional = true }
+oms-tool-shell = { path = "../oms-tool-shell", optional = true }
+oms-tool-board = { path = "../oms-tool-board", optional = true }
+oms-tool-mcp-bridge = { path = "../oms-tool-mcp-bridge", optional = true }
+oms-tool-lsp = { path = "../oms-tool-lsp", optional = true }
+oms-tool-dap = { path = "../oms-tool-dap", optional = true }
+oms-tool-re-disasm = { path = "../oms-tool-re-disasm", optional = true }
+oms-tool-ssh = { path = "../oms-tool-ssh", optional = true }
+oms-tool-browser = { path = "../oms-tool-browser", optional = true }
+oms-tool-desktop = { path = "../oms-tool-desktop", optional = true }
+
+# Optional Memory, Observer, Middleware & Frontends
+oms-memory-mnemopi = { path = "../oms-memory-mnemopi", optional = true }
+oms-observer-observational = { path = "../oms-observer-observational", optional = true }
+oms-middleware-core = { path = "../oms-middleware-core", optional = true }
+oms-frontend-tui = { path = "../oms-frontend-tui", optional = true }
+oms-frontend-acp = { path = "../oms-frontend-acp", optional = true }
+
+async-trait = "0.1"
+clap = { version = "4", features = ["derive"] }
+ed25519-dalek = "2"
+hex = "0.4"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = [
+    "io-std",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+toml = "0.8"
+url = "2"

@@ -1,0 +1,24 @@
+//! `oms-next` — Lean-by-default, pick-your-own-modules OMS v2 package.
+//!
+//! By default, ONLY the Verus-verified core engine, confinement supervisor, SQLite WAL
+//! session journal, lightweight local memory, signed store manager, profile builder, and
+//! 1:1 `oh-my-soup` graphical TUI are compiled in. Every provider, tool, cognitive memory
+//! system (`mnemopi`), trajectory observer (`observational`), middleware pack, and extra
+//! frontend (`acp`) is strictly opt-in via Cargo features (`oms-next module enable ...` /
+//! `./install.sh`) or loaded dynamically as OS-confined modules from signed stores.
+
+#![forbid(unsafe_code)]
+
+pub mod config;
+pub mod doctor;
+pub mod modules;
+pub mod ops;
+pub mod providers;
+pub mod runtime_stack;
+pub mod tools;
+
+#[cfg(feature = "frontend-tui")]
+pub mod tui;
+
+#[cfg(feature = "frontend-acp")]
+pub mod acp;
