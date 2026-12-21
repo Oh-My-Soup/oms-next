@@ -14,7 +14,9 @@
 use crate::config::{OmsResult, ToolPackPreset};
 use oms_contracts::{AuthorizationDomain, ExecutionContextScope, PolicyEpoch, ResourceHandleId};
 use oms_kernel::{AuthorityLayers, CapFlags, CapabilitySet, ResourceScope};
-use oms_runtime::{readonly_workspace_authority_layers, ToolHost, ToolRegistry};
+use oms_runtime::{
+    readonly_workspace_authority_layers, ToolHost, ToolRegistry, WasmComponentConfig,
+};
 use oms_security_runtime::ConfinedFsCapBroker;
 use oms_store::StoreManager;
 use serde::Serialize;
@@ -444,7 +446,8 @@ pub async fn assemble_tools(
         }
     }
 
-    // Load explicit dynamic confined store modules (works even with ZERO static tools compiled).
+    // Load explicit dynamic confined store modules (supports both ConfinedNative RPC and
+    // ConfinedComponent Wasm modules; works even with ZERO static tools compiled).
     let mut loaded_store_ids = BTreeSet::new();
     for module_id in explicit_store_modules {
         let trimmed = module_id.trim();
@@ -452,21 +455,26 @@ pub async fn assemble_tools(
             continue;
         }
         if let Err(err) = host
-            .load_active_from_store(
+            .load_active_from_store_any(
                 store_mgr,
                 trimmed,
                 context_scope,
                 policy_epoch,
                 auth_domain,
                 Arc::clone(&fs_broker),
+                WasmComponentConfig::default(),
                 &mut registry,
             )
             .await
         {
-            let _ = host.shutdown_all().await;
-            return Err(format!(
+            let shutdown_err = host.shutdown_all().await.err();
+            let mut msg = format!(
                 "failed to load verified confined store module `{trimmed}`: {err}"
-            ));
+            );
+            if let Some(se) = shutdown_err {
+                msg.push_str(&format!(" (cleanup error: {se})"));
+            }
+            return Err(msg);
         }
     }
 
@@ -476,13 +484,14 @@ pub async fn assemble_tools(
             let mid = active.identity.module_id.as_str().to_owned();
             if active.grant_check.is_authorized() && loaded_store_ids.insert(mid.clone()) {
                 if let Err(err) = host
-                    .load_active_from_store(
+                    .load_active_from_store_any(
                         store_mgr,
                         &mid,
                         context_scope,
                         policy_epoch,
                         auth_domain,
                         Arc::clone(&fs_broker),
+                        WasmComponentConfig::default(),
                         &mut registry,
                     )
                     .await

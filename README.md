@@ -108,7 +108,7 @@ Global flags: `--json` (machine-readable JSON output), `--config <path>` (custom
 ```bash
 # Interactive TUI (default when running bare `oms-next`)
 oms-next
-oms-next tui --provider anthropic --model claude-sonnet-4-5 --theme dark --shape band
+oms-next tui --provider anthropic --model claude-sonnet-4-5 --effort high --theme dark --shape band
 oms-next tui --offline --theme amethyst --shape claude
 
 # Setup, diagnostics & zero-bloat module management
@@ -120,13 +120,13 @@ oms-next module disable <mods...> [--apply] [--release]
 oms-next module apply [--release]
 
 # Single durable turn (streams assistant output live, or --json for automation)
-oms-next run "Explain the confinement boundary in this repo" --tools safe --auto-approve
+oms-next run "Explain the confinement boundary in this repo" --tools safe --effort medium --auto-approve
 
 # Provider, tool, memory & Beads DAG inspection
 oms-next providers [--json]
 oms-next tools [--json]
-oms-next memory status
-oms-next memory recall "confinement policy" --limit 5
+oms-next memory status [--workspace <dir>] [--scope user|project]
+oms-next memory recall "confinement policy" --limit 5 [--workspace <dir>] [--scope user|project]
 oms-next beads list
 oms-next beads ready
 oms-next beads add "Implement feature X" --priority 1 --actor alice
@@ -145,7 +145,7 @@ oms-next store install <module-id> --data-dir <dir> --store-root <dir> --pubkey 
 oms-next store verify <module-id> --data-dir <dir>
 oms-next store profile --data-dir <dir>
 
-oms-next session list [--data-dir <dir>]
+oms-next session list [--data-dir <dir>] [--limit 100] [--offset 0]
 oms-next session import-v3 --data-dir <dir> --jsonl <file> --session-id <n>
 oms-next session export-v4 --data-dir <dir> --session-id <n> [--out <file>]
 oms-next session import-v4 --data-dir <dir> --jsonl <file>
@@ -160,42 +160,57 @@ oms-next build --profile <oms-profile.toml> --output <dir> [--tcb-opt-in <toml>]
 
 ---
 
-## Interactive TUI Slash Commands
+## Interactive TUI Slash Commands & Input UX
 
-Inside `oms-next` (`frontend-tui`), the composer supports 1:1 `oh-my-soup` slash commands, 4 built-in themes (`dark`, `light`, `alabaster`, `amethyst`), and 8 composer shapes (`band`, `box`, `claude`, `pi`, `borderless`, `rule`, `field`, `rail`):
+Inside `oms-next` (`frontend-tui`), the composer supports 1:1 `oh-my-soup` slash commands, 4 built-in themes (`dark`, `light`, `alabaster`, `amethyst`), and 8 composer shapes (`band`, `box`, `claude`, `pi`, `borderless`, `rule`, `field`, `rail`). Visual changes via `/theme` and `/shape` persist strictly to the active `--config <path>` file (or `~/.config/oms-next/config.toml` when `--config` is not specified).
 
 | Command | Action |
 | --- | --- |
-| `/model [spec]` | Inspect or switch active model/thinking effort (`provider/model:effort`) |
-| `/provider` | List compiled & configured providers |
-| `/theme [name]` | Switch TUI theme (`dark`, `light`, `alabaster`, `amethyst`) |
-| `/shape [name]` | Switch composer frame (`band`, `box`, `claude`, `pi`, `borderless`, `rule`, `field`, `rail`) |
-| `/mode [normal\|plan\|explore]` | Switch execution mode gate |
-| `/plan` / `/goal` | Inspect or set plan / session goal |
+| `/model [spec]` | Inspect or live hot-swap active provider, model, or reasoning effort (`provider/model[:effort]`, bare model ID, or effort level `off\|minimal\|low\|medium\|high\|xhigh`) |
+| `/provider` | List compiled & configured providers or switch active provider |
+| `/theme [name]` | Switch & persist TUI theme (`dark`, `light`, `alabaster`, `amethyst`) |
+| `/shape [name]` | Switch & persist composer frame (`band`, `box`, `claude`, `pi`, `borderless`, `rule`, `field`, `rail`) |
+| `/mode [normal\|plan\|explore]` | Switch execution mode gate (`normal`, `plan`, `explore`) |
+| `/plan` / `/goal` | Inspect or set active plan / session goal |
 | `/tools` | Inspect active built-in & store-loaded confined tools |
-| `/memory [query]` | Inspect memory backend status or run recall |
-| `/beads` / `/board` | Inspect Beads ready frontier & multi-agent board state |
-| `/doctor` / `/status` / `/session` | Inspect runtime health, confinement, Verus kernels & session info |
-| `/compact` / `/clear` / `/expand` | Compact context, clear view, or toggle expanded tool/thinking output |
-| `/btw <question>` | Side-channel quick question |
+| `/memory [status\|recall <query>]` | Inspect workspace/user-scoped memory status (entries, notes, FTS count, active scope) or execute recall against `mnemopi` / `local` memory |
+| `/beads [list\|ready\|add\|claim\|close\|dep ...]` | Inspect or mutate the workspace Verus-verified Beads task DAG (`tool-board`) |
+| `/board [status\|post\|dibs\|drop\|halt\|unhalt\|rollup ...]` | Inspect or coordinate on the governed multi-agent blackboard (`tool-board`) |
+| `/doctor` / `/status` / `/session` | Inspect runtime health, confinement, Verus kernel linkage/integration & session metadata |
+| `/compact` | Compact session transcript context via Verus-verified `oms-compaction-kernel` (minimal `ShakeCompaction` stage & atomic exchange-preserving cut) |
+| `/clear` / `/expand` | Clear transcript viewport or toggle expanded tool/thinking output |
+| `/btw <question>` | Ask an ephemeral side-channel question (dedicated `/btw` composer border accent; keeps the main conversation thread clean) |
 | `/help` / `/quit` | Show slash command reference or exit cleanly |
+
+### Keyboard Shortcuts & Composer Input
+
+| Key / Input | Action |
+| --- | --- |
+| `Shift+Tab` | Cycle reasoning / thinking effort level live (immediately updates powerline chrome and active `/model` effort) |
+| `Ctrl+J` (also `Shift+Enter` / `Alt+Enter`) | Insert a newline inside a multi-line prompt without submitting |
+| `Ctrl+W` (also `Ctrl+Backspace` / `Alt+Backspace`) | Delete the previous word in the composer |
+| **Bracketed Paste** | Captures multi-line clipboard pastes atomically in terminal bracketed-paste mode, sanitizes control/escape sequences, and inserts them without prematurely submitting |
+| `Ctrl+O` | Toggle expanded tool output and reasoning panels |
+| `Ctrl+C` | Cancel active turn or exit cleanly (RAII `TerminalGuard` always disables bracketed paste and restores raw mode & alternate screen) |
 
 ---
 
 ## Formal Verification & Security Guarantees
 
-`oms-next` is backed by **8 Verus-verified Rust kernels (1,312 machine-checked proofs)**:
+`oms-next` is backed by **8 Verus-verified Rust kernels (1,315 machine-checked proofs)**:
 
-| Kernel Crate | Linked When | Machine-Checked Guarantees |
-| --- | --- | --- |
-| `oms-kernel` | Always (core) | Session state machine, tool-call barrier, capability admission, delegation non-amplification, TOCTOU-free approvals |
-| `oms-move-kernel` | Always (core) | Atomic two-phase commit (2PC) fenced cross-node session migration |
-| `oms-redaction-kernel` | Always (core) | Streaming bounded-literal secret redaction (no chunk-split secret leaks) |
-| `oms-store-kernel` | Always (core) | TUF metadata monotonicity, archive path safety, anti-shadowing & reserved-name guards |
-| `oms-beads-kernel` | `tool-board` | Strict Beads DAG acyclicity, atomic contention-free claims, character paging bounds |
-| `oms-board-kernel` | `tool-board` | Monotonic blackboard watermarks, exclusive dibs turf locking, epistemic standing |
-| `oms-mnemopi-kernel` | `memory-mnemopi` | 5-voice Reciprocal Rank Fusion (RRF), belief ledger consistency, reward counters |
-| `oms-compaction-kernel` | `middleware-core` / `tool-desktop` | ShakeCompaction valid transcript cuts, hysteresis budgets, coordinate scaling |
+5 core kernels are **always linked and executed in the core runtime path** even in lean `--no-default-features` builds, and the 3 opt-in kernels are genuinely linked and executed inside their opt-in module crates when enabled. Run `oms-next doctor` (or `oms-next doctor --json`) to inspect `total_kernels`, `linked_kernels`, and `integrated_in_runtime_path` truthfully for your active binary.
+
+| Kernel Crate | Linked & Active When | Runtime Consumer | Machine-Checked Guarantees |
+| --- | --- | --- | --- |
+| `oms-kernel` | Always (core) | `oms-runtime` | Session state machine, tool-call barrier, capability admission, delegation non-amplification, TOCTOU-free approvals |
+| `oms-move-kernel` | Always (core) | `oms-storage-sqlite` | Atomic two-phase commit (2PC) fenced cross-node session migration |
+| `oms-redaction-kernel` | Always (core) | `oms-security-runtime` | Streaming bounded-literal secret redaction (no chunk-split secret leaks) |
+| `oms-store-kernel` | Always (core) | `oms-store` | TUF metadata monotonicity, archive path safety, anti-shadowing & reserved-name guards |
+| `oms-compaction-kernel` | Always (core) + `middleware-core` / `tool-desktop` | `oms-runtime` (compaction), `oms-middleware-core` (`ShakeCompaction`), `oms-tool-desktop` (`coords`) | 80% hysteresis non-oscillation, minimal `ShakeCompaction` stages, atomic exchange-preserving transcript cuts & coordinate scaling |
+| `oms-beads-kernel` | `tool-board` (opt-in) | `oms-tool-board` | Strict Beads DAG acyclicity, atomic CAS claims, exact-minimum critical-path priority inheritance (`131` proofs), character paging bounds |
+| `oms-board-kernel` | `tool-board` (opt-in) | `oms-tool-board` | Monotonic blackboard watermarks, exclusive hierarchical `DIBS` turf locking, `HALT` write-blocking & epistemic standing |
+| `oms-mnemopi-kernel` | `memory-mnemopi` (opt-in) | `oms-memory-mnemopi` | 5-voice Reciprocal Rank Fusion (RRF), belief ledger consistency, recall suppression & conservative reward counters |
 
 Additional defense-in-depth invariants:
 - **`#![forbid(unsafe_code)]`** across `oms-next` and all core runtime/storage/store crates.

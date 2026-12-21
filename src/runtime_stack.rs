@@ -34,10 +34,34 @@ use oms_security_runtime::{
 };
 use oms_storage_sqlite::{session_blob_scope, SqliteSessionStore};
 use oms_store::{HostGrantStore, StoreManager};
+use serde::Serialize;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Explicit session creation vs resumption mode for [`RuntimeLaunchOptions`] (`H21`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionLaunchMode {
+    CreateOrResume {
+        session_id: Option<u64>,
+        branch_id: Option<u64>,
+    },
+    CreateNew,
+    LoadExisting {
+        session_id: u64,
+        branch_id: Option<u64>,
+    },
+}
+
+impl Default for SessionLaunchMode {
+    fn default() -> Self {
+        Self::CreateOrResume {
+            session_id: None,
+            branch_id: None,
+        }
+    }
+}
 
 /// Options controlling how [`build_runtime_stack`] constructs or resumes a durable session.
 #[derive(Debug, Clone)]
@@ -46,23 +70,46 @@ pub struct RuntimeLaunchOptions {
     pub data_dir: PathBuf,
     pub explicit_data_dir: bool,
     pub session_id: Option<u64>,
+    pub branch_id: Option<u64>,
+    pub require_existing_session: bool,
     pub provider_override: Option<String>,
     pub model_override: Option<String>,
     pub endpoint_override: Option<String>,
+    pub thinking_effort_override: Option<String>,
     pub tools_override: Option<ToolPackPreset>,
     pub memory_override: Option<MemoryBackendChoice>,
     pub observer_override: Option<ObserverChoice>,
     pub mode_override: Option<ExecutionModeChoice>,
+    pub goal_override: Option<String>,
     pub auto_approve: bool,
     pub yolo: bool,
     pub explicit_store_modules: Vec<String>,
     pub oms_agent_dir: Option<PathBuf>,
 }
 
+impl RuntimeLaunchOptions {
+    /// Derive the normalized [`SessionLaunchMode`] represented by these launch options.
+    pub fn launch_mode(&self) -> SessionLaunchMode {
+        match (self.require_existing_session, self.session_id) {
+            (true, Some(session_id)) => SessionLaunchMode::LoadExisting {
+                session_id,
+                branch_id: self.branch_id,
+            },
+            (false, None) => SessionLaunchMode::CreateNew,
+            _ => SessionLaunchMode::CreateOrResume {
+                session_id: self.session_id,
+                branch_id: self.branch_id,
+            },
+        }
+    }
+}
+
 /// Live wired runtime stack ready for CLI, TUI, or ACP turn execution.
 pub struct ActiveRuntimeStack {
     pub coordinator: SessionCoordinator,
     pub tool_host: ToolHost,
+    #[cfg(feature = "observer-observational")]
+    observer_handle: Option<Arc<oms_observer_observational::ObservationalObserver>>,
     pub provider_spec: ResolvedProviderSpec,
     pub redactor: StreamingLiteralRedactor,
     pub active_tool_ids: Vec<String>,
@@ -74,6 +121,142 @@ pub struct ActiveRuntimeStack {
     pub branch_id: BranchId,
     pub workspace: PathBuf,
     pub data_dir: PathBuf,
+}
+
+impl ActiveRuntimeStack {
+    /// Gracefully shut down the trajectory observer worker (`H26`), every confined RPC tool
+    /// handle registered in the coordinator, and all supervised processes in `tool_host` (`L5`).
+    ///
+    /// Always runs every teardown step even if an earlier step returns an error, collecting all
+    /// errors so no child process or background task leaks.
+    pub async fn shutdown_gracefully(&mut self) -> Result<(), String> {
+        let mut errors: Vec<String> = Vec::new();
+
+        #[cfg(feature = "observer-observational")]
+        if let Some(observer) = self.observer_handle.take() {
+            observer.shutdown(std::time::Duration::from_secs(2)).await;
+        }
+
+        if let Err(err) = self.coordinator.tools().shutdown_confined_tools().await {
+            errors.push(format!("confined tool registry shutdown failed: {err}"));
+        }
+        if let Err(err) = self.tool_host.shutdown_all().await {
+            errors.push(format!("tool host shutdown failed: {err}"));
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+}
+
+/// Resolve the configured Observational WebSocket ingest URL from persistent config or
+/// the `OMS_OBSERVER_WS_URL` environment variable (`L4`).
+pub fn resolve_observer_ws_url(cfg: &OmsNextConfig) -> Option<String> {
+    cfg.observer_ws_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            std::env::var("OMS_OBSERVER_WS_URL")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+/// Typed memory status & recall report shared across CLI, doctor, and TUI (`M12`, `L3`).
+#[derive(Debug, Clone, Serialize)]
+pub struct MemoryInspectionReport {
+    pub backend: String,
+    pub compiled: bool,
+    pub initialized: bool,
+    pub scope_label: String,
+    pub db_path: Option<String>,
+    pub entry_count: u64,
+    pub notes_count: u64,
+    pub fts_total_count: u64,
+    pub hits: Vec<serde_json::Value>,
+    pub hint: Option<String>,
+}
+
+/// Typed Beads DAG summary report preserving true `stats.ready` counts (`M13`).
+#[derive(Debug, Clone, Serialize)]
+pub struct BeadsSummaryReport {
+    pub compiled: bool,
+    pub initialized: bool,
+    pub total: usize,
+    pub open: usize,
+    pub in_progress: usize,
+    pub blocked: usize,
+    pub closed: usize,
+    pub ready_count: usize,
+    pub ready_preview: Vec<serde_json::Value>,
+    pub hint: Option<String>,
+}
+
+/// Typed governed Board store inspection report for `/board` & diagnostics (`M13`).
+#[derive(Debug, Clone, Serialize)]
+pub struct BoardSummaryReport {
+    pub compiled: bool,
+    pub initialized: bool,
+    pub db_path: String,
+    pub halted: bool,
+    pub watermark_clock: u64,
+    pub active_dibs_count: usize,
+    pub thread_count: usize,
+    pub post_count: usize,
+    pub hint: Option<String>,
+}
+
+/// Allocate a fresh unused numeric [`SessionId`] strictly greater than all existing sessions
+/// in `store`.
+pub fn allocate_next_session_id(store: &SqliteSessionStore) -> OmsResult<SessionId> {
+    const PAGE_SIZE: usize = 10_000;
+    let mut offset = 0usize;
+    let mut max_id = 0u64;
+    loop {
+        let page = store
+            .list_sessions(PAGE_SIZE, offset)
+            .map_err(|e| format!("failed listing sessions to allocate ID: {e}"))?;
+        let page_len = page.len();
+        if let Some(last) = page.last() {
+            max_id = max_id.max(last.session_id.as_u64());
+        }
+        if page_len < PAGE_SIZE {
+            break;
+        }
+        offset = offset.saturating_add(page_len);
+    }
+    let next = max_id
+        .checked_add(1)
+        .ok_or_else(|| "exhausted numeric session IDs".to_owned())?;
+    Ok(SessionId::new(next))
+}
+
+fn format_scope_label(scope: &ExecutionContextScope) -> String {
+    match scope {
+        ExecutionContextScope::UserGlobal => "user_global".to_owned(),
+        ExecutionContextScope::Profile { profile_id } => format!("profile:{profile_id}"),
+        ExecutionContextScope::Project {
+            project_fingerprint,
+            label,
+        } => match label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(lbl) => format!("project:{lbl}"),
+            None => format!("project:{}", project_fingerprint.as_hex()),
+        },
+        ExecutionContextScope::Session {
+            session_id,
+            branch_id,
+        } => format!(
+            "session:{}:branch:{}",
+            session_id.as_u64(),
+            branch_id.as_u64()
+        ),
+    }
 }
 
 #[cfg(feature = "memory-mnemopi")]
@@ -175,6 +358,12 @@ pub async fn build_runtime_stack(
     if matches!(opts.session_id, Some(0)) {
         return Err("--session-id must be >= 1".to_owned());
     }
+    if matches!(opts.branch_id, Some(0)) {
+        return Err("--branch-id must be >= 1".to_owned());
+    }
+    if opts.require_existing_session && opts.session_id.is_none() {
+        return Err("session not found: missing session_id for existing session load".to_owned());
+    }
 
     // 1. Resolve workspace confinement policy ($HOME protection + fail-closed data_dir check).
     let (context_scope, expose_workspace_root) =
@@ -225,34 +414,41 @@ pub async fn build_runtime_stack(
         fs_broker.register_root(workspace_root);
     }
 
-    // 4. Allocate or resume durable `(session_id, branch_id)`.
-    let branch_id = BranchId::initial();
-    let (session_id, should_recover) = match opts.session_id {
+    // 4. Allocate or resume durable `(session_id, branch_id)` (`H21`).
+    let (session_id, branch_id, should_recover) = match opts.session_id {
         Some(explicit_id) => {
             let sid = SessionId::new(explicit_id);
-            let exists = session_store
+            let existing_header = session_store
                 .load_header(sid)
                 .await
-                .map_err(|e| format!("failed checking session {explicit_id}: {e}"))?
-                .is_some();
-            (sid, exists)
+                .map_err(|e| format!("failed checking session {explicit_id}: {e}"))?;
+            match existing_header {
+                Some(header) => {
+                    let bid = opts
+                        .branch_id
+                        .map(BranchId::new)
+                        .unwrap_or(header.active_branch_id);
+                    (sid, bid, true)
+                }
+                None => {
+                    if opts.require_existing_session {
+                        return Err(format!("session not found: {explicit_id}"));
+                    }
+                    let bid = opts
+                        .branch_id
+                        .map(BranchId::new)
+                        .unwrap_or_else(BranchId::initial);
+                    (sid, bid, false)
+                }
+            }
         }
         None => {
-            let mut candidate = 1u64;
-            loop {
-                let sid = SessionId::new(candidate);
-                let exists = session_store
-                    .load_header(sid)
-                    .await
-                    .map_err(|e| format!("failed checking session {candidate}: {e}"))?
-                    .is_some();
-                if !exists {
-                    break (sid, false);
-                }
-                candidate = candidate
-                    .checked_add(1)
-                    .ok_or_else(|| "exhausted numeric session IDs".to_owned())?;
-            }
+            let sid = allocate_next_session_id(&session_store)?;
+            let bid = opts
+                .branch_id
+                .map(BranchId::new)
+                .unwrap_or_else(BranchId::initial);
+            (sid, bid, false)
         }
     };
 
@@ -263,11 +459,12 @@ pub async fn build_runtime_stack(
         .as_deref()
         .or_else(|| cfg.oms_agent_dir.as_deref().map(Path::new));
 
-    let provider_spec = providers::resolve_active_provider_spec(
+    let provider_spec = providers::resolve_active_provider_spec_with_effort(
         cfg,
         opts.provider_override.as_deref(),
         opts.model_override.as_deref(),
         opts.endpoint_override.as_deref(),
+        opts.thinking_effort_override.as_deref(),
         effective_agent_dir,
     )?;
 
@@ -280,15 +477,22 @@ pub async fn build_runtime_stack(
             " Execution mode is EXPLORE (read-only reconnaissance; inspect before mutating)."
         }
     };
+    let goal_clause = opts
+        .goal_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|goal| format!("\nActive session goal: {goal}"))
+        .unwrap_or_default();
     let system_instructions = if expose_workspace_root {
         format!(
-            "You are OMS v2 (oms-next), a formally verified modular Rust coding assistant. Authorized workspace filesystem root_handle is \"{}\"; pass root_handle: \"{}\" when invoking filesystem tools such as read_file or list_dir.{mode_clause}",
+            "You are OMS v2 (oms-next), a formally verified modular Rust coding assistant. Authorized workspace filesystem root_handle is \"{}\"; pass root_handle: \"{}\" when invoking filesystem tools such as read_file or list_dir.{mode_clause}{goal_clause}",
             ws_handle.as_str(),
             ws_handle.as_str()
         )
     } else {
         format!(
-            "You are OMS v2 (oms-next), a formally verified modular Rust coding assistant. Direct filesystem tool roots are disabled while launched from $HOME to protect local OMS credentials and grant stores; launch `oms-next` inside a project directory to enable workspace file tools.{mode_clause}"
+            "You are OMS v2 (oms-next), a formally verified modular Rust coding assistant. Direct filesystem tool roots are disabled while launched from $HOME to protect local OMS credentials and grant stores; launch `oms-next` inside a project directory to enable workspace file tools.{mode_clause}{goal_clause}"
         )
     };
 
@@ -436,24 +640,15 @@ pub async fn build_runtime_stack(
         });
     builder = builder.with_contribution_loader(composite_loader);
 
-    // 9. Wire Slot 2 Companion Trajectory Observer (`observational` or `off`).
+    // 9. Wire Slot 2 Companion Trajectory Observer (`observational` or `off`) (`H26`, `L4`).
     let observer_choice = opts.observer_override.unwrap_or(cfg.observer);
+    #[cfg(feature = "observer-observational")]
+    let mut observer_handle: Option<Arc<oms_observer_observational::ObservationalObserver>> = None;
     let observer_label: String = match observer_choice {
         ObserverChoice::Observational => {
             #[cfg(feature = "observer-observational")]
             {
-                let configured_ws = cfg
-                    .observer_ws_url
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToOwned::to_owned)
-                    .or_else(|| {
-                        std::env::var("OMS_OBSERVER_WS_URL")
-                            .ok()
-                            .map(|s| s.trim().to_owned())
-                            .filter(|s| !s.is_empty())
-                    });
+                let configured_ws = resolve_observer_ws_url(cfg);
                 let username = std::env::var("USER")
                     .or_else(|_| std::env::var("LOGNAME"))
                     .unwrap_or_else(|_| "user".to_owned());
@@ -479,12 +674,16 @@ pub async fn build_runtime_stack(
                         "observational (local-outbox)".to_owned(),
                     ),
                 };
-                let observer = oms_observer_observational::ObservationalObserver::start_with_options(
-                    obs_cfg,
-                    oms_observer_observational::OverflowPolicy::DropOldest,
-                    format!("oms-next-session-{}", session_id.as_u64()),
+                let observer = Arc::new(
+                    oms_observer_observational::ObservationalObserver::start_with_options(
+                        obs_cfg,
+                        oms_observer_observational::OverflowPolicy::DropOldest,
+                        format!("oms-next-session-{}", session_id.as_u64()),
+                    ),
                 );
-                builder = builder.with_observer(Arc::new(observer) as Arc<dyn oms_sdk::TrajectoryObserver>);
+                observer_handle = Some(Arc::clone(&observer));
+                builder =
+                    builder.with_observer(observer as Arc<dyn oms_sdk::TrajectoryObserver>);
                 label
             }
             #[cfg(not(feature = "observer-observational"))]
@@ -556,6 +755,10 @@ pub async fn build_runtime_stack(
         match builder.recover_session(true).await {
             Ok((coord, _report)) => coord,
             Err(err) => {
+                #[cfg(feature = "observer-observational")]
+                if let Some(obs) = observer_handle.take() {
+                    obs.shutdown(std::time::Duration::from_secs(2)).await;
+                }
                 let _ = assembled.host.shutdown_all().await;
                 return Err(format!(
                     "failed to recover session {}: {}",
@@ -568,6 +771,10 @@ pub async fn build_runtime_stack(
         match builder.create_session().await {
             Ok(coord) => coord,
             Err(err) => {
+                #[cfg(feature = "observer-observational")]
+                if let Some(obs) = observer_handle.take() {
+                    obs.shutdown(std::time::Duration::from_secs(2)).await;
+                }
                 let _ = assembled.host.shutdown_all().await;
                 return Err(format!(
                     "failed to create session {}: {}",
@@ -581,6 +788,8 @@ pub async fn build_runtime_stack(
     Ok(ActiveRuntimeStack {
         coordinator,
         tool_host: assembled.host,
+        #[cfg(feature = "observer-observational")]
+        observer_handle,
         provider_spec: built_provider.spec,
         redactor: built_provider.redactor,
         active_tool_ids: assembled.active_tool_ids,
@@ -595,56 +804,75 @@ pub async fn build_runtime_stack(
     })
 }
 
-/// Inspect persistent memory status and optionally execute a bounded recall query.
+/// Inspect persistent memory status and optionally execute a bounded recall query
+/// strictly scoped to `scope` (`M12`, `L3`).
 pub fn query_memory_status_and_recall(
     data_dir: &Path,
     choice: MemoryBackendChoice,
+    scope: &ExecutionContextScope,
     query: Option<&str>,
     limit: usize,
-) -> OmsResult<serde_json::Value> {
+) -> OmsResult<MemoryInspectionReport> {
     let bounded_limit = limit.clamp(1, 100);
     let trimmed_query = query.map(str::trim).filter(|s| !s.is_empty());
+    let scope_label = format_scope_label(scope);
 
     match choice {
-        MemoryBackendChoice::Off => Ok(json!({
-            "backend": "off",
-            "compiled": true,
-            "initialized": false,
-            "query": trimmed_query,
-            "results": [],
-        })),
+        MemoryBackendChoice::Off => Ok(MemoryInspectionReport {
+            backend: "off".to_owned(),
+            compiled: true,
+            initialized: false,
+            scope_label,
+            db_path: None,
+            entry_count: 0,
+            notes_count: 0,
+            fts_total_count: 0,
+            hits: Vec::new(),
+            hint: None,
+        }),
         MemoryBackendChoice::Mnemopi => {
             let db_path = data_dir.join("mnemopi.sqlite");
+            let db_path_str = db_path.display().to_string();
             #[cfg(feature = "memory-mnemopi")]
             {
                 if !db_path.is_file() {
-                    return Ok(json!({
-                        "backend": "mnemopi",
-                        "compiled": true,
-                        "initialized": false,
-                        "db_path": db_path,
-                        "fts_total_count": 0,
-                        "query": trimmed_query,
-                        "results": [],
-                    }));
+                    return Ok(MemoryInspectionReport {
+                        backend: "mnemopi".to_owned(),
+                        compiled: true,
+                        initialized: false,
+                        scope_label,
+                        db_path: Some(db_path_str),
+                        entry_count: 0,
+                        notes_count: 0,
+                        fts_total_count: 0,
+                        hits: Vec::new(),
+                        hint: None,
+                    });
                 }
 
                 let mem = oms_memory_mnemopi::MnemopiMemorySystem::open(&db_path)
                     .map_err(|e| format!("failed opening `{}`: {e}", db_path.display()))?;
-                let fts_total = mem.fts_total_count().unwrap_or(0);
-                let user_counts = mem
-                    .scope_counts(&ExecutionContextScope::UserGlobal)
-                    .unwrap_or_default();
+                let fts_total = u64::try_from(mem.fts_total_count().unwrap_or(0)).unwrap_or(u64::MAX);
+                let counts = mem.scope_counts(scope).unwrap_or_default();
+                let entry_count = u64::try_from(
+                    counts
+                        .working_memory
+                        .saturating_add(counts.episodic_memory)
+                        .saturating_add(counts.facts)
+                        .saturating_add(counts.triples),
+                )
+                .unwrap_or(u64::MAX);
 
-                let results: Vec<serde_json::Value> = if let Some(q) = trimmed_query {
+                let hits: Vec<serde_json::Value> = if let Some(q) = trimmed_query {
                     let opts = oms_memory_mnemopi::RecallOptions {
                         top_k: bounded_limit,
                         ..oms_memory_mnemopi::RecallOptions::default()
                     };
-                    let hits = mem
-                        .recall(&ExecutionContextScope::UserGlobal, q, &opts)
+                    let recall_hits = mem
+                        .recall(scope, q, &opts)
                         .map_err(|e| format!("mnemopi recall failed: {e}"))?;
-                    hits.into_iter()
+                    recall_hits
+                        .into_iter()
                         .map(|h| {
                             json!({
                                 "id": h.episode.id,
@@ -660,54 +888,62 @@ pub fn query_memory_status_and_recall(
                     Vec::new()
                 };
 
-                Ok(json!({
-                    "backend": "mnemopi",
-                    "compiled": true,
-                    "initialized": true,
-                    "db_path": db_path,
-                    "fts_total_count": fts_total,
-                    "user_global_counts": user_counts,
-                    "query": trimmed_query,
-                    "results": results,
-                }))
+                Ok(MemoryInspectionReport {
+                    backend: "mnemopi".to_owned(),
+                    compiled: true,
+                    initialized: true,
+                    scope_label,
+                    db_path: Some(db_path_str),
+                    entry_count,
+                    notes_count: 0,
+                    fts_total_count: fts_total,
+                    hits,
+                    hint: None,
+                })
             }
             #[cfg(not(feature = "memory-mnemopi"))]
             {
-                Ok(json!({
-                    "backend": "mnemopi",
-                    "compiled": false,
-                    "initialized": db_path.is_file(),
-                    "db_path": db_path,
-                    "query": trimmed_query,
-                    "limit": bounded_limit,
-                    "hint": crate::modules::format_enable_hint("memory-mnemopi", None),
-                    "results": [],
-                }))
+                Ok(MemoryInspectionReport {
+                    backend: "mnemopi".to_owned(),
+                    compiled: false,
+                    initialized: db_path.is_file(),
+                    scope_label,
+                    db_path: Some(db_path_str),
+                    entry_count: 0,
+                    notes_count: 0,
+                    fts_total_count: 0,
+                    hits: Vec::new(),
+                    hint: Some(crate::modules::format_enable_hint("memory-mnemopi", None)),
+                })
             }
         }
         MemoryBackendChoice::Local => {
             let db_path = data_dir.join("memory.sqlite");
+            let db_path_str = db_path.display().to_string();
             if !db_path.is_file() {
-                return Ok(json!({
-                    "backend": "local",
-                    "compiled": true,
-                    "initialized": false,
-                    "db_path": db_path,
-                    "notes_count": 0,
-                    "query": trimmed_query,
-                    "results": [],
-                }));
+                return Ok(MemoryInspectionReport {
+                    backend: "local".to_owned(),
+                    compiled: true,
+                    initialized: false,
+                    scope_label,
+                    db_path: Some(db_path_str),
+                    entry_count: 0,
+                    notes_count: 0,
+                    fts_total_count: 0,
+                    hits: Vec::new(),
+                    hint: None,
+                });
             }
 
             let mem = LocalMemorySystem::open(&db_path)
                 .map_err(|e| format!("failed opening `{}`: {e}", db_path.display()))?;
             let notes = mem
-                .list_notes(&ExecutionContextScope::UserGlobal)
+                .list_notes(scope)
                 .map_err(|e| format!("failed listing local memory notes: {e}"))?;
-            let total = notes.len();
+            let total = u64::try_from(notes.len()).unwrap_or(u64::MAX);
 
             let needle = trimmed_query.map(|q| q.to_ascii_lowercase());
-            let results: Vec<serde_json::Value> = notes
+            let hits: Vec<serde_json::Value> = notes
                 .into_iter()
                 .filter(|n| match &needle {
                     Some(q) => {
@@ -727,64 +963,182 @@ pub fn query_memory_status_and_recall(
                 })
                 .collect();
 
-            Ok(json!({
-                "backend": "local",
-                "compiled": true,
-                "initialized": true,
-                "db_path": db_path,
-                "notes_count": total,
-                "query": trimmed_query,
-                "results": results,
-            }))
+            Ok(MemoryInspectionReport {
+                backend: "local".to_owned(),
+                compiled: true,
+                initialized: true,
+                scope_label,
+                db_path: Some(db_path_str),
+                entry_count: total,
+                notes_count: total,
+                fts_total_count: 0,
+                hits,
+                hint: None,
+            })
         }
     }
 }
 
-/// Inspect the native Verus-verified Beads issue DAG summary for `workspace`.
-pub fn inspect_beads_summary(workspace: &Path) -> OmsResult<serde_json::Value> {
+/// Inspect the native Verus-verified Beads issue DAG summary for `workspace` (`M13`).
+///
+/// Always reports true total counts from `repo.stats()` (never confusing the 10-item
+/// `ready_preview` slice with `ready_count`).
+pub fn inspect_beads_summary(workspace: &Path) -> OmsResult<BeadsSummaryReport> {
     let db_path = workspace.join(".beads").join("oms-beads.sqlite");
     #[cfg(feature = "tool-board")]
     {
         if !db_path.is_file() {
-            return Ok(json!({
-                "compiled": true,
-                "initialized": false,
-                "workspace": workspace,
-                "db_path": db_path,
-            }));
+            return Ok(BeadsSummaryReport {
+                compiled: true,
+                initialized: false,
+                total: 0,
+                open: 0,
+                in_progress: 0,
+                blocked: 0,
+                closed: 0,
+                ready_count: 0,
+                ready_preview: Vec::new(),
+                hint: Some(format!(
+                    "No Beads database found at `{}`; create an issue with the `beads` tool to initialize.",
+                    db_path.display()
+                )),
+            });
         }
 
-        let repo = oms_tool_board::BeadsRepository::open(workspace)
-            .map_err(|e| format!("failed opening Beads repository in `{}`: {e}", workspace.display()))?;
+        let repo = oms_tool_board::BeadsRepository::open(workspace).map_err(|e| {
+            format!(
+                "failed opening Beads repository in `{}`: {e}",
+                workspace.display()
+            )
+        })?;
         let stats = repo
             .stats()
             .map_err(|e| format!("failed computing Beads stats: {e}"))?;
-        let in_progress = repo
-            .list(Some(oms_tool_board::BeadsIssueStatus::InProgress), 10, 0)
-            .map_err(|e| format!("failed listing in-progress beads: {e}"))?;
         let ready = repo
             .ready(10, 0)
             .map_err(|e| format!("failed listing ready beads: {e}"))?;
+        let ready_preview: Vec<serde_json::Value> = ready
+            .into_iter()
+            .filter_map(|issue| serde_json::to_value(issue).ok())
+            .collect();
 
-        Ok(json!({
-            "compiled": true,
-            "initialized": true,
-            "workspace": workspace,
-            "db_path": db_path,
-            "stats": stats,
-            "in_progress": in_progress,
-            "ready": ready,
-        }))
+        Ok(BeadsSummaryReport {
+            compiled: true,
+            initialized: true,
+            total: stats.total,
+            open: stats.open,
+            in_progress: stats.in_progress,
+            blocked: stats.blocked,
+            closed: stats.closed,
+            ready_count: stats.ready,
+            ready_preview,
+            hint: None,
+        })
     }
     #[cfg(not(feature = "tool-board"))]
     {
-        Ok(json!({
-            "compiled": false,
-            "initialized": db_path.is_file(),
-            "workspace": workspace,
-            "db_path": db_path,
-            "hint": crate::modules::format_enable_hint("tool-board", Some("oms/tool-board")),
-        }))
+        Ok(BeadsSummaryReport {
+            compiled: false,
+            initialized: db_path.is_file(),
+            total: 0,
+            open: 0,
+            in_progress: 0,
+            blocked: 0,
+            closed: 0,
+            ready_count: 0,
+            ready_preview: Vec::new(),
+            hint: Some(crate::modules::format_enable_hint(
+                "tool-board",
+                Some("oms/tool-board"),
+            )),
+        })
+    }
+}
+
+/// Inspect the governed multi-agent Board store (`<data_dir>/board.sqlite`) (`M13`).
+pub fn inspect_board_summary(data_dir: &Path) -> OmsResult<BoardSummaryReport> {
+    let db_path = data_dir.join("board.sqlite");
+    let db_path_str = db_path.display().to_string();
+    #[cfg(feature = "tool-board")]
+    {
+        if !db_path.is_file() {
+            return Ok(BoardSummaryReport {
+                compiled: true,
+                initialized: false,
+                db_path: db_path_str,
+                halted: false,
+                watermark_clock: 0,
+                active_dibs_count: 0,
+                thread_count: 0,
+                post_count: 0,
+                hint: Some(format!(
+                    "No governed Board database found at `{}`; invoke the `board` tool to initialize.",
+                    db_path.display()
+                )),
+            });
+        }
+
+        let store = oms_tool_board::BoardStore::open_path(&db_path).map_err(|e| {
+            format!(
+                "failed opening Board store `{}`: {e}",
+                db_path.display()
+            )
+        })?;
+        let turf = store
+            .turf(None)
+            .map_err(|e| format!("failed reading Board governance turf state: {e}"))?;
+        let watermark_clock = turf.watermark;
+        let halted = turf.halts.iter().any(|h| h.active);
+        let active_dibs_count = turf.locks.iter().filter(|l| !l.stale).count();
+
+        const PAGE_SIZE: usize = 200;
+        let mut thread_count = 0usize;
+        let mut post_count = 0usize;
+        let mut offset = 0usize;
+        loop {
+            let page = store
+                .threads(None, PAGE_SIZE, offset)
+                .map_err(|e| format!("failed listing Board threads: {e}"))?;
+            let page_len = page.len();
+            thread_count = thread_count.saturating_add(page_len);
+            for thread in page {
+                post_count = post_count
+                    .saturating_add(usize::try_from(thread.post_count).unwrap_or(usize::MAX));
+            }
+            if page_len < PAGE_SIZE {
+                break;
+            }
+            offset = offset.saturating_add(page_len);
+        }
+
+        Ok(BoardSummaryReport {
+            compiled: true,
+            initialized: true,
+            db_path: db_path_str,
+            halted,
+            watermark_clock,
+            active_dibs_count,
+            thread_count,
+            post_count,
+            hint: None,
+        })
+    }
+    #[cfg(not(feature = "tool-board"))]
+    {
+        Ok(BoardSummaryReport {
+            compiled: false,
+            initialized: db_path.is_file(),
+            db_path: db_path_str,
+            halted: false,
+            watermark_clock: 0,
+            active_dibs_count: 0,
+            thread_count: 0,
+            post_count: 0,
+            hint: Some(crate::modules::format_enable_hint(
+                "tool-board",
+                Some("oms/tool-board"),
+            )),
+        })
     }
 }
 

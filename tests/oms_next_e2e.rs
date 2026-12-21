@@ -262,8 +262,14 @@ fn cli_doctor_init_module_toggle_providers_tools_and_memory_json_roundtrip() {
         String::from_utf8_lossy(&doc_out.stderr)
     );
     let doc_json: Value = serde_json::from_slice(&doc_out.stdout).expect("doctor json");
-    assert_eq!(doc_json["verus"]["total_proofs"], 1312);
+    assert_eq!(doc_json["verus"]["total_proofs"], 1315);
     assert_eq!(doc_json["verus"]["kernels"].as_array().unwrap().len(), 8);
+    assert!(
+        doc_json["verus"]["integrated_in_runtime_path"]
+            .as_u64()
+            .unwrap()
+            >= 5
+    );
     assert_eq!(doc_json["providers"].as_array().unwrap().len(), 9);
     assert_eq!(doc_json["tools"].as_array().unwrap().len(), 10);
     assert_eq!(
@@ -533,6 +539,147 @@ sys.exit(proc.returncode or 0)
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "frontend-tui")]
+#[test]
+fn cli_tui_real_pty_backspace_all_encodings_and_c4_config_isolation() {
+    let dir = temp_dir("tui-bs-c4");
+    let fake_home = dir.join("home");
+    let default_cfg_path = fake_home.join(".config").join("oms-next").join("config.toml");
+    let alt_cfg_path = dir.join("alt-config.toml");
+    let data_dir = dir.join("data");
+    let ws = dir.join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&fake_home).unwrap();
+
+    // Seed default config with theme = "light" so we can verify C4 never overwrites it!
+    let default_cfg = OmsNextConfig {
+        theme: "light".to_owned(),
+        composer_shape: "box".to_owned(),
+        ..OmsNextConfig::default()
+    };
+    default_cfg.save_to_path(&default_cfg_path).unwrap();
+
+    let alt_cfg = OmsNextConfig {
+        theme: "dark".to_owned(),
+        composer_shape: "band".to_owned(),
+        ..OmsNextConfig::default()
+    };
+    alt_cfg.save_to_path(&alt_cfg_path).unwrap();
+
+    // 1. Test ALL Backspace encodings (`DEL 0x7f`, `BS 0x08`, `CSI 127 u`, `CSI 8 u`) in real PTY
+    //    AND send `/theme amethyst\r` with `--config alt_cfg_path` to verify C4 isolation!
+    let py_script = r#"
+import fcntl, os, pty, re, select, struct, subprocess, sys, termios, time
+
+bin_path, alt_cfg, data_dir, ws, fake_home = sys.argv[1:6]
+
+def run_bs_case(bs_seq):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
+    env = os.environ.copy()
+    env["TERM"] = "xterm-256color"
+    env["COLORTERM"] = "truecolor"
+    env["HOME"] = fake_home
+    env.pop("XDG_CONFIG_HOME", None)
+    proc = subprocess.Popen(
+        [bin_path, "--config", alt_cfg, "tui", "--offline", "--workspace", ws, "--data-dir", data_dir],
+        stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+    )
+    os.close(slave)
+    def drain(secs):
+        out = bytearray()
+        end = time.time() + secs
+        while time.time() < end:
+            r, _, _ = select.select([master], [], [], 0.05)
+            if r:
+                try:
+                    c = os.read(master, 65536)
+                    if not c: break
+                    out.extend(c)
+                except OSError:
+                    break
+        return bytes(out)
+    drain(0.35)
+    os.write(master, b"abc")
+    d1 = drain(0.2)
+    os.write(master, bs_seq)
+    d2 = drain(0.2)
+    os.write(master, b"\x03")
+    drain(0.25)
+    if proc.poll() is None:
+        proc.kill()
+    os.close(master)
+    c1 = re.findall(rb"\x1b\[\?25h\x1b\[\d+;(\d+)H", d1)
+    c2 = re.findall(rb"\x1b\[\?25h\x1b\[\d+;(\d+)H", d2)
+    assert c1 and c2, f"missing cursor sequences: {c1=} {c2=}"
+    col1, col2 = int(c1[-1]), int(c2[-1])
+    assert col2 == col1 - 1, f"expected backspace to move cursor left by 1: before={col1} after={col2}"
+
+for seq in [b"\x7f", b"\x08", b"\x1b[127u", b"\x1b[8u"]:
+    run_bs_case(seq)
+
+# Now run `/theme amethyst` with `--config alt_cfg` and verify only alt_cfg is updated
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
+env = os.environ.copy()
+env["TERM"] = "xterm-256color"
+env["HOME"] = fake_home
+env.pop("XDG_CONFIG_HOME", None)
+proc = subprocess.Popen(
+    [bin_path, "--config", alt_cfg, "tui", "--offline", "--workspace", ws, "--data-dir", data_dir],
+    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+)
+os.close(slave)
+def drain_master(fd, secs):
+    end = time.time() + secs
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            try:
+                if not os.read(fd, 65536):
+                    break
+            except OSError:
+                break
+drain_master(master, 0.35)
+os.write(master, b"/theme amethyst\r")
+drain_master(master, 0.35)
+os.write(master, b"\x03")
+drain_master(master, 0.5)
+proc.wait(timeout=5)
+os.close(master)
+sys.exit(proc.returncode or 0)
+"#;
+
+    let out = Command::new("python3")
+        .args([
+            "-c",
+            py_script,
+            oms_next_bin().to_str().unwrap(),
+            alt_cfg_path.to_str().unwrap(),
+            data_dir.to_str().unwrap(),
+            ws.to_str().unwrap(),
+            fake_home.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run backspace + c4 pty test");
+    assert!(
+        out.status.success(),
+        "PTY backspace/C4 test failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // C4 check: default config MUST remain untouched ("light"/"box"), alt config MUST be "amethyst"
+    let default_after = OmsNextConfig::load_from_path(&default_cfg_path).unwrap();
+    assert_eq!(default_after.theme, "light", "C4 violated: default config overwritten!");
+    assert_eq!(default_after.composer_shape, "box");
+
+    let alt_after = OmsNextConfig::load_from_path(&alt_cfg_path).unwrap();
+    assert_eq!(alt_after.theme, "amethyst", "expected alt config theme updated");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[cfg(feature = "frontend-acp")]
 #[test]
 fn cli_acp_stdio_initialize_handshake_responds_with_valid_jsonrpc() {
@@ -568,6 +715,15 @@ fn cli_acp_stdio_initialize_handshake_responds_with_valid_jsonrpc() {
             }
         });
         writeln!(stdin, "{init_req}").unwrap();
+        let load_missing = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/load",
+            "params": {
+                "sessionId": "sess-9999"
+            }
+        });
+        writeln!(stdin, "{load_missing}").unwrap();
         stdin.flush().unwrap();
     }
 
@@ -578,11 +734,20 @@ fn cli_acp_stdio_initialize_handshake_responds_with_valid_jsonrpc() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let line = stdout.lines().next().expect("expected JSON-RPC response line");
-    let resp: Value = serde_json::from_str(line).expect("valid JSON-RPC response");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(lines.len() >= 2, "expected 2 JSON-RPC responses, got: {stdout}");
+    let resp: Value = serde_json::from_str(lines[0]).expect("valid JSON-RPC response");
     assert_eq!(resp["jsonrpc"], "2.0");
     assert_eq!(resp["id"], 1);
     assert!(resp["result"]["agentInfo"]["name"].is_string());
+
+    // H21: loading a nonexistent session MUST return a JSON-RPC error instead of creating one!
+    let load_resp: Value = serde_json::from_str(lines[1]).expect("valid load JSON-RPC response");
+    assert_eq!(load_resp["id"], 2);
+    assert!(
+        load_resp["error"].is_object(),
+        "H21 violated: expected SessionNotFound error, got {load_resp}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

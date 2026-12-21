@@ -12,9 +12,12 @@ use crate::modules::{
     resolve_module_features, ModuleCatalogEntry, ModuleSlot,
 };
 use crate::providers::{discover_provider_statuses, ProviderStatus};
-use crate::runtime_stack::query_memory_status_and_recall;
+use crate::runtime_stack::{
+    query_memory_status_and_recall, resolve_observer_ws_url, MemoryInspectionReport,
+};
 use crate::tools::{all_tool_infos, ToolPackInfo};
 use oms_confinement::probe_confinement_support;
+use oms_contracts::ExecutionContextScope;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -25,7 +28,7 @@ use std::process::Command;
 /// Total formally verified Verus kernels in the `Oh-My-Soup` v2 architecture.
 const TOTAL_VERUS_KERNELS: usize = 8;
 /// Total machine-checked Verus proofs across all 8 kernels.
-const TOTAL_VERUS_PROOFS: usize = 1_312;
+const TOTAL_VERUS_PROOFS: usize = 1_315;
 
 /// Built-in themes supported by `oms-frontend-tui`.
 const BUILTIN_THEMES: &[&str] = &["dark", "light", "alabaster", "amethyst"];
@@ -69,7 +72,9 @@ pub enum BeadsAction {
 struct VerusKernelStatus {
     name: &'static str,
     linked: bool,
+    integrated: bool,
     required_feature: Option<&'static str>,
+    runtime_consumer: &'static str,
     role: &'static str,
 }
 
@@ -77,6 +82,7 @@ struct VerusKernelStatus {
 struct VerusSummary {
     total_kernels: usize,
     linked_kernels: usize,
+    integrated_in_runtime_path: usize,
     total_proofs: usize,
     kernels: Vec<VerusKernelStatus>,
 }
@@ -208,56 +214,74 @@ fn verus_kernel_statuses() -> VerusSummary {
         VerusKernelStatus {
             name: "oms-kernel",
             linked: true,
+            integrated: true,
             required_feature: None,
+            runtime_consumer: "oms-runtime",
             role: "session state machine, tool barrier, capability admission & approvals",
         },
         VerusKernelStatus {
             name: "oms-move-kernel",
             linked: true,
+            integrated: true,
             required_feature: None,
+            runtime_consumer: "oms-storage-sqlite",
             role: "atomic 2PC fenced cross-node session move protocol",
         },
         VerusKernelStatus {
             name: "oms-redaction-kernel",
             linked: true,
+            integrated: true,
             required_feature: None,
+            runtime_consumer: "oms-security-runtime",
             role: "streaming bounded-literal secret redactor",
         },
         VerusKernelStatus {
             name: "oms-store-kernel",
             linked: true,
+            integrated: true,
             required_feature: None,
+            runtime_consumer: "oms-store",
             role: "TUF monotonicity, archive safety & anti-shadowing guards",
+        },
+        VerusKernelStatus {
+            name: "oms-compaction-kernel",
+            linked: true,
+            integrated: true,
+            required_feature: None,
+            runtime_consumer: "oms-runtime (compaction), oms-middleware-core (ShakeCompaction), oms-tool-desktop (coords)",
+            role: "ShakeCompaction minimal stages, safe transcript cuts & coordinate scaling",
         },
         VerusKernelStatus {
             name: "oms-beads-kernel",
             linked: cfg!(feature = "tool-board"),
+            integrated: cfg!(feature = "tool-board"),
             required_feature: Some("tool-board"),
-            role: "Beads DAG acyclicity, atomic claims & character paging",
+            runtime_consumer: "oms-tool-board",
+            role: "Beads DAG acyclicity, atomic CAS claims, priority inheritance & paging",
         },
         VerusKernelStatus {
             name: "oms-board-kernel",
             linked: cfg!(feature = "tool-board"),
+            integrated: cfg!(feature = "tool-board"),
             required_feature: Some("tool-board"),
+            runtime_consumer: "oms-tool-board",
             role: "governed multi-agent blackboard watermarks, dibs & standing",
         },
         VerusKernelStatus {
             name: "oms-mnemopi-kernel",
             linked: cfg!(feature = "memory-mnemopi"),
+            integrated: cfg!(feature = "memory-mnemopi"),
             required_feature: Some("memory-mnemopi"),
-            role: "Mnemopi 5-voice RRF fusion & belief ledger invariants",
-        },
-        VerusKernelStatus {
-            name: "oms-compaction-kernel",
-            linked: cfg!(any(feature = "middleware-core", feature = "tool-desktop")),
-            required_feature: Some("middleware-core"),
-            role: "ShakeCompaction safe transcript cuts & coordinate scaling",
+            runtime_consumer: "oms-memory-mnemopi",
+            role: "Mnemopi 5-voice RRF fusion, belief ledger & conservative reward counters",
         },
     ];
     let linked_kernels = kernels.iter().filter(|k| k.linked).count();
+    let integrated_in_runtime_path = kernels.iter().filter(|k| k.integrated).count();
     VerusSummary {
         total_kernels: TOTAL_VERUS_KERNELS,
         linked_kernels,
+        integrated_in_runtime_path,
         total_proofs: TOTAL_VERUS_PROOFS,
         kernels,
     }
@@ -406,10 +430,7 @@ pub fn run_doctor(
     let observer = ObserverSlotReport {
         configured: cfg.observer.as_str(),
         observational_compiled: cfg!(feature = "observer-observational"),
-        ws_url_configured: cfg
-            .observer_ws_url
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty()),
+        ws_url_configured: resolve_observer_ws_url(cfg).is_some(),
     };
 
     let middleware = MiddlewareSlotReport {
@@ -459,17 +480,31 @@ pub fn run_doctor(
     println!("══════════════════════════════════════════════════════════════════════");
 
     println!(
-        "\n◆ Verus Formal Verification ({}/{} kernels linked in this build; {} total proofs):",
-        report.verus.linked_kernels, report.verus.total_kernels, report.verus.total_proofs
+        "\n◆ Verus Formal Verification ({}/{} kernels linked, {}/{} integrated in runtime path; {} total proofs):",
+        report.verus.linked_kernels,
+        report.verus.total_kernels,
+        report.verus.integrated_in_runtime_path,
+        report.verus.total_kernels,
+        report.verus.total_proofs
     );
     for k in &report.verus.kernels {
-        let mark = if k.linked { "✓" } else { "○" };
+        let mark = if k.linked && k.integrated {
+            "✓"
+        } else if k.linked {
+            "◆"
+        } else {
+            "○"
+        };
         let origin = match k.required_feature {
             Some(f) if !k.linked => format!("opt-in ({f})"),
-            Some(f) => format!("linked ({f})"),
-            None => "core (always linked)".to_owned(),
+            Some(f) if k.integrated => format!("linked+active ({f})"),
+            Some(f) => format!("linked-only ({f})"),
+            None => "core (always active)".to_owned(),
         };
-        println!("  {mark} {:<22} {:<24} {}", k.name, origin, k.role);
+        println!(
+            "  {mark} {:<22} {:<26} [{}] {}",
+            k.name, origin, k.runtime_consumer, k.role
+        );
     }
 
     println!("\n◆ OS Confinement (Fail-Closed Landlock + seccomp-BPF):");
@@ -676,6 +711,29 @@ fn prompt_stdin_yn(prompt: &str, default_yes: bool) -> OmsResult<bool> {
     }
 }
 
+fn derive_tools_setting_from_modules(enabled_modules: &[String]) -> String {
+    let enabled_set: BTreeSet<&str> = enabled_modules.iter().map(String::as_str).collect();
+    let selected_tools: Vec<&str> = all_module_entries()
+        .into_iter()
+        .filter(|e| e.slot == ModuleSlot::Tool && enabled_set.contains(e.feature))
+        .map(|e| e.short_name)
+        .collect();
+    if selected_tools.is_empty() {
+        "none".to_owned()
+    } else {
+        selected_tools.join(",")
+    }
+}
+
+fn any_tool_module<'a>(features: impl IntoIterator<Item = &'a str>) -> bool {
+    let tool_features: BTreeSet<&'static str> = all_module_entries()
+        .into_iter()
+        .filter(|e| e.slot == ModuleSlot::Tool)
+        .map(|e| e.feature)
+        .collect();
+    features.into_iter().any(|f| tool_features.contains(f))
+}
+
 fn parse_csv_modules(raw: &str) -> OmsResult<Vec<String>> {
     let mut out = Vec::new();
     for part in raw.split(',') {
@@ -867,6 +925,7 @@ pub fn run_init_wizard_with_path(
     }
 
     cfg.enabled_modules = chosen;
+    cfg.tools = derive_tools_setting_from_modules(&cfg.enabled_modules);
     cfg.memory = if cfg
         .enabled_modules
         .iter()
@@ -901,6 +960,7 @@ pub fn run_init_wizard_with_path(
 
     println!("\n✓ Saved secret-free configuration to {} (mode 0600)", saved_path.display());
     println!("  enabled_modules : {selected_label}");
+    println!("  tools           : {}", cfg.tools);
     println!("  memory          : {}", cfg.memory.as_str());
     println!("  observer        : {}", cfg.observer.as_str());
     println!("  theme / shape   : {} / {}", cfg.theme, cfg.composer_shape);
@@ -1043,6 +1103,9 @@ pub fn run_module_enable_with_path(
     updated.extend(resolved.iter().cloned());
     cfg.enabled_modules = normalize_feature_list(&updated);
 
+    if any_tool_module(resolved.iter().map(String::as_str)) {
+        cfg.tools = derive_tools_setting_from_modules(&cfg.enabled_modules);
+    }
     if resolved.iter().any(|f| f == "memory-mnemopi") {
         cfg.memory = MemoryBackendChoice::Mnemopi;
     }
@@ -1124,6 +1187,9 @@ pub fn run_module_disable_with_path(
         .filter(|m| !to_remove.contains(m))
         .collect();
 
+    if any_tool_module(to_remove.iter().map(String::as_str)) {
+        cfg.tools = derive_tools_setting_from_modules(&cfg.enabled_modules);
+    }
     if to_remove.contains("memory-mnemopi") && cfg.memory == MemoryBackendChoice::Mnemopi {
         cfg.memory = MemoryBackendChoice::Local;
     }
@@ -1305,55 +1371,64 @@ pub fn run_tools_cmd(json_out: bool) -> OmsResult<()> {
 pub fn run_memory_cmd(
     data_dir: &Path,
     choice: MemoryBackendChoice,
+    scope: &ExecutionContextScope,
     query: Option<&str>,
     limit: usize,
     json_out: bool,
 ) -> OmsResult<()> {
-    let report = query_memory_status_and_recall(data_dir, choice, query, limit)?;
+    let report: MemoryInspectionReport =
+        query_memory_status_and_recall(data_dir, choice, scope, query, limit)?;
 
     if json_out {
         return print_json(&report);
     }
 
-    let backend = json_str_field(&report, &["backend"]).unwrap_or(choice.as_str());
-    let compiled = report
-        .get("compiled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let initialized = report
-        .get("initialized")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    println!("oms-next Memory ({backend}):");
-    println!("  compiled    : {compiled}");
-    println!("  initialized : {initialized}");
-    if let Some(db_path) = json_str_field(&report, &["db_path"]) {
+    let report_val = serde_json::to_value(&report)
+        .map_err(|e| format!("failed formatting memory inspection report: {e}"))?;
+
+    println!("oms-next Memory ({}):", report.backend);
+    println!("  compiled    : {}", report.compiled);
+    println!("  initialized : {}", report.initialized);
+    println!("  scope       : {}", report.scope_label);
+    if let Some(db_path) = json_str_field(&report_val, &["db_path"]) {
         println!("  db_path     : {db_path}");
     }
-    if let Some(count) = report
-        .get("fts_total_count")
-        .or_else(|| report.get("notes_count"))
-        .and_then(Value::as_u64)
-    {
-        println!("  entries     : {count}");
+    if let Some(entry_count) = report_val.get("entry_count").and_then(Value::as_u64) {
+        println!("  entry_count : {entry_count}");
     }
-    if let Some(hint) = json_str_field(&report, &["hint"]) {
+    if let Some(notes_count) = report_val.get("notes_count").and_then(Value::as_u64) {
+        println!("  notes_count : {notes_count}");
+    }
+    if let Some(fts_total) = report_val.get("fts_total_count").and_then(Value::as_u64) {
+        println!("  fts_total   : {fts_total}");
+    }
+    if let Some(hint) = json_str_field(&report_val, &["hint"]) {
         println!("\n{hint}");
     }
 
-    if let Some(q) = query {
+    if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
         println!("  query       : {q}");
-        let hits = report.get("results").and_then(Value::as_array);
+        let hits = report_val
+            .get("hits")
+            .or_else(|| report_val.get("results"))
+            .and_then(Value::as_array);
         match hits {
             Some(arr) if !arr.is_empty() => {
                 println!("  matches     : {}", arr.len());
                 for (idx, item) in arr.iter().enumerate() {
-                    let key = json_str_field(item, &["key", "id"]).unwrap_or("");
-                    let body = json_str_field(item, &["content", "value", "text"]).unwrap_or("");
+                    let key =
+                        json_str_field(item, &["key", "id", "title", "label"]).unwrap_or("");
+                    let body = json_str_field(item, &["content", "value", "text", "snippet"])
+                        .unwrap_or("");
+                    let score_suffix = item
+                        .get("score")
+                        .and_then(Value::as_f64)
+                        .map(|s| format!(" (score={s:.3})"))
+                        .unwrap_or_default();
                     if !key.is_empty() && !body.is_empty() {
-                        println!("    {}. [{}] {}", idx + 1, key, body);
+                        println!("    {}. [{}]{} {}", idx + 1, key, score_suffix, body);
                     } else if !body.is_empty() {
-                        println!("    {}. {}", idx + 1, body);
+                        println!("    {}.{} {}", idx + 1, score_suffix, body);
                     } else {
                         println!("    {}. {}", idx + 1, item);
                     }

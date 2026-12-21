@@ -124,6 +124,16 @@ struct RunTurnOutput {
     active_tools: Vec<String>,
 }
 
+#[derive(Debug, Default)]
+struct EventStreamStats {
+    streamed_bytes: usize,
+    lagged: bool,
+    dropped_events: u64,
+    streamed_text: String,
+    reasoning_text: String,
+    ended_with_newline: bool,
+}
+
 /// Execute a single durable turn via `build_runtime_stack`, streaming live text deltas to stdout.
 pub async fn run_single_turn(
     cfg: &OmsNextConfig,
@@ -154,14 +164,21 @@ pub async fn run_single_turn(
     let mut event_rx = stack.coordinator.subscribe_events();
     let stream_human = !json_out;
     let event_task = tokio::spawn(async move {
-        let mut saw_text_delta = false;
+        let mut stats = EventStreamStats::default();
         loop {
             match event_rx.recv().await {
                 Ok(EngineEvent::AssistantTextDelta { delta, .. }) => {
                     if stream_human && !delta.is_empty() {
                         print!("{delta}");
                         let _ = std::io::stdout().flush();
-                        saw_text_delta = true;
+                        stats.streamed_bytes = stats.streamed_bytes.saturating_add(delta.len());
+                        stats.streamed_text.push_str(&delta);
+                        stats.ended_with_newline = delta.ends_with('\n');
+                    }
+                }
+                Ok(EngineEvent::AssistantReasoningDelta { delta, .. }) => {
+                    if !delta.is_empty() {
+                        stats.reasoning_text.push_str(&delta);
                     }
                 }
                 Ok(EngineEvent::ToolCallStatus {
@@ -197,6 +214,15 @@ pub async fn run_single_turn(
                         );
                     }
                 }
+                Ok(EngineEvent::TurnFailed { code, message, .. }) => {
+                    if stream_human {
+                        if stats.streamed_bytes > 0 && !stats.ended_with_newline {
+                            println!();
+                            stats.ended_with_newline = true;
+                        }
+                        eprintln!("[turn_failed:{code}] {message}");
+                    }
+                }
                 Ok(EngineEvent::Warning { code, message }) => {
                     if stream_human {
                         eprintln!("[warning:{code}] {message}");
@@ -208,19 +234,27 @@ pub async fn run_single_turn(
                     }
                 }
                 Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    stats.lagged = true;
+                    stats.dropped_events = stats.dropped_events.saturating_add(skipped);
+                    if stream_human {
+                        eprintln!(
+                            "[warning:event_stream_lagged] dropped {skipped} event(s); final output will be reconciled"
+                        );
+                    }
+                    continue;
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
-        if stream_human && saw_text_delta {
+        if stream_human && stats.streamed_bytes > 0 && !stats.ended_with_newline {
             println!();
         }
-        saw_text_delta
+        stats
     });
 
     let turn_res = stack.coordinator.run_turn(prompt).await;
-    let shutdown_tools_res = stack.coordinator.tools().shutdown_confined_tools().await;
-    let shutdown_host_res = stack.tool_host.shutdown_all().await;
+    let shutdown_res = stack.shutdown_gracefully().await;
 
     let session_id = stack.session_id.as_u64();
     let branch_id = stack.branch_id.as_u64();
@@ -230,25 +264,31 @@ pub async fn run_single_turn(
     let redactor = stack.redactor.clone();
 
     drop(stack);
-    let saw_text_delta = event_task.await.unwrap_or(false);
+    let stream_stats = event_task.await.unwrap_or_default();
+
+    if let Err(err) = shutdown_res {
+        let scrubbed = scrub_with_redactor(&redactor, &err);
+        eprintln!("[warning:shutdown] {scrubbed}");
+    }
 
     let summary = turn_res.map_err(|e| {
         let raw = format!("turn execution failed: {e}");
         scrub_with_redactor(&redactor, &raw)
     })?;
-    if let Err(err) = shutdown_tools_res {
-        return Err(format!("failed shutting down confined tools: {err}"));
-    }
-    if let Err(err) = shutdown_host_res {
-        return Err(format!("failed shutting down tool host: {err}"));
-    }
 
     let final_text = scrub_with_redactor(&redactor, &summary.final_text);
-    let thinking_summary = thinking_buf
-        .lock()
-        .ok()
-        .map(|raw| scrub_with_redactor(&redactor, raw.trim()))
-        .filter(|s| !s.is_empty());
+    let thinking_summary = {
+        let event_reasoning = scrub_with_redactor(&redactor, stream_stats.reasoning_text.trim());
+        if !event_reasoning.is_empty() {
+            Some(event_reasoning)
+        } else {
+            thinking_buf
+                .lock()
+                .ok()
+                .map(|raw| scrub_with_redactor(&redactor, raw.trim()))
+                .filter(|s| !s.is_empty())
+        }
+    };
 
     if json_out {
         let out = RunTurnOutput {
@@ -264,7 +304,20 @@ pub async fn run_single_turn(
         };
         print_json(&out)?;
     } else {
-        if !saw_text_delta && !final_text.is_empty() {
+        if stream_stats.streamed_bytes == 0 {
+            if !final_text.is_empty() {
+                println!("{final_text}");
+            }
+        } else if stream_stats.lagged
+            && !final_text.is_empty()
+            && final_text != stream_stats.streamed_text
+        {
+            eprintln!(
+                "[warning:stream_reconciled] event stream lagged ({} dropped; streamed {} of {} bytes); emitting reconciled final output:",
+                stream_stats.dropped_events,
+                stream_stats.streamed_bytes,
+                final_text.len()
+            );
             println!("{final_text}");
         }
         if let Some(ref thought) = thinking_summary {
@@ -806,7 +859,8 @@ struct SessionListItem {
     move_state: String,
     context_key: String,
     title: Option<String>,
-    message_count: usize,
+    message_count: u64,
+    created_at_unix_ms: u64,
     updated_at_unix_ms: u64,
 }
 
@@ -861,43 +915,42 @@ struct SessionRecoverMoveOutput {
     dest_move_state: Option<String>,
 }
 
-pub async fn run_session_list(data_dir: &Path, max_scan: u64, json_out: bool) -> OmsResult<()> {
+pub async fn run_session_list(
+    data_dir: &Path,
+    limit: usize,
+    offset: usize,
+    json_out: bool,
+) -> OmsResult<()> {
     let db_path = data_dir.join("sessions.sqlite");
     let mut items = Vec::new();
 
     if db_path.is_file() {
         let store = SqliteSessionStore::open(&db_path)
             .map_err(|e| format!("failed to open `{}`: {e}", db_path.display()))?;
-        let upper = max_scan.clamp(1, 10_000);
-        for candidate in 1..=upper {
-            let sid = SessionId::new(candidate);
-            let Some(header) = store
+        let listed = store
+            .list_sessions(limit, offset)
+            .map_err(|e| format!("failed listing sessions in `{}`: {e}", db_path.display()))?;
+        for row in listed {
+            let sid = row.session_id;
+            let title = store.get_title(sid).ok().flatten();
+            let context_key = store
                 .load_header(sid)
                 .await
-                .map_err(|e| format!("failed inspecting session {candidate}: {e}"))?
-            else {
-                continue;
-            };
-            let title = store.get_title(sid).ok().flatten();
-            let move_state = store
-                .move_state(sid)
-                .map(|ms| format!("{ms:?}"))
-                .unwrap_or_else(|_| "Unknown".to_owned());
-            let message_count = store
-                .load_transcript(sid, header.active_branch_id)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0);
+                .ok()
+                .flatten()
+                .map(|h| execution_context_key(&h.context_scope))
+                .unwrap_or_else(|| "unknown".to_owned());
             items.push(SessionListItem {
-                session_id: header.session_id.as_u64(),
-                active_branch_id: header.active_branch_id.as_u64(),
-                revision: header.revision,
-                lease_epoch: header.lease_epoch.as_u64(),
-                move_state,
-                context_key: execution_context_key(&header.context_scope),
+                session_id: sid.as_u64(),
+                active_branch_id: row.active_branch_id.as_u64(),
+                revision: row.revision,
+                lease_epoch: row.lease_epoch.as_u64(),
+                move_state: row.move_state,
+                context_key,
                 title,
-                message_count,
-                updated_at_unix_ms: header.updated_at_unix_ms,
+                message_count: row.message_count,
+                created_at_unix_ms: row.created_at_unix_ms,
+                updated_at_unix_ms: row.updated_at_unix_ms,
             });
         }
     }
@@ -1111,34 +1164,26 @@ pub fn run_session_move(
         )
     })?;
 
-    let tx_id_raw = match tx_id {
+    let sid = SessionId::new(session_id);
+    let src_node = NodeId::new(source_node_id);
+    let dst_node = NodeId::new(dest_node_id);
+
+    let move_tx_id = match tx_id {
         Some(0) => return Err("--tx-id must be >= 1".to_owned()),
-        Some(explicit) => explicit,
-        None => {
-            let mut candidate = 1u64;
-            loop {
-                let exists = coordinator
-                    .load_transaction(MoveTxId::new(candidate))
-                    .map_err(|e| format!("failed probing coordinator tx_id {candidate}: {e}"))?
-                    .is_some();
-                if !exists {
-                    break candidate;
-                }
-                candidate = candidate
-                    .checked_add(1)
-                    .ok_or_else(|| "exhausted 2PC move transaction IDs".to_owned())?;
-            }
-        }
+        Some(explicit) => MoveTxId::new(explicit),
+        None => coordinator
+            .reserve_next_move_tx(sid, src_node, dst_node)
+            .map_err(|e| format!("failed atomically reserving 2PC move tx_id: {e}"))?,
     };
 
     let report = execute_two_phase_session_move(
         &coordinator,
         &source,
         &dest,
-        MoveTxId::new(tx_id_raw),
-        SessionId::new(session_id),
-        NodeId::new(source_node_id),
-        NodeId::new(dest_node_id),
+        move_tx_id,
+        sid,
+        src_node,
+        dst_node,
         EngineId::new(new_writer_raw),
     )
     .map_err(|e| format!("2PC session move failed: {e}"))?;

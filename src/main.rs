@@ -4,9 +4,10 @@
 #![forbid(unsafe_code)]
 
 use clap::{Args, Parser, Subcommand};
+use oms_contracts::ExecutionContextScope;
 use oms_next::config::{
-    default_data_dir, ExecutionModeChoice, MemoryBackendChoice, ObserverChoice, OmsNextConfig,
-    OmsResult, ToolPackPreset,
+    default_data_dir, resolve_workspace_policy, ExecutionModeChoice, MemoryBackendChoice,
+    ObserverChoice, OmsNextConfig, OmsResult, ToolPackPreset,
 };
 use oms_next::doctor::{
     apply_module_selection, run_beads_cmd, run_doctor, run_init_wizard_with_path, run_memory_cmd,
@@ -20,7 +21,7 @@ use oms_next::ops::{
     run_store_install, run_store_publish_dev, run_store_verify,
 };
 use oms_next::runtime_stack::RuntimeLaunchOptions;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Debug, Parser)]
@@ -107,6 +108,9 @@ struct TuiArgs {
     /// Model selector override (`provider/model[:effort]` or bare model ID).
     #[arg(long)]
     model: Option<String>,
+    /// Thinking/reasoning effort override (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`).
+    #[arg(long)]
+    effort: Option<String>,
     /// Custom provider endpoint URL override.
     #[arg(long)]
     endpoint: Option<String>,
@@ -238,6 +242,9 @@ struct RunArgs {
     /// Model selector override.
     #[arg(long)]
     model: Option<String>,
+    /// Thinking/reasoning effort override (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`).
+    #[arg(long)]
+    effort: Option<String>,
     /// Custom provider endpoint URL override.
     #[arg(long)]
     endpoint: Option<String>,
@@ -271,12 +278,18 @@ struct RunArgs {
 enum MemoryCommands {
     /// Show memory backend status & entry count.
     Status {
+        /// Workspace directory used to resolve project memory scope (defaults to current working directory).
+        #[arg(long)]
+        workspace: Option<PathBuf>,
         /// Local OMS host data directory.
         #[arg(long)]
         data_dir: Option<PathBuf>,
         /// Memory backend override (`mnemopi`, `local`, `off`).
         #[arg(long)]
         backend: Option<String>,
+        /// Explicit memory scope override (`user` or `project`).
+        #[arg(long)]
+        scope: Option<String>,
     },
     /// Query persistent memory for matching notes / beliefs.
     Recall {
@@ -285,12 +298,18 @@ enum MemoryCommands {
         /// Maximum entries to return.
         #[arg(long, default_value_t = 10)]
         limit: usize,
+        /// Workspace directory used to resolve project memory scope (defaults to current working directory).
+        #[arg(long)]
+        workspace: Option<PathBuf>,
         /// Local OMS host data directory.
         #[arg(long)]
         data_dir: Option<PathBuf>,
         /// Memory backend override (`mnemopi`, `local`, `off`).
         #[arg(long)]
         backend: Option<String>,
+        /// Explicit memory scope override (`user` or `project`).
+        #[arg(long)]
+        scope: Option<String>,
     },
 }
 
@@ -465,9 +484,12 @@ enum SessionCommands {
     List {
         #[arg(long)]
         data_dir: Option<PathBuf>,
-        /// Maximum sequential session ID to scan.
-        #[arg(long, default_value_t = 1024)]
-        limit: u64,
+        /// Maximum number of sessions to return.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// Pagination offset into sessions ordered by session_id ASC.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
     },
     /// Atomically import a legacy `oh-my-soup` JSONL v3 session into SQLite WAL.
     ImportV3 {
@@ -608,6 +630,52 @@ fn parse_optional_mode(raw: Option<&str>) -> OmsResult<Option<ExecutionModeChoic
     }
 }
 
+fn parse_optional_effort(raw: Option<&str>) -> OmsResult<Option<String>> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            let norm = s.to_ascii_lowercase();
+            if matches!(
+                norm.as_str(),
+                "off" | "minimal" | "low" | "medium" | "high" | "xhigh"
+            ) {
+                Ok(Some(norm))
+            } else {
+                Err(format!(
+                    "invalid --effort `{s}` (expected `off`, `minimal`, `low`, `medium`, `high`, or `xhigh`)"
+                ))
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+fn resolve_memory_scope(
+    workspace: Option<PathBuf>,
+    data_dir: &Path,
+    explicit_data_dir: bool,
+    scope_override: Option<&str>,
+) -> OmsResult<ExecutionContextScope> {
+    let ws = workspace.unwrap_or_else(default_workspace);
+    match scope_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw)
+            if raw.eq_ignore_ascii_case("user") || raw.eq_ignore_ascii_case("user_global") =>
+        {
+            Ok(ExecutionContextScope::UserGlobal)
+        }
+        Some(raw) if raw.eq_ignore_ascii_case("project") => {
+            let canonical_ws = std::fs::canonicalize(&ws).unwrap_or(ws);
+            Ok(oms_store::project_context_scope(&canonical_ws))
+        }
+        Some(raw) => Err(format!(
+            "invalid --scope `{raw}` (expected `user` or `project`)"
+        )),
+        None => {
+            let (scope, _expose) = resolve_workspace_policy(&ws, data_dir, explicit_data_dir)?;
+            Ok(scope)
+        }
+    }
+}
+
 #[cfg(feature = "frontend-tui")]
 fn build_launch_options_from_tui(args: &TuiArgs) -> OmsResult<RuntimeLaunchOptions> {
     if matches!(args.session_id, Some(0)) {
@@ -619,13 +687,17 @@ fn build_launch_options_from_tui(args: &TuiArgs) -> OmsResult<RuntimeLaunchOptio
         data_dir: args.data_dir.clone().unwrap_or_else(default_data_dir),
         explicit_data_dir,
         session_id: args.session_id,
+        branch_id: None,
+        require_existing_session: false,
         provider_override: args.provider.clone(),
         model_override: args.model.clone(),
         endpoint_override: args.endpoint.clone(),
+        thinking_effort_override: parse_optional_effort(args.effort.as_deref())?,
         tools_override: args.tools.as_deref().map(ToolPackPreset::parse),
         memory_override: parse_optional_memory(args.memory.as_deref())?,
         observer_override: parse_optional_observer(args.observer.as_deref())?,
         mode_override: parse_optional_mode(args.mode.as_deref())?,
+        goal_override: None,
         explicit_store_modules: args.modules.clone(),
         auto_approve: args.auto_approve,
         yolo: args.yolo,
@@ -643,13 +715,17 @@ fn build_launch_options_from_run(args: &RunArgs) -> OmsResult<RuntimeLaunchOptio
         data_dir: args.data_dir.clone().unwrap_or_else(default_data_dir),
         explicit_data_dir,
         session_id: args.session_id,
+        branch_id: None,
+        require_existing_session: false,
         provider_override: args.provider.clone(),
         model_override: args.model.clone(),
         endpoint_override: args.endpoint.clone(),
+        thinking_effort_override: parse_optional_effort(args.effort.as_deref())?,
         tools_override: args.tools.as_deref().map(ToolPackPreset::parse),
         memory_override: parse_optional_memory(args.memory.as_deref())?,
         observer_override: parse_optional_observer(args.observer.as_deref())?,
         mode_override: parse_optional_mode(args.mode.as_deref())?,
+        goal_override: None,
         explicit_store_modules: args.modules.clone(),
         auto_approve: args.auto_approve,
         yolo: args.yolo,
@@ -665,13 +741,17 @@ fn build_launch_options_from_acp(args: &AcpArgs) -> OmsResult<RuntimeLaunchOptio
         data_dir: args.data_dir.clone().unwrap_or_else(default_data_dir),
         explicit_data_dir,
         session_id: None,
+        branch_id: None,
+        require_existing_session: false,
         provider_override: args.provider.clone(),
         model_override: args.model.clone(),
         endpoint_override: None,
+        thinking_effort_override: None,
         tools_override: args.tools.as_deref().map(ToolPackPreset::parse),
         memory_override: parse_optional_memory(args.memory.as_deref())?,
         observer_override: None,
         mode_override: None,
+        goal_override: None,
         explicit_store_modules: Vec::new(),
         auto_approve: args.auto_approve,
         yolo: false,
@@ -715,8 +795,8 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
     };
 
     match cli.command {
-        None => dispatch_bare_default(cfg, json_out).await,
-        Some(Commands::Tui(args)) => dispatch_tui(cfg, args).await,
+        None => dispatch_bare_default(cfg, config_override, json_out).await,
+        Some(Commands::Tui(args)) => dispatch_tui(cfg, config_override, args).await,
         Some(Commands::Init(args)) => run_init_wizard_with_path(
             &mut cfg,
             config_override.as_deref(),
@@ -769,20 +849,33 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
         Some(Commands::Providers) => run_providers_cmd(&cfg, json_out),
         Some(Commands::Tools) => run_tools_cmd(json_out),
         Some(Commands::Memory { command }) => match command {
-            MemoryCommands::Status { data_dir, backend } => {
+            MemoryCommands::Status {
+                workspace,
+                data_dir,
+                backend,
+                scope,
+            } => {
+                let explicit_data_dir = data_dir.is_some();
                 let dir = data_dir.unwrap_or_else(default_data_dir);
                 let choice = parse_optional_memory(backend.as_deref())?.unwrap_or(cfg.memory);
-                run_memory_cmd(&dir, choice, None, 10, json_out)
+                let resolved_scope =
+                    resolve_memory_scope(workspace, &dir, explicit_data_dir, scope.as_deref())?;
+                run_memory_cmd(&dir, choice, &resolved_scope, None, 10, json_out)
             }
             MemoryCommands::Recall {
                 query,
                 limit,
+                workspace,
                 data_dir,
                 backend,
+                scope,
             } => {
+                let explicit_data_dir = data_dir.is_some();
                 let dir = data_dir.unwrap_or_else(default_data_dir);
                 let choice = parse_optional_memory(backend.as_deref())?.unwrap_or(cfg.memory);
-                run_memory_cmd(&dir, choice, Some(&query), limit, json_out)
+                let resolved_scope =
+                    resolve_memory_scope(workspace, &dir, explicit_data_dir, scope.as_deref())?;
+                run_memory_cmd(&dir, choice, &resolved_scope, Some(&query), limit, json_out)
             }
         },
         Some(Commands::Beads(args)) => {
@@ -896,9 +989,13 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             }
         },
         Some(Commands::Session { command }) => match command {
-            SessionCommands::List { data_dir, limit } => {
+            SessionCommands::List {
+                data_dir,
+                limit,
+                offset,
+            } => {
                 let dir = data_dir.unwrap_or_else(default_data_dir);
-                run_session_list(&dir, limit, json_out).await
+                run_session_list(&dir, limit, offset, json_out).await
             }
             SessionCommands::ImportV3 {
                 data_dir,
@@ -972,15 +1069,20 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
     }
 }
 
-async fn dispatch_bare_default(cfg: OmsNextConfig, json_out: bool) -> OmsResult<()> {
+async fn dispatch_bare_default(
+    cfg: OmsNextConfig,
+    config_path: Option<PathBuf>,
+    json_out: bool,
+) -> OmsResult<()> {
     #[cfg(feature = "frontend-tui")]
     {
         let _ = json_out;
-        dispatch_tui(cfg, TuiArgs::default()).await
+        dispatch_tui(cfg, config_path, TuiArgs::default()).await
     }
 
     #[cfg(not(feature = "frontend-tui"))]
     {
+        let _ = (cfg, config_path);
         let compiled = oms_next::modules::compiled_module_features();
         if json_out {
             let payload = serde_json::json!({
@@ -995,7 +1097,6 @@ async fn dispatch_bare_default(cfg: OmsNextConfig, json_out: bool) -> OmsResult<
                     .map_err(|e| format!("failed serializing JSON output: {e}"))?
             );
         } else {
-            let _ = cfg;
             println!(
                 "oms-next {} (headless lean build — {} opt-in module(s) compiled)",
                 env!("CARGO_PKG_VERSION"),
@@ -1015,16 +1116,28 @@ async fn dispatch_bare_default(cfg: OmsNextConfig, json_out: bool) -> OmsResult<
     }
 }
 
-async fn dispatch_tui(cfg: OmsNextConfig, args: TuiArgs) -> OmsResult<()> {
+async fn dispatch_tui(
+    cfg: OmsNextConfig,
+    config_path: Option<PathBuf>,
+    args: TuiArgs,
+) -> OmsResult<()> {
     #[cfg(feature = "frontend-tui")]
     {
         let opts = build_launch_options_from_tui(&args)?;
-        oms_next::tui::run_interactive_tui(cfg, opts, args.offline, args.theme, args.shape).await
+        oms_next::tui::run_interactive_tui(
+            cfg,
+            config_path,
+            opts,
+            args.offline,
+            args.theme,
+            args.shape,
+        )
+        .await
     }
 
     #[cfg(not(feature = "frontend-tui"))]
     {
-        let _ = (cfg, args);
+        let _ = (cfg, config_path, args);
         Err(oms_next::modules::format_enable_hint("frontend-tui", None))
     }
 }

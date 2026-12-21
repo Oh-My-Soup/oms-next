@@ -221,10 +221,38 @@ impl ProviderKind {
                 "GOOGLE_CLOUD_LOCATION",
                 "VERTEX_ACCESS_TOKEN",
                 "GOOGLE_OAUTH_ACCESS_TOKEN",
+                "VERTEX_ENDPOINT",
             ],
             Self::OpenRouter => &["OPENROUTER_API_KEY"],
             Self::Xai => &["XAI_API_KEY", "XAI_BASE_URL", "XAI_REGION"],
         }
+    }
+}
+
+/// Returns `true` if `kind` wires reasoning/thinking effort into its provider request config (`H31`).
+pub const fn provider_supports_thinking_effort(kind: ProviderKind) -> bool {
+    match kind {
+        ProviderKind::OpenAi
+        | ProviderKind::Anthropic
+        | ProviderKind::Google
+        | ProviderKind::Bedrock
+        | ProviderKind::Ollama
+        | ProviderKind::Azure
+        | ProviderKind::Vertex
+        | ProviderKind::OpenRouter
+        | ProviderKind::Xai => true,
+    }
+}
+
+/// Returns `true` if the resolved `spec` actually forwards reasoning/thinking effort on the wire
+/// (accounting for Bedrock non-Claude models that do not accept Anthropic thinking blocks) (`H31`).
+pub fn spec_supports_thinking_effort(spec: &ResolvedProviderSpec) -> bool {
+    if !provider_supports_thinking_effort(spec.kind) {
+        return false;
+    }
+    match spec.kind {
+        ProviderKind::Bedrock => spec.model_id.to_ascii_lowercase().contains("claude"),
+        _ => true,
     }
 }
 
@@ -284,9 +312,24 @@ fn is_valid_effort_token(token: &str) -> bool {
 /// `off|minimal|low|medium|high|xhigh|max`, preserving model tags like `ollama/qwen3:32b`
 /// and Bedrock inference IDs like `us.anthropic.claude-sonnet-4-20250514-v1:0`.
 pub fn parse_model_target(raw: &str) -> (Option<ProviderKind>, String, Option<String>) {
+    parse_model_target_for_provider(raw, None)
+}
+
+/// Parse a target string of the form `[provider/]model[:effort]` with an optional explicitly
+/// selected provider (`M14`).
+///
+/// When `explicit_provider` is `Some(exp)` (e.g. `--provider openrouter` or
+/// `default_provider = "openrouter"`), a leading `<prefix>/` is stripped ONLY when `prefix`
+/// parses to `exp` (so `openrouter/anthropic/claude-sonnet-4` strips only `openrouter/` ->
+/// `anthropic/claude-sonnet-4`, while `anthropic/claude-sonnet-4` keeps `anthropic/claude-sonnet-4`
+/// intact instead of stripping a different provider's prefix!).
+pub fn parse_model_target_for_provider(
+    raw: &str,
+    explicit_provider: Option<ProviderKind>,
+) -> (Option<ProviderKind>, String, Option<String>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return (None, String::new(), None);
+        return (explicit_provider, String::new(), None);
     }
 
     let (without_effort, effort) = match trimmed.rsplit_once(':') {
@@ -297,14 +340,25 @@ pub fn parse_model_target(raw: &str) -> (Option<ProviderKind>, String, Option<St
     };
 
     if let Some((prefix, rest)) = without_effort.split_once('/') {
-        if !rest.trim().is_empty() {
-            if let Some(kind) = ProviderKind::parse(prefix) {
-                return (Some(kind), rest.trim().to_owned(), effort);
+        let rest_trimmed = rest.trim();
+        if !rest_trimmed.is_empty() {
+            if let Some(prefix_kind) = ProviderKind::parse(prefix) {
+                match explicit_provider {
+                    Some(exp) if prefix_kind == exp => {
+                        return (Some(exp), rest_trimmed.to_owned(), effort);
+                    }
+                    Some(exp) => {
+                        return (Some(exp), without_effort.trim().to_owned(), effort);
+                    }
+                    None => {
+                        return (Some(prefix_kind), rest_trimmed.to_owned(), effort);
+                    }
+                }
             }
         }
     }
 
-    (None, without_effort.trim().to_owned(), effort)
+    (explicit_provider, without_effort.trim().to_owned(), effort)
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -567,8 +621,10 @@ fn default_endpoint_for_provider(kind: ProviderKind, model_id: &str) -> String {
             }
         }
         ProviderKind::Vertex => {
-            if let Some(ov) = non_empty_env("VERTEX_ENDPOINT_OVERRIDE") {
-                ov
+            if let Some(ov) = non_empty_env("VERTEX_ENDPOINT")
+                .or_else(|| non_empty_env("VERTEX_ENDPOINT_OVERRIDE"))
+            {
+                normalize_vertex_base_url(&ov)
             } else {
                 let project = non_empty_env("GOOGLE_CLOUD_PROJECT")
                     .unwrap_or_else(|| "<project>".to_owned());
@@ -668,6 +724,32 @@ fn normalize_xai_endpoint_str(raw: &str) -> String {
     }
 }
 
+/// Normalize a Vertex AI endpoint override (either a base URL such as `https://gateway/v1`
+/// or a full `:streamGenerateContent?alt=sse` / `:generateContent` resource URL) into a clean
+/// base URL suitable for `VertexGeminiConfig::with_endpoint_override` (`M16`).
+///
+/// Unrecognized query parameters (such as `?key=...`) are intentionally preserved verbatim so
+/// `VertexGeminiConfig::validate()` still rejects them fail-closed.
+fn normalize_vertex_base_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(projects_idx) = trimmed.find("/projects/") {
+        let suffix = &trimmed[projects_idx..];
+        let is_vertex_action =
+            suffix.contains(":streamGenerateContent") || suffix.contains(":generateContent");
+        let query_is_safe = match suffix.split_once('?') {
+            None => true,
+            Some((_, q)) => q.is_empty() || q == "alt=sse",
+        };
+        if is_vertex_action && query_is_safe {
+            return trimmed[..projects_idx].trim_end_matches('/').to_owned();
+        }
+    }
+    trimmed.trim_end_matches('/').to_owned()
+}
+
 fn resolve_endpoint_for_spec(
     kind: ProviderKind,
     model_id: &str,
@@ -686,10 +768,8 @@ fn resolve_endpoint_for_spec(
             ProviderKind::Ollama => normalize_ollama_endpoint(raw),
             ProviderKind::OpenRouter => normalize_openrouter_endpoint(raw),
             ProviderKind::Xai => normalize_xai_endpoint_str(raw),
-            ProviderKind::Google
-            | ProviderKind::Bedrock
-            | ProviderKind::Azure
-            | ProviderKind::Vertex => raw.to_owned(),
+            ProviderKind::Vertex => normalize_vertex_base_url(raw),
+            ProviderKind::Google | ProviderKind::Bedrock | ProviderKind::Azure => raw.to_owned(),
         },
         None => default_endpoint_for_provider(kind, model_id),
     }
@@ -701,13 +781,35 @@ fn try_resolve_oms_catalog(
     selector: Option<&str>,
     cli_endpoint: Option<&str>,
     cfg_endpoint: Option<&str>,
+    explicit_effort: Option<&str>,
     fallback_effort: &str,
-) -> Option<ResolvedProviderSpec> {
-    if !agent_dir.join("models.yml").is_file() {
-        return None;
+    explicit_catalog: bool,
+) -> OmsResult<Option<ResolvedProviderSpec>> {
+    let models_path = agent_dir.join("models.yml");
+    if !models_path.is_file() {
+        if explicit_catalog {
+            return Err(format!(
+                "explicit `oms-catalog` provider requested, but catalog file `{}` does not exist",
+                models_path.display()
+            ));
+        }
+        return Ok(None);
     }
-    let loaded =
-        oms_provider_openai::load_live_model_from_agent_dir(agent_dir, selector, None).ok()?;
+
+    let loaded = match oms_provider_openai::load_live_model_from_agent_dir(agent_dir, selector, None)
+    {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            if explicit_catalog {
+                return Err(format!(
+                    "failed resolving model from explicit `oms-catalog` (`{}`): {err}",
+                    models_path.display()
+                ));
+            }
+            return Ok(None);
+        }
+    };
+
     let endpoint_url = cli_endpoint
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -722,13 +824,19 @@ fn try_resolve_oms_catalog(
         })
         .unwrap_or_else(|| loaded.profile.endpoint_url.clone());
 
-    let thinking_effort = if loaded.profile.thinking_effort.trim().is_empty() {
-        fallback_effort.to_owned()
-    } else {
-        loaded.profile.thinking_effort.clone()
-    };
+    let thinking_effort = explicit_effort
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| {
+            if loaded.profile.thinking_effort.trim().is_empty() {
+                fallback_effort.to_owned()
+            } else {
+                loaded.profile.thinking_effort.clone()
+            }
+        });
 
-    Some(ResolvedProviderSpec {
+    Ok(Some(ResolvedProviderSpec {
         kind: ProviderKind::OpenAi,
         provider_id: loaded.profile.provider_id.clone(),
         model_id: loaded.profile.model_id.clone(),
@@ -738,7 +846,7 @@ fn try_resolve_oms_catalog(
         context_window_tokens: loaded.profile.context_window_tokens,
         source: "~/.oms/agent/models.yml".to_owned(),
         from_oms_catalog: true,
-    })
+    }))
 }
 
 fn no_compiled_providers_error() -> String {
@@ -794,15 +902,44 @@ pub fn resolve_active_provider_spec(
     cli_endpoint: Option<&str>,
     oms_agent_dir: Option<&Path>,
 ) -> OmsResult<ResolvedProviderSpec> {
+    resolve_active_provider_spec_with_effort(
+        cfg,
+        cli_provider,
+        cli_model,
+        cli_endpoint,
+        None,
+        oms_agent_dir,
+    )
+}
+
+/// Variant of [`resolve_active_provider_spec`] honoring an explicit `thinking_effort_override`
+/// (`--thinking-effort`, `/model <effort>`, or `Shift+Tab`) across direct providers and
+/// `oms-catalog` entries (`H31`, `M14`, `M15`, `M16`).
+pub fn resolve_active_provider_spec_with_effort(
+    cfg: &OmsNextConfig,
+    cli_provider: Option<&str>,
+    cli_model: Option<&str>,
+    cli_endpoint: Option<&str>,
+    thinking_effort_override: Option<&str>,
+    oms_agent_dir: Option<&Path>,
+) -> OmsResult<ResolvedProviderSpec> {
     let effective_agent_dir = resolve_oms_agent_dir(
         oms_agent_dir.or_else(|| cfg.oms_agent_dir.as_deref().map(Path::new)),
     );
     let cfg_endpoint = cfg.endpoint_override.as_deref();
-    let default_effort = if cfg.thinking_effort.trim().is_empty() {
-        "high".to_owned()
-    } else {
-        cfg.thinking_effort.trim().to_ascii_lowercase()
-    };
+    let explicit_effort_override = thinking_effort_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let default_effort = explicit_effort_override
+        .clone()
+        .unwrap_or_else(|| {
+            if cfg.thinking_effort.trim().is_empty() {
+                "high".to_owned()
+            } else {
+                cfg.thinking_effort.trim().to_ascii_lowercase()
+            }
+        });
 
     let cli_provider_raw = cli_provider.map(str::trim).filter(|s| !s.is_empty());
     let cli_model_raw = cli_model.map(str::trim).filter(|s| !s.is_empty());
@@ -842,11 +979,14 @@ pub fn resolve_active_provider_spec(
         None => None,
     };
 
+    // `M14`: Preserve different provider prefixes inside model IDs (e.g. `--provider openrouter
+    // --model anthropic/claude-sonnet-4` keeps `anthropic/claude-sonnet-4`), stripping ONLY a
+    // matching outer prefix when an explicit provider is supplied.
     let (cli_model_kind, cli_model_id, cli_model_effort) = cli_model_raw
-        .map(parse_model_target)
+        .map(|raw| parse_model_target_for_provider(raw, cli_provider_kind))
         .unwrap_or((None, String::new(), None));
     let (cfg_model_kind, cfg_model_id, cfg_model_effort) = cfg_model_raw
-        .map(parse_model_target)
+        .map(|raw| parse_model_target_for_provider(raw, cfg_provider_kind))
         .unwrap_or((None, String::new(), None));
 
     let statuses = discover_provider_statuses(effective_agent_dir.as_deref());
@@ -871,7 +1011,8 @@ pub fn resolve_active_provider_spec(
             return Err(modules::format_enable_hint(chosen_kind.feature_name(), None));
         }
 
-        // If OpenAI is selected via `oms-catalog` (or implicitly with a catalog present and no direct `--provider openai` override), try `~/.oms/agent/models.yml`.
+        // `M15`: Distinguish explicit `oms-catalog` selection (propagates errors) from
+        // implicit auto-discovery (falls through cleanly on error).
         #[cfg(feature = "provider-openai")]
         if chosen_kind == ProviderKind::OpenAi
             && (cli_explicit_catalog
@@ -879,20 +1020,36 @@ pub fn resolve_active_provider_spec(
                     && cli_model_kind.is_none()
                     && oms_catalog_models_file(effective_agent_dir.as_deref()).is_some()))
         {
-            if let Some(dir) = effective_agent_dir.as_deref() {
-                if let Some(spec) = try_resolve_oms_catalog(
-                    dir,
-                    cli_model_raw,
-                    cli_endpoint,
-                    cfg_endpoint,
-                    cli_model_effort.as_deref().unwrap_or(&default_effort),
-                ) {
-                    return Ok(spec);
+            let effort_override_for_cat = explicit_effort_override
+                .as_deref()
+                .or(cli_model_effort.as_deref());
+            match effective_agent_dir.as_deref() {
+                Some(dir) => {
+                    if let Some(spec) = try_resolve_oms_catalog(
+                        dir,
+                        cli_model_raw,
+                        cli_endpoint,
+                        cfg_endpoint,
+                        effort_override_for_cat,
+                        &default_effort,
+                        cli_explicit_catalog,
+                    )? {
+                        return Ok(spec);
+                    }
                 }
+                None if cli_explicit_catalog => {
+                    return Err(
+                        "explicit `oms-catalog` provider requested, but cannot resolve `~/.oms/agent` directory (HOME / OMS_AGENT_DIR unset)"
+                            .to_owned(),
+                    );
+                }
+                None => {}
             }
         }
 
-        let effort = cli_model_effort.unwrap_or(default_effort);
+        let effort = explicit_effort_override
+            .or(cli_model_effort)
+            .unwrap_or(default_effort);
         let model = if !cli_model_id.is_empty() {
             cli_model_id
         } else if cfg_provider_kind == Some(chosen_kind) && !cfg_model_id.is_empty() {
@@ -930,20 +1087,36 @@ pub fn resolve_active_provider_spec(
                     && cfg_model_kind.is_none()
                     && oms_catalog_models_file(effective_agent_dir.as_deref()).is_some()))
         {
-            if let Some(dir) = effective_agent_dir.as_deref() {
-                if let Some(spec) = try_resolve_oms_catalog(
-                    dir,
-                    cfg_model_raw,
-                    cli_endpoint,
-                    cfg_endpoint,
-                    cfg_model_effort.as_deref().unwrap_or(&default_effort),
-                ) {
-                    return Ok(spec);
+            let effort_override_for_cat = explicit_effort_override
+                .as_deref()
+                .or(cfg_model_effort.as_deref());
+            match effective_agent_dir.as_deref() {
+                Some(dir) => {
+                    if let Some(spec) = try_resolve_oms_catalog(
+                        dir,
+                        cfg_model_raw,
+                        cli_endpoint,
+                        cfg_endpoint,
+                        effort_override_for_cat,
+                        &default_effort,
+                        cfg_explicit_catalog,
+                    )? {
+                        return Ok(spec);
+                    }
                 }
+                None if cfg_explicit_catalog => {
+                    return Err(
+                        "config `default_provider = \"oms-catalog\"` requested, but cannot resolve `~/.oms/agent` directory (HOME / OMS_AGENT_DIR unset)"
+                            .to_owned(),
+                    );
+                }
+                None => {}
             }
         }
 
-        let effort = cfg_model_effort.unwrap_or(default_effort);
+        let effort = explicit_effort_override
+            .or(cfg_model_effort)
+            .unwrap_or(default_effort);
         let model = if !cfg_model_id.is_empty() {
             cfg_model_id
         } else {
@@ -962,12 +1135,18 @@ pub fn resolve_active_provider_spec(
     // Silence unused variable lints when `provider-openai` is not compiled.
     let _ = (cli_explicit_catalog, cfg_explicit_catalog);
 
-    // Priority 3: `~/.oms/agent/models.yml` catalog when `provider-openai` is compiled
+    // Priority 3: `~/.oms/agent/models.yml` implicit auto-discovery when `provider-openai` is compiled
     #[cfg(feature = "provider-openai")]
     if let Some(dir) = effective_agent_dir.as_deref() {
-        if let Some(spec) =
-            try_resolve_oms_catalog(dir, None, cli_endpoint, cfg_endpoint, &default_effort)
-        {
+        if let Some(spec) = try_resolve_oms_catalog(
+            dir,
+            None,
+            cli_endpoint,
+            cfg_endpoint,
+            explicit_effort_override.as_deref(),
+            &default_effort,
+            false,
+        )? {
             return Ok(spec);
         }
     }
@@ -1306,6 +1485,11 @@ fn build_openai_provider(
             loaded.profile.endpoint_url = desired_url;
         }
 
+        // Propagate any runtime/CLI thinking_effort override into the catalog profile (`H31`).
+        if !spec.thinking_effort.trim().is_empty() {
+            loaded.profile.thinking_effort = spec.thinking_effort.trim().to_owned();
+        }
+
         let broker: Arc<dyn HttpCredentialBroker> = Arc::clone(&loaded.http_broker) as _;
         let redactor = loaded.redactor.clone();
         let any_provider = match loaded.profile.api_kind {
@@ -1315,6 +1499,11 @@ fn build_openai_provider(
                     .to_chat_completions_config()
                     .map_err(|e| format!("invalid OpenAI Chat Completions catalog config: {e}"))?;
                 cfg.instructions_override = system_instructions;
+                if spec.thinking_effort.eq_ignore_ascii_case("off")
+                    || spec.thinking_effort.eq_ignore_ascii_case("none")
+                {
+                    cfg.reasoning_effort = None;
+                }
                 let mut p = OpenAiChatCompletionsProvider::new(cfg, broker)
                     .map_err(|e| format!("failed to construct OpenAiChatCompletionsProvider: {e}"))?
                     .with_epoch_provider(epoch_adapter)
@@ -1409,6 +1598,12 @@ fn build_openai_provider(
         .with_redirect_policy(RedirectPolicy::DenyAll);
         if let Some(sys) = system_instructions {
             cfg = cfg.with_instructions_override(sys);
+        }
+        if !spec.thinking_effort.eq_ignore_ascii_case("off")
+            && !spec.thinking_effort.eq_ignore_ascii_case("none")
+            && !spec.thinking_effort.trim().is_empty()
+        {
+            cfg = cfg.with_reasoning_effort(spec.thinking_effort.trim());
         }
         let p = OpenAiResponsesProvider::new(cfg, broker)
             .map_err(|e| format!("failed to construct OpenAiResponsesProvider: {e}"))?
@@ -2119,20 +2314,26 @@ fn build_vertex_provider(
 
     let mut cfg = VertexGeminiConfig::new(
         project_id,
-        location,
+        location.clone(),
         spec.model_id.clone(),
         affinity,
         secret_handle.clone(),
     )
     .with_redirect_policy(RedirectPolicy::DenyAll);
 
-    if let Some(override_url) = non_empty_env("VERTEX_ENDPOINT_OVERRIDE") {
-        cfg = cfg.with_endpoint_override(override_url);
-    } else if !spec.endpoint_url.trim().is_empty()
-        && !spec.endpoint_url.contains(":streamGenerateContent")
-        && !spec.endpoint_url.contains("<project>")
+    // `M16`: Use the single endpoint already resolved with strict
+    // `cli_endpoint -> cfg.endpoint_override -> env VERTEX_ENDPOINT -> default` precedence
+    // (never re-reading env first and cleanly handling both base URLs and full `:streamGenerateContent` URLs).
+    let normalized_spec_base = normalize_vertex_base_url(&spec.endpoint_url);
+    let default_vertex_base = location
+        .endpoint_host()
+        .map(|h| format!("https://{h}/v1"))
+        .unwrap_or_default();
+    if !normalized_spec_base.is_empty()
+        && !normalized_spec_base.contains("<project>")
+        && normalized_spec_base != default_vertex_base
     {
-        cfg = cfg.with_endpoint_override(spec.endpoint_url.trim().to_owned());
+        cfg = cfg.with_endpoint_override(normalized_spec_base);
     }
     if let Some(quota_proj) = non_empty_env("GOOGLE_CLOUD_QUOTA_PROJECT") {
         cfg = cfg.with_quota_project_id(quota_proj);
@@ -2607,5 +2808,60 @@ mod tests {
         assert_eq!(ProviderKind::parse("aws"), Some(ProviderKind::Bedrock));
         assert_eq!(ProviderKind::parse("grok"), Some(ProviderKind::Xai));
         assert_eq!(ProviderKind::parse("unknown-xyz"), None);
+    }
+
+    #[test]
+    fn m14_explicit_provider_preserves_distinct_vendor_prefix_and_strips_matching_outer() {
+        assert_eq!(
+            parse_model_target_for_provider(
+                "anthropic/claude-sonnet-4",
+                Some(ProviderKind::OpenRouter)
+            ),
+            (
+                Some(ProviderKind::OpenRouter),
+                "anthropic/claude-sonnet-4".to_owned(),
+                None,
+            )
+        );
+        assert_eq!(
+            parse_model_target_for_provider(
+                "openrouter/anthropic/claude-sonnet-4:medium",
+                Some(ProviderKind::OpenRouter)
+            ),
+            (
+                Some(ProviderKind::OpenRouter),
+                "anthropic/claude-sonnet-4".to_owned(),
+                Some("medium".to_owned()),
+            )
+        );
+        assert_eq!(
+            parse_model_target_for_provider(
+                "anthropic/claude-sonnet-4:high",
+                Some(ProviderKind::OpenRouter)
+            ),
+            (
+                Some(ProviderKind::OpenRouter),
+                "anthropic/claude-sonnet-4".to_owned(),
+                Some("high".to_owned()),
+            )
+        );
+    }
+
+    #[test]
+    fn m16_normalize_vertex_base_url_handles_full_and_base_urls_and_preserves_bad_query() {
+        assert_eq!(
+            normalize_vertex_base_url(
+                "https://psc.example.com/v1/projects/p1/locations/us-central1/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+            ),
+            "https://psc.example.com/v1"
+        );
+        assert_eq!(
+            normalize_vertex_base_url("https://psc.example.com/v1/"),
+            "https://psc.example.com/v1"
+        );
+        assert_eq!(
+            normalize_vertex_base_url("https://psc.example.com/v1?key=secret"),
+            "https://psc.example.com/v1?key=secret"
+        );
     }
 }

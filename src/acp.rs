@@ -3,54 +3,224 @@
 //!
 //! Serves newline-delimited JSON-RPC 2.0 frames strictly over stdin/stdout (never writing
 //! logs or diagnostics to stdout), managing live durable [`ActiveRuntimeStack`] sessions
-//! with concurrent steering, cancellation, and redacted `session/update` event streaming.
+//! with canonical session-key tracking, lock-free metadata queries (`load_session` / `cancel`),
+//! Verus-verified `oms_kernel::SteeringQueue` ownership with zero-loss FIFO restoration,
+//! true SQLite WAL `fork_session`, cooperative `CancelSignal` cancellation, run-scoped
+//! redacted `session/update` event streaming, and graceful observer + confined tool teardown.
 
 #![forbid(unsafe_code)]
 
 use crate::config::{OmsNextConfig, OmsResult};
-use crate::providers::parse_model_target;
+use crate::providers::{parse_model_target_for_provider, ProviderKind};
 use crate::runtime_stack::{
-    build_runtime_stack, scrub_with_redactor, ActiveRuntimeStack, RuntimeLaunchOptions,
+    allocate_next_session_id, build_runtime_stack, scrub_with_redactor, ActiveRuntimeStack,
+    RuntimeLaunchOptions,
 };
 use async_trait::async_trait;
 use oms_contracts::{
-    ContentBlock, EngineEvent, HostUiRequest, ProviderFinishReason, RunId, ToolOutcome, TurnId,
+    BranchId, ContentBlock, EngineEvent, HostUiRequest, ProviderFinishReason, RunId, SessionId,
+    ToolOutcome, TurnId,
 };
 use oms_frontend_acp::{
-    AcpError, AcpServer, AcpSessionBackend, CancelParams, CancelResult, ForkSessionParams,
-    ForkSessionResult, LoadSessionParams, LoadSessionResult, NewSessionParams, NewSessionResult,
-    PromptParams, PromptResult, SteeringParams, SteeringResult,
+    canonical_session_key, AcpError, AcpServer, AcpSessionBackend, CancelParams, CancelResult,
+    ForkSessionParams, ForkSessionResult, LoadSessionParams, LoadSessionResult, NewSessionParams,
+    NewSessionResult, PromptParams, PromptResult, SteeringParams, SteeringResult,
 };
+use oms_kernel::{KernelError, QueueKind, SteeringQueue};
 use oms_runtime::{
-    AutoApproveTrustedChannel, DenyAllApprovalChannel, DEFAULT_EVENT_CHANNEL_CAPACITY,
+    digest256_from_bytes, ActiveRunHandle, AutoApproveTrustedChannel, DenyAllApprovalChannel,
+    RuntimeError, DEFAULT_EVENT_CHANNEL_CAPACITY,
 };
-use oms_sdk::TrustedApprovalChannel;
+use oms_sdk::{CancelSignal, SdkError, SessionStore, TrustedApprovalChannel};
 use oms_security_runtime::StreamingLiteralRedactor;
+use oms_storage_sqlite::SqliteSessionStore;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
 
 const SESSION_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
-struct SessionControlState {
-    last_run_id: u64,
-    last_turn_id: u64,
-    cancel_gen: u64,
-    pending_steering: Vec<String>,
-    cancelled_runs: Vec<(u64, Option<String>)>,
+/// Verus-verified `oms_kernel::SteeringQueue` paired with an external payload map keyed by
+/// `QueueItemId` (`H20`). Guarantees zero-loss ownership preservation and strict FIFO
+/// restoration (`fifo_frozen`) whenever a turn fails or is cancelled before acceptance.
+struct AcpSteeringState {
+    queue: SteeringQueue,
+    payloads: BTreeMap<u64, String>,
+}
+
+impl AcpSteeringState {
+    fn new() -> Self {
+        Self {
+            queue: SteeringQueue::new(),
+            payloads: BTreeMap::new(),
+        }
+    }
+
+    fn enqueue(&mut self, text: String) -> Result<u64, AcpError> {
+        let digest = digest256_from_bytes(text.as_bytes());
+        let idx = self
+            .queue
+            .enqueue(QueueKind::Steering, digest)
+            .map_err(|e| AcpError::Io(format!("steering queue enqueue failed: {e:?}")))?;
+        let item_id = self.queue.items()[idx].id.0;
+        self.payloads.insert(item_id, text);
+        Ok(item_id)
+    }
+
+    /// Claim the next pending steering item in strict FIFO order (`Restored -> Claimed` when
+    /// `fifo_frozen`, else `Queued -> Claimed`) and transition it to `Submitted`.
+    fn claim_and_submit_next(&mut self) -> Result<Option<(u64, String)>, AcpError> {
+        if self.queue.active_idx().is_some() {
+            return Err(AcpError::Io(
+                "steering queue invariant violation: active item already in flight".to_owned(),
+            ));
+        }
+
+        let next_idx = if self.queue.is_fifo_frozen() {
+            match self.queue.reclaim_next_restored() {
+                Ok(idx) => Some(idx),
+                Err(KernelError::InvalidStateTransition) => None,
+                Err(e) => {
+                    return Err(AcpError::Io(format!(
+                        "steering queue reclaim_next_restored failed: {e:?}"
+                    )))
+                }
+            }
+        } else {
+            match self.queue.claim_next_queued() {
+                Ok(idx) => Some(idx),
+                Err(KernelError::InvalidStateTransition) => None,
+                Err(e) => {
+                    return Err(AcpError::Io(format!(
+                        "steering queue claim_next_queued failed: {e:?}"
+                    )))
+                }
+            }
+        };
+
+        let Some(idx) = next_idx else {
+            return Ok(None);
+        };
+
+        self.queue
+            .submit_active(None)
+            .map_err(|e| AcpError::Io(format!("steering queue submit_active failed: {e:?}")))?;
+        let item_id = self.queue.items()[idx].id.0;
+        let text = self.payloads.get(&item_id).cloned().unwrap_or_default();
+        Ok(Some((item_id, text)))
+    }
+
+    /// `Submitted -> Accepted -> Recorded` upon successful turn acceptance.
+    fn mark_accepted_and_recorded(&mut self, item_id: u64) {
+        if self.queue.accept_active().is_ok() && self.queue.record_active().is_ok() {
+            self.payloads.remove(&item_id);
+        }
+    }
+
+    /// `Submitted -> Rejected -> Restored` upon turn failure or cancellation, preserving the
+    /// payload in `payloads` and activating `fifo_frozen` so later items cannot leapfrog.
+    fn reject_and_restore(&mut self) {
+        if self.queue.reject_active().is_ok() {
+            let _ = self.queue.restore_active();
+        }
+    }
+}
+
+/// Lock-free / non-blocking session metadata stored OUTSIDE the `ActiveRuntimeStack` execution
+/// mutex (`H19`, `H20`, `H23`, `H24`) so `load_session`, `steer`, and `cancel` never block behind
+/// an active `prompt` turn.
+struct AcpSessionMeta {
+    session_id: String,
+    numeric_id: u64,
+    branch_id: AtomicU64,
+    lease_epoch: AtomicU64,
+    cwd: PathBuf,
+    model: String,
+    active_run_tracker: Arc<StdMutex<Option<ActiveRunHandle>>>,
+    cancel_slot: StdMutex<Option<watch::Sender<bool>>>,
+    steering: StdMutex<AcpSteeringState>,
+    cancelled_runs: StdMutex<Vec<(u64, u64, Option<String>)>>,
+    last_run_id: AtomicU64,
+    last_turn_id: AtomicU64,
 }
 
 struct LiveAcpSession {
-    canonical_id: String,
+    meta: Arc<AcpSessionMeta>,
     parent_session_id: Option<String>,
     stack: Mutex<ActiveRuntimeStack>,
     event_tx: broadcast::Sender<EngineEvent>,
-    cancel_tx: watch::Sender<u64>,
-    control: Mutex<SessionControlState>,
     launch_opts: RuntimeLaunchOptions,
+}
+
+/// RAII guard clearing the per-session cooperative cancel sender when `prompt` returns.
+struct CancelSlotGuard {
+    meta: Arc<AcpSessionMeta>,
+}
+
+impl Drop for CancelSlotGuard {
+    fn drop(&mut self) {
+        let mut slot = self
+            .meta
+            .cancel_slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+    }
+}
+
+/// RAII guard guaranteeing any submitted steering item is restored in FIFO order if `prompt`
+/// exits via error, cancellation, or drop without explicitly accepting it (`H20`).
+struct ActiveSteeringGuard {
+    meta: Arc<AcpSessionMeta>,
+    item_id: Option<u64>,
+    resolved: bool,
+}
+
+impl ActiveSteeringGuard {
+    fn new(meta: Arc<AcpSessionMeta>, item_id: Option<u64>) -> Self {
+        Self {
+            meta,
+            item_id,
+            resolved: false,
+        }
+    }
+
+    fn accept(mut self) {
+        if let Some(id) = self.item_id {
+            let mut st = self.meta.steering.lock().unwrap_or_else(|e| e.into_inner());
+            st.mark_accepted_and_recorded(id);
+        }
+        self.resolved = true;
+    }
+
+    fn restore(mut self) {
+        if self.item_id.is_some() {
+            let mut st = self.meta.steering.lock().unwrap_or_else(|e| e.into_inner());
+            st.reject_and_restore();
+        }
+        self.resolved = true;
+    }
+}
+
+impl Drop for ActiveSteeringGuard {
+    fn drop(&mut self) {
+        if !self.resolved && self.item_id.is_some() {
+            let mut st = self.meta.steering.lock().unwrap_or_else(|e| e.into_inner());
+            st.reject_and_restore();
+        }
+    }
+}
+
+struct ForwarderReport {
+    observed_run_id: Option<RunId>,
+    observed_turn_id: Option<TurnId>,
+    saw_text_by_turn: BTreeMap<u64, usize>,
+    lagged: bool,
+    buffered_turn_completed: Option<EngineEvent>,
+    saw_turn_failed: bool,
 }
 
 /// Live [`AcpSessionBackend`] backed by real `oms-next` [`ActiveRuntimeStack`] sessions.
@@ -58,6 +228,7 @@ pub struct LiveAcpBackend {
     cfg: OmsNextConfig,
     base_opts: RuntimeLaunchOptions,
     sessions: Mutex<BTreeMap<String, Arc<LiveAcpSession>>>,
+    fork_lock: Mutex<()>,
 }
 
 impl LiveAcpBackend {
@@ -67,33 +238,59 @@ impl LiveAcpBackend {
             cfg,
             base_opts,
             sessions: Mutex::new(BTreeMap::new()),
+            fork_lock: Mutex::new(()),
         }
     }
 
     async fn lookup_session(&self, raw_id: &str) -> Result<Arc<LiveAcpSession>, AcpError> {
+        let canonical = canonical_session_key(raw_id);
         let guard = self.sessions.lock().await;
-        if let Some(sess) = guard.get(raw_id) {
+        if let Some(sess) = guard.get(&canonical) {
             return Ok(Arc::clone(sess));
         }
-        if let Ok(num) = parse_numeric_session_id(raw_id) {
-            let canonical = format!("sess-{num}");
-            if let Some(sess) = guard.get(&canonical) {
-                return Ok(Arc::clone(sess));
-            }
+        if let Some(sess) = guard.get(raw_id) {
+            return Ok(Arc::clone(sess));
         }
         Err(AcpError::SessionNotFound(raw_id.to_owned()))
     }
 
-    /// Inspect recorded cancelled runs for a live session (diagnostics/testing).
+    /// Inspect recorded cancelled `(run_id, reason)` entries for a live session (diagnostics/testing).
     pub async fn cancelled_runs(&self, session_id: &str) -> Vec<(u64, Option<String>)> {
         let Ok(session) = self.lookup_session(session_id).await else {
             return Vec::new();
         };
-        let ctrl = session.control.lock().await;
-        ctrl.cancelled_runs.clone()
+        let log = session
+            .meta
+            .cancelled_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        log.iter()
+            .map(|(rid, _tid, reason)| (*rid, reason.clone()))
+            .collect()
     }
 
-    /// Cancel any in-flight turns and cleanly tear down all confined tool hosts across sessions.
+    /// Inspect recorded cancelled `(run_id, turn_id, reason)` tuples for a live session (`H19`).
+    pub async fn cancelled_run_turns(&self, session_id: &str) -> Vec<(u64, u64, Option<String>)> {
+        let Ok(session) = self.lookup_session(session_id).await else {
+            return Vec::new();
+        };
+        let cancelled = session
+            .meta
+            .cancelled_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        cancelled
+    }
+
+    /// Inspect the active workspace/model metadata for a live session without locking its stack.
+    pub async fn session_workspace_and_model(&self, session_id: &str) -> Option<(PathBuf, String)> {
+        let session = self.lookup_session(session_id).await.ok()?;
+        Some((session.meta.cwd.clone(), session.meta.model.clone()))
+    }
+
+    /// Cancel any in-flight turns cooperatively and cleanly tear down every session's observer
+    /// and confined tool hosts on EOF (`H26`, `L5`).
     pub async fn shutdown_all(&self) {
         let drained: Vec<Arc<LiveAcpSession>> = {
             let mut guard = self.sessions.lock().await;
@@ -102,15 +299,19 @@ impl LiveAcpBackend {
 
         for session in drained {
             {
-                let mut ctrl = session.control.lock().await;
-                ctrl.cancel_gen = ctrl.cancel_gen.saturating_add(1);
-                let _ = session.cancel_tx.send(ctrl.cancel_gen);
+                let slot = session
+                    .meta
+                    .cancel_slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(tx) = slot.as_ref() {
+                    let _ = tx.send(true);
+                }
             }
             if let Ok(mut stack) =
                 tokio::time::timeout(SESSION_TEARDOWN_TIMEOUT, session.stack.lock()).await
             {
-                let _ = stack.coordinator.tools().shutdown_confined_tools().await;
-                let _ = stack.tool_host.shutdown_all().await;
+                let _ = stack.shutdown_gracefully().await;
             }
         }
     }
@@ -133,22 +334,34 @@ impl LiveAcpBackend {
         .await
         .map_err(|err| map_runtime_build_error(launch_opts.session_id, err))?;
 
-        let canonical_id = format!("sess-{}", stack.session_id.as_u64());
-        let (cancel_tx, _) = watch::channel(0u64);
+        let numeric_id = stack.session_id.as_u64();
+        let canonical_id = canonical_session_key(&format!("sess-{numeric_id}"));
+        let branch_id = stack.branch_id.as_u64();
+        let lease_epoch = stack.coordinator.writer_lease_epoch().as_u64();
+        let active_run_tracker = stack.coordinator.active_run_tracker();
+        let cwd = stack.workspace.clone();
+        let model = stack.provider_spec.display_name.clone();
+
+        let meta = Arc::new(AcpSessionMeta {
+            session_id: canonical_id,
+            numeric_id,
+            branch_id: AtomicU64::new(branch_id),
+            lease_epoch: AtomicU64::new(lease_epoch),
+            cwd,
+            model,
+            active_run_tracker,
+            cancel_slot: StdMutex::new(None),
+            steering: StdMutex::new(AcpSteeringState::new()),
+            cancelled_runs: StdMutex::new(Vec::new()),
+            last_run_id: AtomicU64::new(0),
+            last_turn_id: AtomicU64::new(0),
+        });
 
         Ok(Arc::new(LiveAcpSession {
-            canonical_id,
+            meta,
             parent_session_id,
             stack: Mutex::new(stack),
             event_tx,
-            cancel_tx,
-            control: Mutex::new(SessionControlState {
-                last_run_id: 0,
-                last_turn_id: 0,
-                cancel_gen: 0,
-                pending_steering: Vec::new(),
-                cancelled_runs: Vec::new(),
-            }),
             launch_opts,
         }))
     }
@@ -159,6 +372,8 @@ impl AcpSessionBackend for LiveAcpBackend {
     async fn new_session(&self, params: NewSessionParams) -> Result<NewSessionResult, AcpError> {
         let mut launch_opts = self.base_opts.clone();
         launch_opts.session_id = None;
+        launch_opts.branch_id = None;
+        launch_opts.require_existing_session = false;
 
         if let Some(cwd) = params
             .cwd
@@ -175,23 +390,29 @@ impl AcpSessionBackend for LiveAcpBackend {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let (kind, _, _) = parse_model_target(model);
+            let explicit_provider = launch_opts
+                .provider_override
+                .as_deref()
+                .and_then(ProviderKind::parse);
+            let (kind, model_id, effort) = parse_model_target_for_provider(model, explicit_provider);
             if let Some(k) = kind {
                 launch_opts.provider_override = Some(k.as_str().to_owned());
             }
-            launch_opts.model_override = Some(model.to_owned());
+            if !model_id.is_empty() {
+                launch_opts.model_override = Some(model_id);
+            } else {
+                launch_opts.model_override = Some(model.to_owned());
+            }
+            if let Some(eff) = effort {
+                launch_opts.thinking_effort_override = Some(eff);
+            }
         }
 
         let session = self.build_live_session(launch_opts, None).await?;
-        let (branch_id, lease_epoch) = {
-            let stack = session.stack.lock().await;
-            (
-                stack.branch_id.as_u64(),
-                stack.coordinator.writer_lease_epoch().as_u64(),
-            )
-        };
+        let key = session.meta.session_id.clone();
+        let branch_id = session.meta.branch_id.load(Ordering::Acquire);
+        let lease_epoch = session.meta.lease_epoch.load(Ordering::Acquire);
 
-        let key = session.canonical_id.clone();
         self.sessions.lock().await.insert(key.clone(), session);
 
         Ok(NewSessionResult {
@@ -203,20 +424,37 @@ impl AcpSessionBackend for LiveAcpBackend {
 
     async fn load_session(&self, params: LoadSessionParams) -> Result<LoadSessionResult, AcpError> {
         let numeric_id = parse_numeric_session_id(&params.session_id)?;
-        let canonical = format!("sess-{numeric_id}");
+        if matches!(params.branch_id, Some(0)) {
+            return Err(AcpError::InvalidParams(
+                "branch_id must be a positive integer".to_owned(),
+            ));
+        }
+        let canonical = canonical_session_key(&params.session_id);
 
-        if let Ok(existing) = self.lookup_session(&params.session_id).await {
-            let stack = existing.stack.lock().await;
-            return Ok(LoadSessionResult {
-                session_id: existing.canonical_id.clone(),
-                branch_id: stack.branch_id.as_u64(),
-                lease_epoch: stack.coordinator.writer_lease_epoch().as_u64(),
-                loaded: true,
-            });
+        // `H23` & `H24`: Answer metadata queries immediately from lock-free `AcpSessionMeta`
+        // without waiting on an active `prompt` holding `session.stack`.
+        if let Ok(existing) = self.lookup_session(&canonical).await {
+            let current_branch = existing.meta.branch_id.load(Ordering::Acquire);
+            let branch_matches = params
+                .branch_id
+                .map(|b| b == current_branch)
+                .unwrap_or(true);
+            if branch_matches {
+                return Ok(LoadSessionResult {
+                    session_id: existing.meta.session_id.clone(),
+                    branch_id: current_branch,
+                    lease_epoch: existing.meta.lease_epoch.load(Ordering::Acquire),
+                    loaded: true,
+                });
+            }
         }
 
+        // `H21`: Enforce `require_existing_session = true` and pass requested `branch_id` so
+        // missing sessions fail closed with `AcpError::SessionNotFound` instead of creating a new one.
         let mut launch_opts = self.base_opts.clone();
         launch_opts.session_id = Some(numeric_id);
+        launch_opts.branch_id = params.branch_id;
+        launch_opts.require_existing_session = true;
         if let Some(cwd) = params
             .cwd
             .as_deref()
@@ -227,18 +465,14 @@ impl AcpSessionBackend for LiveAcpBackend {
         }
 
         let session = self.build_live_session(launch_opts, None).await?;
-        let (branch_id, lease_epoch) = {
-            let stack = session.stack.lock().await;
-            (
-                stack.branch_id.as_u64(),
-                stack.coordinator.writer_lease_epoch().as_u64(),
-            )
-        };
+        let branch_id = session.meta.branch_id.load(Ordering::Acquire);
+        let lease_epoch = session.meta.lease_epoch.load(Ordering::Acquire);
+        let key = session.meta.session_id.clone();
 
-        self.sessions.lock().await.insert(canonical.clone(), session);
+        self.sessions.lock().await.insert(key.clone(), session);
 
         Ok(LoadSessionResult {
-            session_id: canonical,
+            session_id: key,
             branch_id,
             lease_epoch,
             loaded: true,
@@ -246,26 +480,90 @@ impl AcpSessionBackend for LiveAcpBackend {
     }
 
     async fn fork_session(&self, params: ForkSessionParams) -> Result<ForkSessionResult, AcpError> {
-        let parent = self.lookup_session(&params.session_id).await?;
-        let mut fork_opts = parent.launch_opts.clone();
-        fork_opts.session_id = None;
+        if matches!(params.from_branch_id, Some(0)) {
+            return Err(AcpError::InvalidParams(
+                "from_branch_id must be a positive integer".to_owned(),
+            ));
+        }
 
-        let forked = self
-            .build_live_session(fork_opts, Some(parent.canonical_id.clone()))
-            .await?;
-        let (branch_id, lease_epoch) = {
-            let stack = forked.stack.lock().await;
-            (
-                stack.branch_id.as_u64(),
-                stack.coordinator.writer_lease_epoch().as_u64(),
-            )
+        // Resolve parent session either from active memory or durable SQLite WAL storage.
+        let (parent_numeric_id, parent_canonical, default_branch, mut fork_opts) =
+            if let Ok(parent) = self.lookup_session(&params.session_id).await {
+                (
+                    parent.meta.numeric_id,
+                    parent.meta.session_id.clone(),
+                    BranchId::new(parent.meta.branch_id.load(Ordering::Acquire)),
+                    parent.launch_opts.clone(),
+                )
+            } else {
+                let numeric_id = parse_numeric_session_id(&params.session_id)?;
+                let canonical = canonical_session_key(&params.session_id);
+                let db_path = self.base_opts.data_dir.join("sessions.sqlite");
+                if !db_path.is_file() {
+                    return Err(AcpError::SessionNotFound(params.session_id));
+                }
+                let store = SqliteSessionStore::open(&db_path)
+                    .map_err(|e| AcpError::Io(format!("failed opening sessions.sqlite: {e}")))?;
+                let header = store
+                    .load_header(SessionId::new(numeric_id))
+                    .await
+                    .map_err(|e| AcpError::Io(format!("failed loading parent session header: {e}")))?
+                    .ok_or_else(|| AcpError::SessionNotFound(params.session_id.clone()))?;
+                (
+                    numeric_id,
+                    canonical,
+                    header.active_branch_id,
+                    self.base_opts.clone(),
+                )
+            };
+
+        let from_branch = params
+            .from_branch_id
+            .map(BranchId::new)
+            .unwrap_or(default_branch);
+
+        // `H22`: Execute real durable SQLite WAL `SqliteSessionStore::fork_session` copying
+        // parent transcript, scoped blobs, and adopted receipts into a fresh child session.
+        let new_sid = {
+            let _fork_guard = self.fork_lock.lock().await;
+            let store = SqliteSessionStore::open(fork_opts.data_dir.join("sessions.sqlite"))
+                .map_err(|e| AcpError::Io(format!("failed opening sessions.sqlite: {e}")))?;
+            let candidate_sid = allocate_next_session_id(&store).map_err(AcpError::Io)?;
+            store
+                .fork_session(
+                    SessionId::new(parent_numeric_id),
+                    from_branch,
+                    candidate_sid,
+                    params.label.as_deref(),
+                )
+                .map_err(|err| match err {
+                    SdkError::NotFound(msg) => {
+                        if msg.to_ascii_lowercase().contains("branch") {
+                            AcpError::InvalidParams(msg)
+                        } else {
+                            AcpError::SessionNotFound(parent_canonical.clone())
+                        }
+                    }
+                    other => AcpError::Io(format!("failed forking session: {other}")),
+                })?;
+            candidate_sid
         };
 
-        let new_id = forked.canonical_id.clone();
+        fork_opts.session_id = Some(new_sid.as_u64());
+        fork_opts.branch_id = Some(BranchId::initial().as_u64());
+        fork_opts.require_existing_session = true;
+
+        let forked = self
+            .build_live_session(fork_opts, Some(parent_canonical.clone()))
+            .await?;
+        let branch_id = forked.meta.branch_id.load(Ordering::Acquire);
+        let lease_epoch = forked.meta.lease_epoch.load(Ordering::Acquire);
+        let new_id = forked.meta.session_id.clone();
         let parent_id = forked
             .parent_session_id
             .clone()
-            .unwrap_or_else(|| params.session_id.clone());
+            .unwrap_or(parent_canonical);
+
         self.sessions.lock().await.insert(new_id.clone(), forked);
 
         Ok(ForkSessionResult {
@@ -284,17 +582,27 @@ impl AcpSessionBackend for LiveAcpBackend {
         let session = self.lookup_session(&params.session_id).await?;
         let mut prompt_text = params.combined_text();
 
-        // Drain any steering notes submitted ahead of this turn.
-        let steering_notes = {
-            let mut ctrl = session.control.lock().await;
-            std::mem::take(&mut ctrl.pending_steering)
+        // Acquire exclusive turn execution lock BEFORE subscribing to broadcast events or
+        // claiming steering items so turns are strictly serialized with zero cross-turn leaks.
+        let mut stack = session.stack.lock().await;
+        let redactor = stack.redactor.clone();
+        let sid = stack.session_id;
+
+        // `H20`: Claim & submit next pending steering item via Verus-verified `SteeringQueue`.
+        let claimed_steering = {
+            let mut st = session
+                .meta
+                .steering
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.claim_and_submit_next()?
         };
-        if !steering_notes.is_empty() {
-            let prefix = steering_notes
-                .into_iter()
-                .map(|s| format!("[steering] {s}"))
-                .collect::<Vec<_>>()
-                .join("\n");
+        let steering_guard = ActiveSteeringGuard::new(
+            Arc::clone(&session.meta),
+            claimed_steering.as_ref().map(|(id, _)| *id),
+        );
+        if let Some((_, ref note)) = claimed_steering {
+            let prefix = format!("[steering] {note}");
             if prompt_text.is_empty() {
                 prompt_text = prefix;
             } else {
@@ -302,74 +610,345 @@ impl AcpSessionBackend for LiveAcpBackend {
             }
         }
 
-        let mut cancel_rx = session.cancel_tx.subscribe();
-        let start_cancel_gen = *cancel_rx.borrow();
+        // `H17`: Create fresh cooperative `CancelSignal::channel()` and publish its trigger
+        // in the lock-free `cancel_slot` so concurrent `session/cancel` cancels cleanly.
+        let (cancel_tx, cancel_signal) = CancelSignal::channel();
+        {
+            let mut slot = session
+                .meta
+                .cancel_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *slot = Some(cancel_tx);
+        }
+        let _cancel_guard = CancelSlotGuard {
+            meta: Arc::clone(&session.meta),
+        };
+
+        // Subscribe AFTER acquiring `stack` mutex and BEFORE starting `run_turn_cancellable`.
         let mut coord_rx = session.event_tx.subscribe();
-
-        let mut stack = session.stack.lock().await;
-        let redactor = stack.redactor.clone();
-        let sid = stack.session_id;
-
-        let saw_text_delta = Arc::new(AtomicBool::new(false));
-        let saw_text_for_fwd = Arc::clone(&saw_text_delta);
         let redactor_for_fwd = redactor.clone();
         let fwd_tx = event_tx.clone();
         let (done_tx, mut done_rx) = oneshot::channel::<()>();
 
+        // `M8` & `M9`: Filter strictly by the active turn's `run_id`, buffer `TurnCompleted`
+        // until `run_turn_cancellable` finishes so any lagged/missing `summary.final_text` is
+        // emitted BEFORE `TurnCompleted`, and track per-turn streamed byte counts.
         let forwarder = tokio::spawn(async move {
+            let mut target_run_id: Option<RunId> = None;
+            let mut observed_turn_id: Option<TurnId> = None;
+            let mut saw_text_by_turn: BTreeMap<u64, usize> = BTreeMap::new();
+            let mut lagged = false;
+            let mut buffered_turn_completed: Option<EngineEvent> = None;
+            let mut saw_turn_failed = false;
+
+            let handle_event = |ev: EngineEvent,
+                                    target_run_id: &mut Option<RunId>,
+                                    observed_turn_id: &mut Option<TurnId>,
+                                    saw_text_by_turn: &mut BTreeMap<u64, usize>,
+                                    buffered_turn_completed: &mut Option<EngineEvent>,
+                                    saw_turn_failed: &mut bool,
+                                    lagged: bool|
+             -> Option<EngineEvent> {
+                match ev {
+                    EngineEvent::SessionReady { .. } => None,
+                    EngineEvent::TurnStarted {
+                        session_id,
+                        run_id,
+                        turn_id,
+                    } => {
+                        if session_id != sid {
+                            return None;
+                        }
+                        if target_run_id.is_none() {
+                            *target_run_id = Some(run_id);
+                        }
+                        if *target_run_id == Some(run_id) {
+                            *observed_turn_id = Some(turn_id);
+                            Some(EngineEvent::TurnStarted {
+                                session_id,
+                                run_id,
+                                turn_id,
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    EngineEvent::AssistantReasoningDelta {
+                        session_id,
+                        run_id,
+                        turn_id,
+                        delta,
+                    } => {
+                        if session_id != sid {
+                            return None;
+                        }
+                        if *target_run_id == Some(run_id) || (lagged && target_run_id.is_none()) {
+                            *observed_turn_id = Some(turn_id);
+                            Some(scrub_engine_event(
+                                &redactor_for_fwd,
+                                EngineEvent::AssistantReasoningDelta {
+                                    session_id,
+                                    run_id,
+                                    turn_id,
+                                    delta,
+                                },
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    EngineEvent::AssistantTextDelta {
+                        session_id,
+                        turn_id,
+                        delta,
+                    } => {
+                        if session_id != sid || (target_run_id.is_none() && !lagged) {
+                            return None;
+                        }
+                        *observed_turn_id = Some(turn_id);
+                        if !delta.is_empty() {
+                            let entry = saw_text_by_turn.entry(turn_id.as_u64()).or_insert(0);
+                            *entry = entry.saturating_add(delta.len());
+                        }
+                        Some(scrub_engine_event(
+                            &redactor_for_fwd,
+                            EngineEvent::AssistantTextDelta {
+                                session_id,
+                                turn_id,
+                                delta,
+                            },
+                        ))
+                    }
+                    EngineEvent::TurnCompleted {
+                        session_id,
+                        run_id,
+                        turn_id,
+                        finish_reason,
+                    } => {
+                        if session_id != sid {
+                            return None;
+                        }
+                        if *target_run_id == Some(run_id) || (lagged && target_run_id.is_none()) {
+                            *target_run_id = Some(run_id);
+                            *observed_turn_id = Some(turn_id);
+                            *buffered_turn_completed = Some(EngineEvent::TurnCompleted {
+                                session_id,
+                                run_id,
+                                turn_id,
+                                finish_reason,
+                            });
+                        }
+                        None
+                    }
+                    EngineEvent::TurnFailed {
+                        session_id,
+                        run_id,
+                        turn_id,
+                        code,
+                        message,
+                    } => {
+                        if session_id != sid {
+                            return None;
+                        }
+                        if *target_run_id == Some(run_id) || (lagged && target_run_id.is_none()) {
+                            *target_run_id = Some(run_id);
+                            *observed_turn_id = Some(turn_id);
+                            *saw_turn_failed = true;
+                            Some(scrub_engine_event(
+                                &redactor_for_fwd,
+                                EngineEvent::TurnFailed {
+                                    session_id,
+                                    run_id,
+                                    turn_id,
+                                    code,
+                                    message,
+                                },
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    EngineEvent::ToolCallStatus { session_id, .. }
+                    | EngineEvent::ToolCallFinished { session_id, .. } => {
+                        if session_id != sid || (target_run_id.is_none() && !lagged) {
+                            return None;
+                        }
+                        Some(scrub_engine_event(&redactor_for_fwd, ev))
+                    }
+                    other => {
+                        if target_run_id.is_none() && !lagged {
+                            return None;
+                        }
+                        Some(scrub_engine_event(&redactor_for_fwd, other))
+                    }
+                }
+            };
+
             loop {
                 tokio::select! {
                     biased;
                     res = coord_rx.recv() => {
                         match res {
                             Ok(ev) => {
-                                if matches!(&ev, EngineEvent::AssistantTextDelta { delta, .. } if !delta.is_empty()) {
-                                    saw_text_for_fwd.store(true, Ordering::Release);
-                                }
-                                let is_terminal = matches!(ev, EngineEvent::TurnCompleted { .. });
-                                let clean = scrub_engine_event(&redactor_for_fwd, ev);
-                                if fwd_tx.send(clean).await.is_err() {
-                                    break;
-                                }
-                                if is_terminal {
-                                    break;
+                                if let Some(clean) = handle_event(
+                                    ev,
+                                    &mut target_run_id,
+                                    &mut observed_turn_id,
+                                    &mut saw_text_by_turn,
+                                    &mut buffered_turn_completed,
+                                    &mut saw_turn_failed,
+                                    lagged,
+                                ) {
+                                    if fwd_tx.send(clean).await.is_err() {
+                                        break;
+                                    }
                                 }
                             }
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                lagged = true;
+                                continue;
+                            }
                             Err(broadcast::error::RecvError::Closed) => break,
                         }
                     }
                     _ = &mut done_rx => {
-                        while let Ok(ev) = coord_rx.try_recv() {
-                            if matches!(&ev, EngineEvent::AssistantTextDelta { delta, .. } if !delta.is_empty()) {
-                                saw_text_for_fwd.store(true, Ordering::Release);
-                            }
-                            let clean = scrub_engine_event(&redactor_for_fwd, ev);
-                            if fwd_tx.send(clean).await.is_err() {
-                                break;
+                        loop {
+                            match coord_rx.try_recv() {
+                                Ok(ev) => {
+                                    if let Some(clean) = handle_event(
+                                        ev,
+                                        &mut target_run_id,
+                                        &mut observed_turn_id,
+                                        &mut saw_text_by_turn,
+                                        &mut buffered_turn_completed,
+                                        &mut saw_turn_failed,
+                                        lagged,
+                                    ) {
+                                        if fwd_tx.send(clean).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                                    lagged = true;
+                                    continue;
+                                }
+                                Err(
+                                    broadcast::error::TryRecvError::Empty
+                                    | broadcast::error::TryRecvError::Closed,
+                                ) => break,
                             }
                         }
                         break;
                     }
                 }
             }
+
+            ForwarderReport {
+                observed_run_id: target_run_id,
+                observed_turn_id,
+                saw_text_by_turn,
+                lagged,
+                buffered_turn_completed,
+                saw_turn_failed,
+            }
         });
 
-        let turn_outcome = tokio::select! {
-            biased;
-            _ = wait_for_cancel(&mut cancel_rx, start_cancel_gen) => None,
-            res = stack.coordinator.run_turn(&prompt_text) => Some(res),
-        };
+        // `H17`: Always await `run_turn_cancellable` to completion — NEVER drop the
+        // coordinator future via `tokio::select!`.
+        let turn_res = stack
+            .coordinator
+            .run_turn_cancellable(&prompt_text, cancel_signal)
+            .await;
+
+        session.meta.lease_epoch.store(
+            stack.coordinator.writer_lease_epoch().as_u64(),
+            Ordering::Release,
+        );
+        drop(_cancel_guard);
 
         let _ = done_tx.send(());
-        let _ = forwarder.await;
+        let fwd_report = match forwarder.await {
+            Ok(report) => report,
+            Err(_) => ForwarderReport {
+                observed_run_id: None,
+                observed_turn_id: None,
+                saw_text_by_turn: BTreeMap::new(),
+                lagged: true,
+                buffered_turn_completed: None,
+                saw_turn_failed: false,
+            },
+        };
 
-        match turn_outcome {
-            None => {
-                let (run_id, turn_id) = {
-                    let ctrl = session.control.lock().await;
-                    (ctrl.last_run_id.max(1), ctrl.last_turn_id.max(1))
-                };
+        match turn_res {
+            Ok(summary) => {
+                steering_guard.accept();
+
+                let run_id = summary.run_id.as_u64();
+                let turn_id = summary.turn_id.as_u64();
+                session.meta.last_run_id.store(run_id, Ordering::Release);
+                session.meta.last_turn_id.store(turn_id, Ordering::Release);
+
+                // `M8`: Emit any lagged/missing `summary.final_text` BEFORE emitting `TurnCompleted`.
+                let clean_final = scrub_with_redactor(&redactor, &summary.final_text);
+                let saw_len = fwd_report
+                    .saw_text_by_turn
+                    .get(&turn_id)
+                    .copied()
+                    .unwrap_or(0);
+                let needs_reconcile = !clean_final.is_empty()
+                    && (saw_len == 0 || (fwd_report.lagged && saw_len < clean_final.len()));
+                if needs_reconcile {
+                    if fwd_report.lagged && saw_len > 0 {
+                        let _ = event_tx
+                            .send(EngineEvent::Warning {
+                                code: "STREAM_LAGGED".to_owned(),
+                                message: "Event stream lagged; reconciled final response before TurnCompleted."
+                                    .to_owned(),
+                            })
+                            .await;
+                    }
+                    let _ = event_tx
+                        .send(EngineEvent::AssistantTextDelta {
+                            session_id: sid,
+                            turn_id: summary.turn_id,
+                            delta: clean_final,
+                        })
+                        .await;
+                }
+
+                let terminal_ev = fwd_report.buffered_turn_completed.unwrap_or(
+                    EngineEvent::TurnCompleted {
+                        session_id: sid,
+                        run_id: summary.run_id,
+                        turn_id: summary.turn_id,
+                        finish_reason: summary.finish_reason,
+                    },
+                );
+                let _ = event_tx.send(terminal_ev).await;
+
+                Ok(PromptResult {
+                    stop_reason: finish_reason_to_stop_reason(summary.finish_reason).to_owned(),
+                    run_id,
+                    turn_id,
+                })
+            }
+            Err(RuntimeError::Cancelled) => {
+                // `H20`: Turn cancelled before acceptance -> restore steering item in FIFO order!
+                steering_guard.restore();
+
+                let run_id = fwd_report
+                    .observed_run_id
+                    .map(RunId::as_u64)
+                    .unwrap_or_else(|| session.meta.last_run_id.load(Ordering::Acquire).max(1));
+                let turn_id = fwd_report
+                    .observed_turn_id
+                    .map(TurnId::as_u64)
+                    .unwrap_or_else(|| session.meta.last_turn_id.load(Ordering::Acquire).max(1));
+                session.meta.last_run_id.store(run_id, Ordering::Release);
+                session.meta.last_turn_id.store(turn_id, Ordering::Release);
+
                 let _ = event_tx
                     .send(EngineEvent::TurnCompleted {
                         session_id: sid,
@@ -378,47 +957,36 @@ impl AcpSessionBackend for LiveAcpBackend {
                         finish_reason: ProviderFinishReason::Cancelled,
                     })
                     .await;
+
                 Ok(PromptResult {
                     stop_reason: "cancelled".to_owned(),
                     run_id,
                     turn_id,
                 })
             }
-            Some(Ok(summary)) => {
-                let run_id = summary.run_id.as_u64();
-                let turn_id = summary.turn_id.as_u64();
-                {
-                    let mut ctrl = session.control.lock().await;
-                    ctrl.last_run_id = run_id;
-                    ctrl.last_turn_id = turn_id;
-                }
+            Err(err) => {
+                // `H20`: Turn failed before acceptance -> restore steering item in FIFO order!
+                steering_guard.restore();
 
-                // Fallback emission if a provider completed without emitting streaming deltas.
-                if !saw_text_delta.load(Ordering::Acquire) && !summary.final_text.is_empty() {
-                    let clean_text = scrub_with_redactor(&redactor, &summary.final_text);
+                let clean_msg = scrub_with_redactor(&redactor, &err.to_string());
+                let run_id = fwd_report
+                    .observed_run_id
+                    .unwrap_or_else(|| RunId::new(session.meta.last_run_id.load(Ordering::Acquire).max(1)));
+                let turn_id = fwd_report
+                    .observed_turn_id
+                    .unwrap_or_else(|| TurnId::new(session.meta.last_turn_id.load(Ordering::Acquire).max(1)));
+
+                if !fwd_report.saw_turn_failed {
                     let _ = event_tx
-                        .send(EngineEvent::AssistantTextDelta {
+                        .send(EngineEvent::TurnFailed {
                             session_id: sid,
-                            turn_id: summary.turn_id,
-                            delta: clean_text,
+                            run_id,
+                            turn_id,
+                            code: "TURN_ERROR".to_owned(),
+                            message: clean_msg.clone(),
                         })
                         .await;
                 }
-
-                Ok(PromptResult {
-                    stop_reason: finish_reason_to_stop_reason(summary.finish_reason).to_owned(),
-                    run_id,
-                    turn_id,
-                })
-            }
-            Some(Err(err)) => {
-                let clean_msg = scrub_with_redactor(&redactor, &err.to_string());
-                let _ = event_tx
-                    .send(EngineEvent::Error {
-                        code: "TURN_ERROR".to_owned(),
-                        message: clean_msg.clone(),
-                    })
-                    .await;
                 Err(AcpError::Io(clean_msg))
             }
         }
@@ -426,30 +994,99 @@ impl AcpSessionBackend for LiveAcpBackend {
 
     async fn steer(&self, params: SteeringParams) -> Result<SteeringResult, AcpError> {
         let session = self.lookup_session(&params.session_id).await?;
-        let run_id = {
-            let mut ctrl = session.control.lock().await;
-            ctrl.pending_steering.push(params.text);
-            params.run_id.unwrap_or_else(|| ctrl.last_run_id.max(1))
-        };
+        {
+            let mut st = session
+                .meta
+                .steering
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _ = st.enqueue(params.text)?;
+        }
+        let active_run = *session
+            .meta
+            .active_run_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let run_id = params
+            .run_id
+            .or_else(|| active_run.map(|h| h.run_id.as_u64()))
+            .unwrap_or_else(|| session.meta.last_run_id.load(Ordering::Acquire).max(1));
+
         Ok(SteeringResult {
             accepted: true,
-            session_id: params.session_id,
+            session_id: session.meta.session_id.clone(),
             run_id,
         })
     }
 
     async fn cancel(&self, params: CancelParams) -> Result<CancelResult, AcpError> {
         let session = self.lookup_session(&params.session_id).await?;
-        {
-            let mut ctrl = session.control.lock().await;
-            let run_id = params.run_id.unwrap_or_else(|| ctrl.last_run_id.max(1));
-            ctrl.cancelled_runs.push((run_id, params.reason));
-            ctrl.cancel_gen = ctrl.cancel_gen.saturating_add(1);
-            let _ = session.cancel_tx.send(ctrl.cancel_gen);
+        let active_opt = *session
+            .meta
+            .active_run_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        // `H19`: Validate against the coordinator's real active `(run_id, turn_id)`.
+        // If no matching active run exists, return `cancelled: false`.
+        let matched_active = match active_opt {
+            Some(active) => {
+                if let Some(requested_rid) = params.run_id {
+                    if requested_rid != active.run_id.as_u64() {
+                        return Ok(CancelResult {
+                            cancelled: false,
+                            session_id: session.meta.session_id.clone(),
+                        });
+                    }
+                }
+                Some(active)
+            }
+            None => None,
+        };
+
+        let trigger = {
+            let slot = session
+                .meta
+                .cancel_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            slot.clone()
+        };
+
+        let Some(tx) = trigger else {
+            return Ok(CancelResult {
+                cancelled: false,
+                session_id: session.meta.session_id.clone(),
+            });
+        };
+
+        // If `params.run_id` was explicitly provided while `active_run_tracker` has not yet
+        // published an active run, refuse to cancel blindly.
+        if matched_active.is_none() && params.run_id.is_some() {
+            return Ok(CancelResult {
+                cancelled: false,
+                session_id: session.meta.session_id.clone(),
+            });
         }
+
+        let _ = tx.send(true);
+        let (recorded_run, recorded_turn) = match matched_active {
+            Some(active) => (active.run_id.as_u64(), active.turn_id.as_u64()),
+            None => (
+                session.meta.last_run_id.load(Ordering::Acquire),
+                session.meta.last_turn_id.load(Ordering::Acquire),
+            ),
+        };
+        session
+            .meta
+            .cancelled_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((recorded_run, recorded_turn, params.reason));
+
         Ok(CancelResult {
             cancelled: true,
-            session_id: params.session_id,
+            session_id: session.meta.session_id.clone(),
         })
     }
 }
@@ -478,12 +1115,8 @@ fn make_approval_channel(auto_approve: bool) -> Arc<dyn TrustedApprovalChannel> 
 }
 
 fn parse_numeric_session_id(raw: &str) -> Result<u64, AcpError> {
-    let trimmed = raw.trim();
-    let num_str = trimmed
-        .strip_prefix("sess-")
-        .or_else(|| trimmed.strip_prefix("session:"))
-        .or_else(|| trimmed.strip_prefix("session-"))
-        .unwrap_or(trimmed);
+    let canonical = canonical_session_key(raw);
+    let num_str = canonical.strip_prefix("sess-").unwrap_or(&canonical);
     let parsed = num_str.parse::<u64>().map_err(|_| {
         AcpError::InvalidParams(format!(
             "invalid session_id `{raw}` (expected `sess-<n>` or numeric session ID)"
@@ -501,7 +1134,7 @@ fn map_runtime_build_error(requested_session_id: Option<u64>, err: String) -> Ac
     if let Some(sid) = requested_session_id {
         let lower = err.to_ascii_lowercase();
         if lower.contains("not found") || lower.contains("sessionnotfound") {
-            return AcpError::SessionNotFound(format!("sess-{sid}"));
+            return AcpError::SessionNotFound(canonical_session_key(&format!("sess-{sid}")));
         }
     }
     AcpError::Io(err)
@@ -527,6 +1160,17 @@ fn scrub_engine_event(redactor: &StreamingLiteralRedactor, event: EngineEvent) -
             delta,
         } => EngineEvent::AssistantTextDelta {
             session_id,
+            turn_id,
+            delta: scrub_with_redactor(redactor, &delta),
+        },
+        EngineEvent::AssistantReasoningDelta {
+            session_id,
+            run_id,
+            turn_id,
+            delta,
+        } => EngineEvent::AssistantReasoningDelta {
+            session_id,
+            run_id,
             turn_id,
             delta: scrub_with_redactor(redactor, &delta),
         },
@@ -585,6 +1229,19 @@ fn scrub_engine_event(redactor: &StreamingLiteralRedactor, event: EngineEvent) -
                 result,
             }
         }
+        EngineEvent::TurnFailed {
+            session_id,
+            run_id,
+            turn_id,
+            code,
+            message,
+        } => EngineEvent::TurnFailed {
+            session_id,
+            run_id,
+            turn_id,
+            code: scrub_with_redactor(redactor, &code),
+            message: scrub_with_redactor(redactor, &message),
+        },
         EngineEvent::HostUiRequested(req) => {
             let scrubbed = match req {
                 HostUiRequest::SelectOption {
@@ -629,16 +1286,5 @@ fn scrub_engine_event(redactor: &StreamingLiteralRedactor, event: EngineEvent) -
             message: scrub_with_redactor(redactor, &message),
         },
         other => other,
-    }
-}
-
-async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<u64>, start_gen: u64) {
-    if *cancel_rx.borrow() != start_gen {
-        return;
-    }
-    while cancel_rx.changed().await.is_ok() {
-        if *cancel_rx.borrow() != start_gen {
-            return;
-        }
     }
 }

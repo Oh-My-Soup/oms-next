@@ -2,52 +2,106 @@
 //! (`#[cfg(feature = "frontend-tui")]`).
 //!
 //! Launches cleanly in both full-featured builds and ultra-lean core-only builds
-//! (default = `["frontend-tui"]`), supporting live provider/model/mode hot-swapping,
-//! R16 physically separated trusted approvals, streaming thinking/telemetry updates,
-//! persistent UI preferences, and graceful confined tool teardown.
+//! (default = `["frontend-tui"]`), supporting live provider/model/mode/goal hot-swapping,
+//! R16 physically separated trusted approvals, canonical `AssistantReasoningDelta` streaming,
+//! single-channel FIFO worker dispatch, Verus-verified `/compact`, read-only `/btw`,
+//! scoped `/memory`, real `/beads` & `/board` inspection, safe `--config`-aware UI preference
+//! persistence, and graceful observer + confined tool teardown.
 
 #![forbid(unsafe_code)]
 
 use crate::config::{
-    detect_git_status, ExecutionModeChoice, OmsNextConfig, OmsResult,
+    default_config_path, detect_git_status, resolve_workspace_policy, ExecutionModeChoice,
+    OmsNextConfig, OmsResult,
 };
 use crate::modules::{
     all_module_entries, compiled_module_features, format_enable_hint, ModuleSlot,
 };
 use crate::providers::{
-    discover_provider_statuses, parse_model_target, ProviderKind, ThinkingDeltaHook,
+    discover_provider_statuses, parse_model_target_for_provider, spec_supports_thinking_effort,
+    ProviderKind,
 };
 use crate::runtime_stack::{
-    build_runtime_stack, inspect_beads_summary, query_memory_status_and_recall,
-    scrub_with_redactor, ActiveRuntimeStack, RuntimeLaunchOptions,
+    build_runtime_stack, inspect_beads_summary, inspect_board_summary,
+    query_memory_status_and_recall, scrub_with_redactor, ActiveRuntimeStack, BeadsSummaryReport,
+    BoardSummaryReport, MemoryInspectionReport, RuntimeLaunchOptions,
 };
-use oms_contracts::{BranchId, EngineEvent, LeaseEpoch, SessionId, TurnId};
+use oms_contracts::{
+    BranchId, EngineEvent, ExecutionContextScope, LeaseEpoch, RunId, SessionId, TurnId,
+};
 use oms_frontend_tui::{
     ComposerShapeId, InteractiveRuntimeUpdate, InteractiveTuiSession, NoticeLevel, OmsTheme,
-    ThinkingEffort, TrustedTuiApprovalChannel, UiChromeConfig,
+    ThinkingEffort, TrustedTuiApprovalChannel, UiChromeConfig, WorkerRequest,
 };
 use oms_runtime::{AutoApproveTrustedChannel, DEFAULT_EVENT_CHANNEL_CAPACITY};
-use oms_sdk::TrustedApprovalChannel;
-use oms_security_runtime::StreamingLiteralRedactor;
+use oms_sdk::{CancelSignal, TrustedApprovalChannel};
 use serde_json::Value;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch, Notify};
 
 const LEAN_CORE_MODEL_LABEL: &str = "lean core (run /provider or oms-next init)";
 const OFFLINE_MODEL_LABEL: &str = "offline";
 const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 131_072;
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const FORWARDER_SYNC_TIMEOUT: Duration = Duration::from_millis(50);
+
+struct TurnForwardMetrics {
+    lagged: AtomicBool,
+    streamed_chars: AtomicU64,
+    last_terminal_run_id: AtomicU64,
+    saw_text_by_turn: StdMutex<BTreeMap<u64, usize>>,
+    terminal_notify: Notify,
+}
+
+impl TurnForwardMetrics {
+    fn new() -> Self {
+        Self {
+            lagged: AtomicBool::new(false),
+            streamed_chars: AtomicU64::new(0),
+            last_terminal_run_id: AtomicU64::new(0),
+            saw_text_by_turn: StdMutex::new(BTreeMap::new()),
+            terminal_notify: Notify::new(),
+        }
+    }
+
+    fn reset_for_turn(&self) {
+        self.lagged.store(false, Ordering::Release);
+        self.streamed_chars.store(0, Ordering::Release);
+        self.last_terminal_run_id.store(0, Ordering::Release);
+        if let Ok(mut map) = self.saw_text_by_turn.lock() {
+            map.clear();
+        }
+    }
+
+    fn record_text_delta(&self, turn_id: TurnId, len: usize) {
+        if let Ok(mut map) = self.saw_text_by_turn.lock() {
+            let entry = map.entry(turn_id.as_u64()).or_insert(0);
+            *entry = entry.saturating_add(len);
+        }
+    }
+
+    fn saw_text_len_for(&self, turn_id: TurnId) -> usize {
+        self.saw_text_by_turn
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&turn_id.as_u64()).copied())
+            .unwrap_or(0)
+    }
+}
 
 struct LiveStackHandle {
     stack: ActiveRuntimeStack,
     event_forwarder: tokio::task::JoinHandle<()>,
-    streamed_chars: Arc<AtomicU64>,
+    metrics: Arc<TurnForwardMetrics>,
 }
 
 struct TuiWorkerState {
     cfg: OmsNextConfig,
+    config_path: Option<PathBuf>,
     opts: RuntimeLaunchOptions,
     approval_impl: Arc<dyn TrustedApprovalChannel>,
     update_tx: mpsc::Sender<InteractiveRuntimeUpdate>,
@@ -62,10 +116,11 @@ struct TuiWorkerState {
 ///
 /// Boots directly into the graphical TUI even in lean core-only builds where no provider
 /// is compiled or configured yet, guiding the operator via inline `SETUP` notices and
-/// live slash commands (`/provider`, `/model`, `/mode`, `/tools`, `/memory`, `/beads`,
-/// `/doctor`, `/theme`, `/shape`, `/quit`).
+/// live slash commands (`/provider`, `/model`, `/mode`, `/goal`, `/compact`, `/btw`,
+/// `/tools`, `/memory`, `/beads`, `/board`, `/doctor`, `/theme`, `/shape`, `/quit`).
 pub async fn run_interactive_tui(
     cfg: OmsNextConfig,
+    config_path: Option<PathBuf>,
     opts: RuntimeLaunchOptions,
     offline: bool,
     theme_override: Option<String>,
@@ -93,8 +148,10 @@ pub async fn run_interactive_tui(
     };
 
     let (update_tx, update_rx) = mpsc::channel::<InteractiveRuntimeUpdate>(1024);
-    let (prompt_tx, mut prompt_rx) = mpsc::channel::<String>(32);
-    let (cmd_tx, mut cmd_rx) = mpsc::channel::<String>(64);
+    // `H5` & `H6`: Single FIFO `WorkerRequest` channel preserving exact submission order
+    // between user prompts and slash commands without ever blocking the UI event loop.
+    let (req_tx, mut req_rx) = mpsc::channel::<WorkerRequest>(32);
+    let (unused_prompt_tx, _unused_prompt_rx) = mpsc::channel::<String>(1);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
     let (git_branch, git_dirty) = detect_git_status(&opts.workspace).await;
@@ -103,8 +160,15 @@ pub async fn run_interactive_tui(
     let mut initial_active: Option<LiveStackHandle> = None;
     let mut initial_offline_reason: Option<String> = None;
 
+    let initial_effort_fallback = opts
+        .thinking_effort_override
+        .as_deref()
+        .and_then(ThinkingEffort::parse)
+        .or_else(|| ThinkingEffort::parse(&cfg.thinking_effort))
+        .unwrap_or(ThinkingEffort::High);
+
     let (model_label, thinking_effort, context_window_tokens, initial_status_label) = if offline {
-        let reason = "Running in --offline mode. Local UI & inspection slash commands (/theme, /shape, /provider, /doctor, /memory, /beads) are active; run /provider <name> or restart without --offline to chat.".to_owned();
+        let reason = "Running in --offline mode. Local UI & inspection slash commands (/theme, /shape, /provider, /doctor, /memory, /beads, /board) are active; run /provider <name> or restart without --offline to chat.".to_owned();
         initial_offline_reason = Some(reason.clone());
         let _ = update_tx.try_send(InteractiveRuntimeUpdate::Engine(
             EngineEvent::SessionReady {
@@ -126,7 +190,7 @@ pub async fn run_interactive_tui(
         });
         (
             OFFLINE_MODEL_LABEL.to_owned(),
-            ThinkingEffort::parse(&cfg.thinking_effort).unwrap_or(ThinkingEffort::High),
+            initial_effort_fallback,
             DEFAULT_CONTEXT_WINDOW_TOKENS,
             OFFLINE_MODEL_LABEL.to_owned(),
         )
@@ -135,8 +199,7 @@ pub async fn run_interactive_tui(
             Ok(live) => {
                 let model = live.stack.provider_spec.display_name.clone();
                 let effort = ThinkingEffort::parse(&live.stack.provider_spec.thinking_effort)
-                    .or_else(|| ThinkingEffort::parse(&cfg.thinking_effort))
-                    .unwrap_or(ThinkingEffort::High);
+                    .unwrap_or(initial_effort_fallback);
                 let ctx_win = live.stack.provider_spec.context_window_tokens.max(1);
                 let status = format!("Ready ({})", live.stack.mode.as_str());
 
@@ -187,7 +250,7 @@ pub async fn run_interactive_tui(
 
                 (
                     LEAN_CORE_MODEL_LABEL.to_owned(),
-                    ThinkingEffort::parse(&cfg.thinking_effort).unwrap_or(ThinkingEffort::High),
+                    initial_effort_fallback,
                     DEFAULT_CONTEXT_WINDOW_TOKENS,
                     LEAN_CORE_MODEL_LABEL.to_owned(),
                 )
@@ -209,14 +272,16 @@ pub async fn run_interactive_tui(
         ..UiChromeConfig::default()
     };
 
+    let initial_goal = opts.goal_override.clone();
     let mut worker_state = TuiWorkerState {
         cfg,
+        config_path,
         opts,
         approval_impl,
         update_tx,
         active: initial_active,
         current_effort: thinking_effort,
-        current_goal: None,
+        current_goal: initial_goal,
         offline,
         offline_reason: initial_offline_reason,
     };
@@ -228,20 +293,15 @@ pub async fn run_interactive_tui(
                 _ = wait_for_shutdown(&mut shutdown_rx) => {
                     break;
                 }
-                maybe_cmd = cmd_rx.recv() => {
-                    match maybe_cmd {
-                        Some(cmd) => {
-                            if handle_runtime_command(&mut worker_state, &cmd, &mut shutdown_rx).await {
+                maybe_req = req_rx.recv() => {
+                    match maybe_req {
+                        Some(WorkerRequest::Prompt(prompt)) => {
+                            if handle_user_prompt(&mut worker_state, prompt, &mut shutdown_rx).await {
                                 break;
                             }
                         }
-                        None => break,
-                    }
-                }
-                maybe_prompt = prompt_rx.recv() => {
-                    match maybe_prompt {
-                        Some(prompt) => {
-                            if handle_user_prompt(&mut worker_state, prompt, &mut shutdown_rx).await {
+                        Some(WorkerRequest::Command(cmd)) => {
+                            if handle_runtime_command(&mut worker_state, &cmd, &mut shutdown_rx).await {
                                 break;
                             }
                         }
@@ -251,17 +311,18 @@ pub async fn run_interactive_tui(
             }
         }
 
-        teardown_live_stack(worker_state.active.take()).await;
+        teardown_live_stack(worker_state.active.take(), None).await;
     });
 
-    let mut tui_session = InteractiveTuiSession::new(chrome, approval_driver, update_rx, prompt_tx)
-        .with_runtime_command_tx(cmd_tx);
+    let mut tui_session =
+        InteractiveTuiSession::new(chrome, approval_driver, update_rx, unused_prompt_tx)
+            .with_worker_request_tx(req_tx);
     tui_session.state.dock.status_label = initial_status_label;
 
     let run_res = tui_session.run_terminal().await;
 
-    // Closing `tui_session` drops `prompt_tx` & `cmd_tx` and signals `shutdown_tx`
-    // so any in-flight turn or hot-swap exits cleanly and runs confined tool teardown.
+    // Closing `tui_session` drops `req_tx` and signals `shutdown_tx` so any in-flight
+    // turn cancels cooperatively and runs graceful observer + confined tool teardown.
     drop(tui_session);
     let _ = shutdown_tx.send(true);
     let abort_handle = worker_handle.abort_handle();
@@ -284,56 +345,14 @@ async fn launch_live_stack(
     let (coord_event_tx, mut coord_event_rx) =
         broadcast::channel::<EngineEvent>(DEFAULT_EVENT_CHANNEL_CAPACITY);
 
-    let active_turn_id = Arc::new(AtomicU64::new(1));
-    let streamed_chars = Arc::new(AtomicU64::new(0));
-    let redactor_slot: Arc<RwLock<Option<StreamingLiteralRedactor>>> =
-        Arc::new(RwLock::new(None));
+    // `M7`: Do NOT wire an out-of-band `AtomicU64` turn-ID thinking callback.
+    // All providers emit `ProviderEvent::ReasoningDelta`, which `SessionCoordinator`
+    // redacts and emits as canonical `EngineEvent::AssistantReasoningDelta` bound to
+    // the exact `(run_id, turn_id)`.
+    let stack = build_runtime_stack(cfg, opts, approval_impl, Some(coord_event_tx), None).await?;
 
-    let thinking_hook: ThinkingDeltaHook = {
-        let active_turn_for_think = Arc::clone(&active_turn_id);
-        let streamed_chars_for_think = Arc::clone(&streamed_chars);
-        let redactor_for_think = Arc::clone(&redactor_slot);
-        let update_tx_for_think = update_tx.clone();
-        Arc::new(move |delta: &str| {
-            if delta.is_empty() {
-                return;
-            }
-            let clean = match redactor_for_think.read() {
-                Ok(guard) => match guard.as_ref() {
-                    Some(redactor) => scrub_with_redactor(redactor, delta),
-                    None => delta.to_owned(),
-                },
-                Err(_) => delta.to_owned(),
-            };
-            if clean.is_empty() {
-                return;
-            }
-            let tid = active_turn_for_think.load(Ordering::Acquire).max(1);
-            let est_tokens = ((clean.len() as u64).saturating_add(3) / 4).max(1);
-            streamed_chars_for_think.fetch_add(clean.len() as u64, Ordering::Relaxed);
-            let _ = update_tx_for_think.try_send(InteractiveRuntimeUpdate::ThinkingDelta {
-                turn_id: TurnId::new(tid),
-                delta: clean,
-                tokens_delta: est_tokens,
-            });
-        })
-    };
-
-    let stack = build_runtime_stack(
-        cfg,
-        opts,
-        approval_impl,
-        Some(coord_event_tx),
-        Some(thinking_hook),
-    )
-    .await?;
-
-    if let Ok(mut guard) = redactor_slot.write() {
-        *guard = Some(stack.redactor.clone());
-    }
-
-    let active_turn_for_events = Arc::clone(&active_turn_id);
-    let streamed_chars_for_events = Arc::clone(&streamed_chars);
+    let metrics = Arc::new(TurnForwardMetrics::new());
+    let metrics_for_events = Arc::clone(&metrics);
     let update_tx_events = update_tx;
 
     let event_forwarder = tokio::spawn(async move {
@@ -341,14 +360,17 @@ async fn launch_live_stack(
         loop {
             match coord_event_rx.recv().await {
                 Ok(ev) => {
-                    match &ev {
-                        EngineEvent::TurnStarted { turn_id, .. } => {
-                            active_turn_for_events.store(turn_id.as_u64(), Ordering::Release);
-                            streamed_chars_for_events.store(0, Ordering::Relaxed);
+                    let terminal_run_id = match &ev {
+                        EngineEvent::TurnStarted { .. } => {
                             turn_started_at = Instant::now();
+                            None
                         }
-                        EngineEvent::AssistantTextDelta { delta, .. } if !delta.is_empty() => {
-                            let total_chars = streamed_chars_for_events
+                        EngineEvent::AssistantTextDelta {
+                            turn_id, delta, ..
+                        } if !delta.is_empty() => {
+                            metrics_for_events.record_text_delta(*turn_id, delta.len());
+                            let total_chars = metrics_for_events
+                                .streamed_chars
                                 .fetch_add(delta.len() as u64, Ordering::Relaxed)
                                 .saturating_add(delta.len() as u64);
                             let elapsed = turn_started_at.elapsed().as_secs_f64();
@@ -361,9 +383,30 @@ async fn launch_live_stack(
                                     },
                                 );
                             }
+                            None
                         }
-                        _ => {}
-                    }
+                        EngineEvent::AssistantReasoningDelta { delta, .. } if !delta.is_empty() => {
+                            let total_chars = metrics_for_events
+                                .streamed_chars
+                                .fetch_add(delta.len() as u64, Ordering::Relaxed)
+                                .saturating_add(delta.len() as u64);
+                            let elapsed = turn_started_at.elapsed().as_secs_f64();
+                            if elapsed >= 0.1 {
+                                let est_toks = (total_chars as f64) / 4.0;
+                                let _ = update_tx_events.try_send(
+                                    InteractiveRuntimeUpdate::Telemetry {
+                                        tok_per_sec: Some(est_toks / elapsed),
+                                        context_used_tokens: None,
+                                    },
+                                );
+                            }
+                            None
+                        }
+                        EngineEvent::TurnCompleted { run_id, .. }
+                        | EngineEvent::TurnFailed { run_id, .. } => Some(run_id.as_u64()),
+                        _ => None,
+                    };
+
                     if update_tx_events
                         .send(InteractiveRuntimeUpdate::Engine(ev))
                         .await
@@ -371,8 +414,19 @@ async fn launch_live_stack(
                     {
                         break;
                     }
+
+                    if let Some(rid) = terminal_run_id {
+                        metrics_for_events
+                            .last_terminal_run_id
+                            .store(rid, Ordering::Release);
+                        metrics_for_events.terminal_notify.notify_waiters();
+                    }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    metrics_for_events.lagged.store(true, Ordering::Release);
+                    metrics_for_events.terminal_notify.notify_waiters();
+                    continue;
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -381,16 +435,28 @@ async fn launch_live_stack(
     Ok(LiveStackHandle {
         stack,
         event_forwarder,
-        streamed_chars,
+        metrics,
     })
 }
 
-async fn teardown_live_stack(active: Option<LiveStackHandle>) {
+async fn teardown_live_stack(
+    active: Option<LiveStackHandle>,
+    update_tx: Option<&mpsc::Sender<InteractiveRuntimeUpdate>>,
+) {
     let Some(mut live) = active else {
         return;
     };
-    let _ = live.stack.coordinator.tools().shutdown_confined_tools().await;
-    let _ = live.stack.tool_host.shutdown_all().await;
+    if let Err(err) = live.stack.shutdown_gracefully().await {
+        if let Some(tx) = update_tx {
+            send_notice(
+                tx,
+                NoticeLevel::Warning,
+                "SHUTDOWN",
+                &format!("Cleanup warning during runtime teardown: {err}"),
+            )
+            .await;
+        }
+    }
     drop(live.stack);
     let abort = live.event_forwarder.abort_handle();
     if tokio::time::timeout(Duration::from_secs(2), live.event_forwarder)
@@ -398,6 +464,29 @@ async fn teardown_live_stack(active: Option<LiveStackHandle>) {
         .is_err()
     {
         abort.abort();
+    }
+}
+
+async fn wait_for_forwarder_terminal(metrics: &TurnForwardMetrics, expected_run_id: Option<u64>) {
+    let deadline = tokio::time::Instant::now() + FORWARDER_SYNC_TIMEOUT;
+    loop {
+        let notified = metrics.terminal_notify.notified();
+        let seen = metrics.last_terminal_run_id.load(Ordering::Acquire);
+        let matched = match expected_run_id {
+            Some(rid) => seen == rid,
+            None => seen != 0,
+        };
+        if matched || metrics.lagged.load(Ordering::Acquire) {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        if tokio::time::timeout(remaining, notified).await.is_err() {
+            return;
+        }
     }
 }
 
@@ -417,51 +506,143 @@ async fn handle_user_prompt(
             "No live provider active. Run `/provider` to inspect/switch providers or `oms-next init`."
                 .to_owned()
         });
-        send_notice(&state.update_tx, NoticeLevel::Warning, code, &msg).await;
+        if state.offline {
+            send_notice(&state.update_tx, NoticeLevel::Warning, code, &msg).await;
+        } else {
+            let _ = state
+                .update_tx
+                .send(InteractiveRuntimeUpdate::Engine(EngineEvent::TurnFailed {
+                    session_id: SessionId::initial(),
+                    run_id: RunId::initial(),
+                    turn_id: TurnId::initial(),
+                    code: code.to_owned(),
+                    message: collapse_single_line(&msg),
+                }))
+                .await;
+        }
         return false;
     };
 
     let started = Instant::now();
     let redactor = live.stack.redactor.clone();
-    let streamed_chars = Arc::clone(&live.streamed_chars);
+    let sid = live.stack.session_id;
+    let metrics = Arc::clone(&live.metrics);
+    metrics.reset_for_turn();
 
-    tokio::select! {
-        biased;
-        _ = wait_for_shutdown(shutdown_rx) => true,
-        turn_res = live.stack.coordinator.run_turn(&prompt) => {
-            match turn_res {
-                Ok(summary) => {
-                    let total_tokens = summary
-                        .usage
-                        .input_tokens
-                        .saturating_add(summary.usage.output_tokens);
-                    let elapsed = started.elapsed().as_secs_f64().max(0.001);
-                    let est_from_chars =
-                        streamed_chars.load(Ordering::Relaxed).saturating_add(3) / 4;
-                    let out_tokens = summary.usage.output_tokens.max(est_from_chars);
-                    let tps = (out_tokens > 0).then(|| (out_tokens as f64) / elapsed);
-                    let _ = state
-                        .update_tx
-                        .send(InteractiveRuntimeUpdate::Telemetry {
-                            tok_per_sec: tps,
-                            context_used_tokens: (total_tokens > 0).then_some(total_tokens),
-                        })
-                        .await;
+    // Wire cooperative `CancelSignal` so shutdown cancels cleanly without dropping
+    // `coordinator.run_turn_cancellable` mid-flight across SQLite commits.
+    let (cancel_tx, cancel_signal) = CancelSignal::channel();
+    let mut cancel_shutdown_rx = shutdown_rx.clone();
+    let cancel_watcher = tokio::spawn(async move {
+        wait_for_shutdown(&mut cancel_shutdown_rx).await;
+        let _ = cancel_tx.send(true);
+    });
+
+    let turn_res = live
+        .stack
+        .coordinator
+        .run_turn_cancellable(&prompt, cancel_signal)
+        .await;
+    cancel_watcher.abort();
+
+    match turn_res {
+        Ok(summary) => {
+            wait_for_forwarder_terminal(&metrics, Some(summary.run_id.as_u64())).await;
+            let was_lagged = metrics.lagged.swap(false, Ordering::AcqRel);
+            let saw_text_len = metrics.saw_text_len_for(summary.turn_id);
+            let saw_terminal =
+                metrics.last_terminal_run_id.load(Ordering::Acquire) == summary.run_id.as_u64();
+
+            // `M8`: Reconcile missing or lagged text cleanly against `summary.final_text`.
+            let clean_final = scrub_with_redactor(&redactor, &summary.final_text);
+            let needs_reconcile = !clean_final.is_empty()
+                && (saw_text_len == 0 || (was_lagged && saw_text_len < clean_final.len()));
+
+            if needs_reconcile {
+                if was_lagged && saw_text_len > 0 {
+                    send_notice(
+                        &state.update_tx,
+                        NoticeLevel::Warning,
+                        "STREAM_LAGGED",
+                        "Event stream lagged during turn; reconciled complete final response.",
+                    )
+                    .await;
                 }
-                Err(err) => {
-                    let msg = scrub_with_redactor(&redactor, &err.to_string());
-                    let _ = state
-                        .update_tx
-                        .send(InteractiveRuntimeUpdate::Engine(EngineEvent::Error {
-                            code: "TURN_ERROR".to_owned(),
-                            message: msg,
-                        }))
-                        .await;
-                }
+                let _ = state
+                    .update_tx
+                    .send(InteractiveRuntimeUpdate::Engine(
+                        EngineEvent::AssistantTextDelta {
+                            session_id: sid,
+                            turn_id: summary.turn_id,
+                            delta: clean_final,
+                        },
+                    ))
+                    .await;
+                let _ = state
+                    .update_tx
+                    .send(InteractiveRuntimeUpdate::Engine(
+                        EngineEvent::TurnCompleted {
+                            session_id: sid,
+                            run_id: summary.run_id,
+                            turn_id: summary.turn_id,
+                            finish_reason: summary.finish_reason,
+                        },
+                    ))
+                    .await;
+            } else if !saw_terminal {
+                let _ = state
+                    .update_tx
+                    .send(InteractiveRuntimeUpdate::Engine(
+                        EngineEvent::TurnCompleted {
+                            session_id: sid,
+                            run_id: summary.run_id,
+                            turn_id: summary.turn_id,
+                            finish_reason: summary.finish_reason,
+                        },
+                    ))
+                    .await;
             }
-            false
+
+            let total_tokens = summary
+                .usage
+                .input_tokens
+                .saturating_add(summary.usage.output_tokens);
+            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+            let est_from_chars =
+                metrics.streamed_chars.load(Ordering::Relaxed).saturating_add(3) / 4;
+            let out_tokens = summary.usage.output_tokens.max(est_from_chars);
+            let tps = (out_tokens > 0).then(|| (out_tokens as f64) / elapsed);
+            let _ = state
+                .update_tx
+                .send(InteractiveRuntimeUpdate::Telemetry {
+                    tok_per_sec: tps,
+                    context_used_tokens: (total_tokens > 0).then_some(total_tokens),
+                })
+                .await;
+        }
+        Err(err) => {
+            // `H7`: `oms-runtime` unconditionally emits `EngineEvent::TurnFailed` on error.
+            // Wait briefly for the forwarder to deliver it; only synthesize a fallback
+            // `TurnFailed` if broadcast lag prevented delivery so `Working…` always clears.
+            wait_for_forwarder_terminal(&metrics, None).await;
+            let saw_terminal = metrics.last_terminal_run_id.load(Ordering::Acquire) != 0;
+            if !saw_terminal {
+                let msg = scrub_with_redactor(&redactor, &err.to_string());
+                let _ = state
+                    .update_tx
+                    .send(InteractiveRuntimeUpdate::Engine(EngineEvent::TurnFailed {
+                        session_id: sid,
+                        run_id: RunId::initial(),
+                        turn_id: TurnId::initial(),
+                        code: "TURN_ERROR".to_owned(),
+                        message: msg,
+                    }))
+                    .await;
+            }
         }
     }
+
+    *shutdown_rx.borrow()
 }
 
 /// Returns `true` if shutdown was signaled while executing a runtime slash command.
@@ -473,17 +654,7 @@ async fn handle_runtime_command(
     let trimmed = raw_cmd.trim();
 
     if let Some(pref_rest) = trimmed.strip_prefix("__pref:") {
-        let mut parts = pref_rest.splitn(2, ':');
-        if let (Some(theme), Some(shape)) = (parts.next(), parts.next()) {
-            if !theme.trim().is_empty() {
-                state.cfg.theme = theme.trim().to_owned();
-            }
-            if !shape.trim().is_empty() {
-                state.cfg.composer_shape = shape.trim().to_owned();
-            }
-            // Best-effort persistence (ignore errors if $HOME / XDG_CONFIG_HOME is read-only).
-            let _ = state.cfg.save_default();
-        }
+        handle_preference_sync(state, pref_rest).await;
         return false;
     }
 
@@ -502,8 +673,12 @@ async fn handle_runtime_command(
             handle_memory_command(state, arg).await;
             false
         }
-        "/beads" | "/board" => {
+        "/beads" => {
             handle_beads_command(state).await;
+            false
+        }
+        "/board" => {
+            handle_board_command(state).await;
             false
         }
         "/mode" => handle_mode_command(state, arg, shutdown_rx).await,
@@ -516,14 +691,12 @@ async fn handle_runtime_command(
             };
             switch_mode(state, next_mode, shutdown_rx).await
         }
-        "/goal" => {
-            handle_goal_command(state, arg).await;
-            false
-        }
+        "/goal" => handle_goal_command(state, arg, shutdown_rx).await,
         "/compact" => {
             handle_compact_command(state).await;
             false
         }
+        "/btw" => handle_btw_command(state, arg, shutdown_rx).await,
         "/doctor" => {
             handle_doctor_command(state).await;
             false
@@ -542,6 +715,77 @@ async fn handle_runtime_command(
             .await;
             false
         }
+    }
+}
+
+/// `C4`: Persist ONLY `.theme` and `.composer_shape` back to the exact active config path
+/// (`config_path`, or `default_config_path()` only if `config_path.is_none()`), never
+/// clobbering default config when `--config` was used and never persisting transient session
+/// mode/model overrides.
+async fn handle_preference_sync(state: &mut TuiWorkerState, pref_rest: &str) {
+    let mut parts = pref_rest.splitn(2, ':');
+    let Some(theme_raw) = parts.next() else {
+        return;
+    };
+    let Some(shape_raw) = parts.next() else {
+        return;
+    };
+    let new_theme = theme_raw.trim();
+    let new_shape = shape_raw.trim();
+
+    if !new_theme.is_empty() {
+        state.cfg.theme = new_theme.to_owned();
+    }
+    if !new_shape.is_empty() {
+        state.cfg.composer_shape = new_shape.to_owned();
+    }
+
+    let Some(target_path) = state.config_path.clone().or_else(default_config_path) else {
+        send_notice(
+            &state.update_tx,
+            NoticeLevel::Warning,
+            "PREFS",
+            "Applied UI theme/shape in memory, but cannot resolve config path (HOME / XDG_CONFIG_HOME unset).",
+        )
+        .await;
+        return;
+    };
+
+    let mut disk_cfg = match OmsNextConfig::load_from_path(&target_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            send_notice(
+                &state.update_tx,
+                NoticeLevel::Warning,
+                "PREFS",
+                &format!(
+                    "Applied UI theme/shape in memory, but failed reading `{}`: {err}",
+                    target_path.display()
+                ),
+            )
+            .await;
+            return;
+        }
+    };
+
+    if !new_theme.is_empty() {
+        disk_cfg.theme = new_theme.to_owned();
+    }
+    if !new_shape.is_empty() {
+        disk_cfg.composer_shape = new_shape.to_owned();
+    }
+
+    if let Err(err) = disk_cfg.save_to_path(&target_path) {
+        send_notice(
+            &state.update_tx,
+            NoticeLevel::Warning,
+            "PREFS",
+            &format!(
+                "Applied UI theme/shape in memory, but failed saving `{}`: {err}",
+                target_path.display()
+            ),
+        )
+        .await;
     }
 }
 
@@ -587,9 +831,41 @@ async fn handle_model_command(
         return false;
     }
 
+    // `H31`: `/model <effort>` (including routed `Shift+Tab`) updates `thinking_effort_override`
+    // AND hot-rebuilds the live runtime stack so the new effort is genuinely sent on the wire.
     if let Some(effort) = ThinkingEffort::parse(arg) {
+        let mut next_cfg = state.cfg.clone();
+        next_cfg.thinking_effort = effort.as_str().to_owned();
+        let mut next_opts = state.opts.clone();
+        next_opts.thinking_effort_override = Some(effort.as_str().to_owned());
+
+        if state.active.is_some() {
+            let shutdown =
+                hot_swap_stack(state, next_cfg, next_opts, Some(effort), "MODEL", shutdown_rx)
+                    .await;
+            if !shutdown {
+                if let Some(live) = &state.active {
+                    if !spec_supports_thinking_effort(&live.stack.provider_spec) {
+                        send_notice(
+                            &state.update_tx,
+                            NoticeLevel::Warning,
+                            "MODEL",
+                            &format!(
+                                "Note: active provider/model `{}` ignores reasoning effort `{}` on the wire.",
+                                live.stack.provider_spec.display_name,
+                                effort.as_str()
+                            ),
+                        )
+                        .await;
+                    }
+                }
+            }
+            return shutdown;
+        }
+
         state.current_effort = effort;
-        state.cfg.thinking_effort = effort.as_str().to_owned();
+        state.cfg = next_cfg;
+        state.opts = next_opts;
         let _ = state
             .update_tx
             .send(InteractiveRuntimeUpdate::ChromeUpdate {
@@ -609,7 +885,25 @@ async fn handle_model_command(
         return false;
     }
 
-    let (parsed_kind, model_id, parsed_effort) = parse_model_target(arg);
+    let prev_kind = state
+        .active
+        .as_ref()
+        .map(|l| l.stack.provider_spec.kind)
+        .or_else(|| {
+            state
+                .opts
+                .provider_override
+                .as_deref()
+                .and_then(ProviderKind::parse)
+        });
+
+    // `M14`: When the active provider is OpenRouter (whose model IDs routinely carry vendor
+    // prefixes like `anthropic/claude-sonnet-4`), preserve distinct vendor prefixes and strip
+    // ONLY a matching `openrouter/` outer prefix.
+    let explicit_for_parse = (prev_kind == Some(ProviderKind::OpenRouter))
+        .then_some(ProviderKind::OpenRouter);
+    let (parsed_kind, model_id, parsed_effort) =
+        parse_model_target_for_provider(arg, explicit_for_parse);
     if let Some(kind) = parsed_kind {
         if !kind.is_compiled() {
             send_multiline_notice(
@@ -626,17 +920,6 @@ async fn handle_model_command(
     let mut next_cfg = state.cfg.clone();
     let mut next_opts = state.opts.clone();
     if let Some(kind) = parsed_kind {
-        let prev_kind = state
-            .active
-            .as_ref()
-            .map(|l| l.stack.provider_spec.kind)
-            .or_else(|| {
-                state
-                    .opts
-                    .provider_override
-                    .as_deref()
-                    .and_then(ProviderKind::parse)
-            });
         if prev_kind != Some(kind) {
             next_opts.endpoint_override = None;
             next_cfg.endpoint_override = None;
@@ -645,10 +928,10 @@ async fn handle_model_command(
     }
     let resolved_model_arg = if model_id.is_empty() {
         parsed_kind
-            .map(|k| format!("{}/{}", k.as_str(), k.default_model()))
+            .map(|k| k.default_model().to_owned())
             .unwrap_or_else(|| arg.to_owned())
     } else {
-        arg.to_owned()
+        model_id
     };
     next_opts.model_override = Some(resolved_model_arg);
 
@@ -657,6 +940,7 @@ async fn handle_model_command(
         .and_then(ThinkingEffort::parse);
     if let Some(eff) = explicit_effort {
         next_cfg.thinking_effort = eff.as_str().to_owned();
+        next_opts.thinking_effort_override = Some(eff.as_str().to_owned());
     }
 
     hot_swap_stack(
@@ -777,7 +1061,7 @@ async fn handle_provider_command(
         next_cfg.endpoint_override = None;
     }
     next_opts.provider_override = Some(kind.as_str().to_owned());
-    next_opts.model_override = Some(format!("{}/{}", kind.as_str(), kind.default_model()));
+    next_opts.model_override = Some(kind.default_model().to_owned());
 
     hot_swap_stack(state, next_cfg, next_opts, None, "PROVIDER", shutdown_rx).await
 }
@@ -857,10 +1141,23 @@ async fn handle_tools_command(state: &TuiWorkerState) {
 async fn handle_memory_command(state: &TuiWorkerState, arg: &str) {
     let mem_choice = state.opts.memory_override.unwrap_or(state.cfg.memory);
     let query = (!arg.is_empty()).then_some(arg);
+    let scope = state
+        .active
+        .as_ref()
+        .map(|l| l.stack.coordinator.context_scope().clone())
+        .unwrap_or_else(|| {
+            resolve_workspace_policy(
+                &state.opts.workspace,
+                &state.opts.data_dir,
+                state.opts.explicit_data_dir,
+            )
+            .map(|(s, _)| s)
+            .unwrap_or(ExecutionContextScope::UserGlobal)
+        });
 
-    match query_memory_status_and_recall(&state.opts.data_dir, mem_choice, query, 5) {
-        Ok(val) => {
-            for line in format_memory_json(&val, mem_choice.as_str(), query) {
+    match query_memory_status_and_recall(&state.opts.data_dir, mem_choice, &scope, query, 5) {
+        Ok(report) => {
+            for line in format_memory_report(&report, query) {
                 send_notice(&state.update_tx, NoticeLevel::Warning, "MEMORY", &line).await;
             }
         }
@@ -872,23 +1169,40 @@ async fn handle_memory_command(state: &TuiWorkerState, arg: &str) {
 
 async fn handle_beads_command(state: &TuiWorkerState) {
     match inspect_beads_summary(&state.opts.workspace) {
-        Ok(val) => {
-            for line in format_beads_json(&val) {
+        Ok(report) => {
+            if !report.compiled {
+                if let Some(hint) = report.hint {
+                    send_multiline_notice(&state.update_tx, NoticeLevel::Warning, "BEADS", &hint)
+                        .await;
+                    return;
+                }
+            }
+            for line in format_beads_report(&report) {
                 send_notice(&state.update_tx, NoticeLevel::Warning, "BEADS", &line).await;
             }
         }
         Err(err) => {
-            if !cfg!(feature = "tool-board") {
-                send_multiline_notice(
-                    &state.update_tx,
-                    NoticeLevel::Warning,
-                    "BEADS",
-                    &format_enable_hint("tool-board", Some("oms/tool-board")),
-                )
-                .await;
-            } else {
-                send_notice(&state.update_tx, NoticeLevel::Warning, "BEADS", &err).await;
+            send_notice(&state.update_tx, NoticeLevel::Warning, "BEADS", &err).await;
+        }
+    }
+}
+
+async fn handle_board_command(state: &TuiWorkerState) {
+    match inspect_board_summary(&state.opts.data_dir) {
+        Ok(report) => {
+            if !report.compiled {
+                if let Some(hint) = report.hint {
+                    send_multiline_notice(&state.update_tx, NoticeLevel::Warning, "BOARD", &hint)
+                        .await;
+                    return;
+                }
             }
+            for line in format_board_report(&report) {
+                send_notice(&state.update_tx, NoticeLevel::Warning, "BOARD", &line).await;
+            }
+        }
+        Err(err) => {
+            send_notice(&state.update_tx, NoticeLevel::Warning, "BOARD", &err).await;
         }
     }
 }
@@ -909,7 +1223,10 @@ async fn handle_mode_command(
             &state.update_tx,
             NoticeLevel::Warning,
             "MODE",
-            &format!("Active mode: {} · Valid: normal, plan, explore · {mw_note}", mode.as_str()),
+            &format!(
+                "Active mode: {} · Valid: normal, plan, explore · {mw_note}",
+                mode.as_str()
+            ),
         )
         .await;
         return false;
@@ -969,32 +1286,57 @@ async fn switch_mode(
     false
 }
 
-async fn handle_goal_command(state: &mut TuiWorkerState, arg: &str) {
+/// `L1`: Set or clear the active session goal, hot-rebuilding the live stack so the goal is
+/// injected cleanly into `system_instructions`.
+async fn handle_goal_command(
+    state: &mut TuiWorkerState,
+    arg: &str,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
     if arg.is_empty() {
         let msg = match &state.current_goal {
             Some(goal) => format!("Active session goal: {goal}"),
             None => "No session goal set. Usage: `/goal <description>` or `/goal clear`.".to_owned(),
         };
         send_notice(&state.update_tx, NoticeLevel::Warning, "GOAL", &msg).await;
-        return;
+        return false;
     }
 
-    if matches!(arg.to_ascii_lowercase().as_str(), "clear" | "none" | "off") {
-        state.current_goal = None;
-        send_notice(&state.update_tx, NoticeLevel::Warning, "GOAL", "Cleared active session goal.").await;
-        return;
+    let clearing = matches!(arg.to_ascii_lowercase().as_str(), "clear" | "none" | "off");
+    let next_goal = if clearing {
+        None
+    } else {
+        Some(arg.to_owned())
+    };
+
+    let mut next_opts = state.opts.clone();
+    next_opts.goal_override = next_goal.clone();
+    state.current_goal = next_goal.clone();
+
+    if state.active.is_some() {
+        let shutdown =
+            hot_swap_stack(state, state.cfg.clone(), next_opts, None, "GOAL", shutdown_rx).await;
+        if !shutdown {
+            let msg = match &state.current_goal {
+                Some(goal) => format!("Active session goal applied to runtime context: {goal}"),
+                None => "Cleared active session goal from runtime context.".to_owned(),
+            };
+            send_notice(&state.update_tx, NoticeLevel::Warning, "GOAL", &msg).await;
+        }
+        return shutdown;
     }
 
-    state.current_goal = Some(arg.to_owned());
-    send_notice(
-        &state.update_tx,
-        NoticeLevel::Warning,
-        "GOAL",
-        &format!("Session goal set: {arg}"),
-    )
-    .await;
+    state.opts = next_opts;
+    let msg = match &state.current_goal {
+        Some(goal) => format!("Session goal set: {goal}"),
+        None => "Cleared active session goal.".to_owned(),
+    };
+    send_notice(&state.update_tx, NoticeLevel::Warning, "GOAL", &msg).await;
+    false
 }
 
+/// `H27`: Run Verus-verified `SessionCoordinator::compact_session` and report exact token/message
+/// counts, applied Shake stage, and continuation invalidation.
 async fn handle_compact_command(state: &mut TuiWorkerState) {
     let Some(live) = state.active.as_mut() else {
         send_notice(
@@ -1007,28 +1349,102 @@ async fn handle_compact_command(state: &mut TuiWorkerState) {
         return;
     };
 
-    let msg_count = live.stack.coordinator.transcript().len();
-    let drained = live
-        .stack
-        .coordinator
-        .drain_pending_retention()
-        .await
-        .unwrap_or(0);
-    let comp_note = if cfg!(feature = "middleware-core") {
-        "ShakeCompaction active (`middleware-core`)"
-    } else {
-        "Enable `middleware-core` for Verus-verified ShakeCompaction"
+    let context_limit = live.stack.provider_spec.context_window_tokens.max(1);
+    match live.stack.coordinator.compact_session(context_limit).await {
+        Ok(res) => {
+            let drained = live
+                .stack
+                .coordinator
+                .drain_pending_retention()
+                .await
+                .unwrap_or(0);
+            send_notice(
+                &state.update_tx,
+                NoticeLevel::Warning,
+                "COMPACT",
+                &format!(
+                    "Session #{} · tokens {} -> {} · messages {} -> {} · stage={} · continuation_invalidated={} · retention_flushed={}",
+                    live.stack.session_id.as_u64(),
+                    res.before_tokens,
+                    res.after_tokens,
+                    res.messages_before,
+                    res.messages_after,
+                    res.stage_applied,
+                    res.continuation_invalidated,
+                    drained
+                ),
+            )
+            .await;
+        }
+        Err(err) => {
+            let clean = scrub_with_redactor(&live.stack.redactor, &err.to_string());
+            send_notice(
+                &state.update_tx,
+                NoticeLevel::Error,
+                "COMPACT",
+                &format!("Compaction failed: {clean}"),
+            )
+            .await;
+        }
+    }
+}
+
+/// `H32`: Execute a read-only, non-persisted `/btw <question>` side query via
+/// `SessionCoordinator::run_side_question` without touching transcript, continuation, or retention.
+async fn handle_btw_command(
+    state: &TuiWorkerState,
+    arg: &str,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    if arg.is_empty() {
+        send_notice(
+            &state.update_tx,
+            NoticeLevel::Warning,
+            "BTW",
+            "Usage: `/btw <side question>` (answered without modifying session transcript, continuation, or memory).",
+        )
+        .await;
+        return false;
+    }
+
+    let Some(live) = state.active.as_ref() else {
+        send_notice(
+            &state.update_tx,
+            NoticeLevel::Warning,
+            "BTW",
+            "No active live provider to answer `/btw` side question.",
+        )
+        .await;
+        return false;
     };
-    send_notice(
-        &state.update_tx,
-        NoticeLevel::Warning,
-        "COMPACT",
-        &format!(
-            "Session #{} · {msg_count} canonical messages · {drained} memory retention record(s) flushed · {comp_note}",
-            live.stack.session_id.as_u64()
-        ),
-    )
-    .await;
+
+    let res = tokio::select! {
+        biased;
+        _ = wait_for_shutdown(shutdown_rx) => return true,
+        ans = live.stack.coordinator.run_side_question(arg) => ans,
+    };
+
+    match res {
+        Ok(answer) => {
+            let text = if answer.trim().is_empty() {
+                "(empty response)".to_owned()
+            } else {
+                answer
+            };
+            send_multiline_notice(&state.update_tx, NoticeLevel::Warning, "BTW", &text).await;
+        }
+        Err(err) => {
+            let clean = scrub_with_redactor(&live.stack.redactor, &err.to_string());
+            send_notice(
+                &state.update_tx,
+                NoticeLevel::Error,
+                "BTW",
+                &format!("Side question failed: {clean}"),
+            )
+            .await;
+        }
+    }
+    false
 }
 
 async fn handle_doctor_command(state: &TuiWorkerState) {
@@ -1088,8 +1504,16 @@ async fn handle_doctor_command(state: &TuiWorkerState) {
             "0 active".to_owned(),
             format!(
                 "memory={} · observer={} · mode={}",
-                state.opts.memory_override.unwrap_or(state.cfg.memory).as_str(),
-                state.opts.observer_override.unwrap_or(state.cfg.observer).as_str(),
+                state
+                    .opts
+                    .memory_override
+                    .unwrap_or(state.cfg.memory)
+                    .as_str(),
+                state
+                    .opts
+                    .observer_override
+                    .unwrap_or(state.cfg.observer)
+                    .as_str(),
                 active_mode(state).as_str()
             ),
             "session=none".to_owned(),
@@ -1154,8 +1578,9 @@ async fn handle_status_command(state: &TuiWorkerState) {
     send_notice(&state.update_tx, NoticeLevel::Warning, "STATUS", &summary).await;
 }
 
-/// Tear down the active `tool_host`/stack cleanly, rebuild `ActiveRuntimeStack` with updated
-/// options, update top powerline chrome LIVE, and post a confirmation notice.
+/// Tear down the active observer + confined tool host + coordinator cleanly, rebuild
+/// `ActiveRuntimeStack` with updated options, update top powerline chrome LIVE, and post a
+/// confirmation notice (`H26`, `L5`).
 /// Returns `true` if shutdown was signaled while rebuilding.
 async fn hot_swap_stack(
     state: &mut TuiWorkerState,
@@ -1170,12 +1595,15 @@ async fn hot_swap_stack(
     let mut prev_opts = state.opts.clone();
     if let Some(live) = &state.active {
         let sid = live.stack.session_id.as_u64();
+        let bid = live.stack.branch_id.as_u64();
         next_opts.session_id = Some(sid);
+        next_opts.branch_id = Some(bid);
         prev_opts.session_id = Some(sid);
+        prev_opts.branch_id = Some(bid);
     }
 
-    // 1. Shut down the old confined tool host & coordinator cleanly BEFORE launching the new stack.
-    teardown_live_stack(state.active.take()).await;
+    // 1. Shut down observer + confined tool host cleanly BEFORE launching the new stack.
+    teardown_live_stack(state.active.take(), Some(&state.update_tx)).await;
 
     // 2. Build the new live runtime stack (interruptible on shutdown).
     let build_res = tokio::select! {
@@ -1361,60 +1789,55 @@ async fn send_multiline_notice(
     }
 }
 
-fn format_memory_json(val: &Value, backend_fallback: &str, query: Option<&str>) -> Vec<String> {
+fn format_memory_report(report: &MemoryInspectionReport, query: Option<&str>) -> Vec<String> {
     let mut lines = Vec::new();
-    let backend = val
-        .get("backend")
-        .and_then(Value::as_str)
-        .unwrap_or(backend_fallback);
-    let status = val
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("ok");
-    let count = val
-        .get("entries")
-        .or_else(|| val.get("entry_count"))
-        .or_else(|| val.get("count"))
-        .and_then(Value::as_u64);
-    let path = val
-        .get("path")
-        .or_else(|| val.get("db_path"))
-        .and_then(Value::as_str);
+    let status = if !report.compiled {
+        "not compiled"
+    } else if report.initialized {
+        "initialized"
+    } else {
+        "uninitialized"
+    };
 
-    let mut header = format!("backend={backend} · status={status}");
-    if let Some(n) = count {
-        header.push_str(&format!(" · entries={n}"));
+    let mut header = format!(
+        "backend={} · status={status} · scope={} · entries={}",
+        report.backend, report.scope_label, report.entry_count
+    );
+    if report.notes_count > 0 {
+        header.push_str(&format!(" · notes={}", report.notes_count));
     }
-    if let Some(p) = path {
-        header.push_str(&format!(" · path={p}"));
+    if report.fts_total_count > 0 {
+        header.push_str(&format!(" · fts_total={}", report.fts_total_count));
+    }
+    if let Some(path) = &report.db_path {
+        header.push_str(&format!(" · db={path}"));
     }
     if let Some(q) = query {
         header.push_str(&format!(" · query=\"{q}\""));
     }
     lines.push(header);
 
-    if let Some(note) = val.get("message").or_else(|| val.get("note")).and_then(Value::as_str) {
-        lines.push(collapse_single_line(note));
+    if let Some(hint) = &report.hint {
+        lines.push(collapse_single_line(hint));
     }
 
-    if let Some(results) = val
-        .get("results")
-        .or_else(|| val.get("hits"))
-        .or_else(|| val.get("matches"))
-        .and_then(Value::as_array)
-    {
-        if results.is_empty() && query.is_some() {
-            lines.push("No memory matches found.".to_owned());
-        } else {
-            for (idx, item) in results.iter().take(5).enumerate() {
-                let text = item
-                    .get("summary")
-                    .or_else(|| item.get("text"))
-                    .or_else(|| item.get("content"))
-                    .and_then(Value::as_str)
-                    .map(collapse_single_line)
-                    .unwrap_or_else(|| item.to_string());
-                let preview: String = text.chars().take(120).collect();
+    if report.hits.is_empty() {
+        if query.is_some() {
+            lines.push("No memory matches found in active scope.".to_owned());
+        }
+    } else {
+        for (idx, item) in report.hits.iter().take(5).enumerate() {
+            let text = item
+                .get("content")
+                .or_else(|| item.get("summary"))
+                .or_else(|| item.get("text"))
+                .and_then(Value::as_str)
+                .map(collapse_single_line)
+                .unwrap_or_else(|| item.to_string());
+            let preview: String = text.chars().take(120).collect();
+            if let Some(key) = item.get("key").and_then(Value::as_str) {
+                lines.push(format!("[{}] {key}: {preview}", idx + 1));
+            } else {
                 lines.push(format!("[{}] {preview}", idx + 1));
             }
         }
@@ -1423,70 +1846,64 @@ fn format_memory_json(val: &Value, backend_fallback: &str, query: Option<&str>) 
     lines
 }
 
-fn format_beads_json(val: &Value) -> Vec<String> {
+fn format_beads_report(report: &BeadsSummaryReport) -> Vec<String> {
     let mut lines = Vec::new();
-    let ready = val
-        .get("ready_count")
-        .or_else(|| val.get("ready"))
-        .and_then(|v| v.as_u64().or_else(|| v.as_array().map(|a| a.len() as u64)));
-    let blocked = val
-        .get("blocked_count")
-        .or_else(|| val.get("blocked"))
-        .and_then(|v| v.as_u64().or_else(|| v.as_array().map(|a| a.len() as u64)));
-    let open = val
-        .get("open_count")
-        .or_else(|| val.get("open"))
-        .and_then(|v| v.as_u64().or_else(|| v.as_array().map(|a| a.len() as u64)));
-    let closed = val
-        .get("closed_count")
-        .or_else(|| val.get("closed"))
-        .and_then(|v| v.as_u64().or_else(|| v.as_array().map(|a| a.len() as u64)));
-    let total = val
-        .get("total")
-        .or_else(|| val.get("total_count"))
-        .and_then(Value::as_u64);
-
-    if ready.is_some() || blocked.is_some() || open.is_some() || closed.is_some() || total.is_some()
-    {
-        lines.push(format!(
-            "Beads DAG · ready={} · blocked={} · open={} · closed={}{}",
-            ready.unwrap_or(0),
-            blocked.unwrap_or(0),
-            open.unwrap_or(0),
-            closed.unwrap_or(0),
-            total.map(|t| format!(" · total={t}")).unwrap_or_default()
-        ));
-    } else if let Some(msg) = val.get("message").and_then(Value::as_str) {
-        lines.push(collapse_single_line(msg));
-    } else {
-        lines.push(collapse_single_line(&val.to_string()));
+    if !report.initialized {
+        lines.push(
+            report
+                .hint
+                .as_deref()
+                .map(collapse_single_line)
+                .unwrap_or_else(|| "Beads DAG not initialized in workspace yet.".to_owned()),
+        );
+        return lines;
     }
 
-    if let Some(items) = val
-        .get("ready_beads")
-        .or_else(|| val.get("ready"))
-        .or_else(|| val.get("items"))
-        .and_then(Value::as_array)
-    {
-        for item in items.iter().take(5) {
-            if let Some(s) = item.as_str() {
-                lines.push(format!("• {s}"));
-            } else {
-                let id = item.get("id").and_then(Value::as_str).unwrap_or("bead");
-                let title = item
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let status = item
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("ready");
-                lines.push(format!("• [{id}] ({status}) {title}"));
-            }
+    lines.push(format!(
+        "Beads DAG · ready={} · open={} · in_progress={} · blocked={} · closed={} · total={}",
+        report.ready_count,
+        report.open,
+        report.in_progress,
+        report.blocked,
+        report.closed,
+        report.total
+    ));
+
+    for item in report.ready_preview.iter().take(5) {
+        if let Some(s) = item.as_str() {
+            lines.push(format!("• {s}"));
+        } else {
+            let id = item.get("id").and_then(Value::as_str).unwrap_or("bead");
+            let title = item.get("title").and_then(Value::as_str).unwrap_or("");
+            let status = item
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("ready");
+            lines.push(format!("• [{id}] ({status}) {title}"));
         }
     }
 
     lines
+}
+
+fn format_board_report(report: &BoardSummaryReport) -> Vec<String> {
+    if !report.initialized {
+        return vec![report
+            .hint
+            .as_deref()
+            .map(collapse_single_line)
+            .unwrap_or_else(|| format!("Governed Board not initialized yet ({}).", report.db_path))];
+    }
+
+    vec![format!(
+        "Board · halted={} · watermark={} · active_dibs={} · threads={} · posts={} · db={}",
+        report.halted,
+        report.watermark_clock,
+        report.active_dibs_count,
+        report.thread_count,
+        report.post_count,
+        report.db_path
+    )]
 }
 
 async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
