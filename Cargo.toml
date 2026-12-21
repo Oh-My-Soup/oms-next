@@ -2,8 +2,8 @@
 name = "oms-next"
 version = "0.2.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
-description = "OMS v2 (oms-next) — lean-by-default, formally verified, pick-your-own-modules Rust coding agent (opt-in providers, tools, memory, observers, middleware, and frontends)"
+license = "MIT"
+description = "Terminal coding agent with providers, tools, memory and frontends chosen at build time"
 repository = "https://github.com/Oh-My-Soup/oms-next"
 
 [[bin]]
