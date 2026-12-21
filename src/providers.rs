@@ -512,7 +512,20 @@ pub fn discover_provider_statuses(oms_agent_dir: Option<&Path>) -> Vec<ProviderS
                     } else {
                         #[cfg(feature = "provider-bedrock")]
                         {
-                            if oms_provider_bedrock::has_configured_aws_profile(None) {
+                            let allow_proc = matches!(
+                                non_empty_env("OMS_AWS_ALLOW_CREDENTIAL_PROCESS")
+                                    .as_deref()
+                                    .map(str::to_ascii_lowercase)
+                                    .as_deref(),
+                                Some("1" | "true")
+                            );
+                            let probe_opts = oms_provider_bedrock::AwsProfileProbeOptions::default()
+                                .with_allow_credential_process(allow_proc);
+                            if oms_provider_bedrock::has_configured_aws_profile_with_options(
+                                None,
+                                probe_opts,
+                                &oms_provider_bedrock::ProcessAwsEnv,
+                            ) {
                                 let prof = oms_provider_bedrock::resolve_aws_profile(None);
                                 (true, format!("aws-profile:{prof}"), base_model)
                             } else {
@@ -1914,11 +1927,13 @@ fn build_bedrock_provider(
     session_id: SessionId,
     system_instructions: Option<String>,
 ) -> OmsResult<BuiltProvider> {
+    use oms_contracts::BlobRef;
     use oms_provider_bedrock::{
-        resolve_bedrock_region, AwsCredentialChain, AwsCredentialChainOptions, BedrockAuthMode,
-        BedrockConfig, BedrockConverseProvider, BedrockGuardrailConfig, BedrockGuardrailTrace,
-        BedrockModelCapabilities, ContributionResolver, DynamicAwsCredentialBroker, EpochProvider,
-        EpochSnapshot,
+        extract_aws_regional_bedrock_host_region, resolve_bedrock_region, AwsCredentialChain,
+        AwsCredentialChainOptions, BedrockAuthMode, BedrockConfig, BedrockConverseProvider,
+        BedrockGuardrailConfig, BedrockGuardrailTrace, BedrockModelCapabilities,
+        ContributionResolver, DynamicAwsCredentialBroker, EpochProvider, EpochSnapshot,
+        ImageBlobResolver,
     };
 
     struct BedrockEpochAdapter {
@@ -1945,6 +1960,17 @@ fn build_bedrock_provider(
         }
     }
 
+    struct BedrockImageBlobAdapter {
+        store: SqliteSessionStore,
+        session_id: SessionId,
+    }
+    impl ImageBlobResolver for BedrockImageBlobAdapter {
+        fn resolve_image(&self, blob_ref: &BlobRef, _media_type: &str) -> Option<Vec<u8>> {
+            let scope = oms_storage_sqlite::session_blob_scope(self.session_id);
+            self.store.load_blob_scoped(blob_ref, &scope).ok()
+        }
+    }
+
     let profile = non_empty_env("AWS_PROFILE").or_else(|| non_empty_env("AWS_DEFAULT_PROFILE"));
     let guardrail_id = non_empty_env("BEDROCK_GUARDRAIL_ID");
     let guardrail_cfg = guardrail_id.as_deref().map(|id| {
@@ -1961,32 +1987,40 @@ fn build_bedrock_provider(
         g
     });
 
+    // Preserve any AWS regional hostname region BEFORE normalizing `/model/...` away so an
+    // explicit `--endpoint https://bedrock-runtime.eu-west-1.amazonaws.com/model/...` is
+    // never silently downgraded to `us-east-1`.
+    let raw_spec_endpoint = spec.endpoint_url.trim();
+    let explicit_endpoint_region = non_empty_env("AWS_BEDROCK_ENDPOINT")
+        .or_else(|| non_empty_env("BEDROCK_BASE_URL"))
+        .as_deref()
+        .and_then(extract_aws_regional_bedrock_host_region)
+        .or_else(|| extract_aws_regional_bedrock_host_region(raw_spec_endpoint));
+
     // Derive optional custom base URL if caller overrode endpoint (strip `/model/.../converse-stream`).
     let custom_base = non_empty_env("AWS_BEDROCK_ENDPOINT")
         .or_else(|| non_empty_env("BEDROCK_BASE_URL"))
         .or_else(|| {
-            let trimmed = spec.endpoint_url.trim();
-            if trimmed.is_empty() {
+            if raw_spec_endpoint.is_empty() {
                 return None;
             }
-            if let Some(idx) = trimmed.find("/model/") {
-                let prefix = &trimmed[..idx];
-                if prefix.starts_with("https://bedrock-runtime.")
-                    && (prefix.ends_with(".amazonaws.com")
-                        || prefix.ends_with(".amazonaws.com.cn"))
-                {
+            if let Some(idx) = raw_spec_endpoint.find("/model/") {
+                let prefix = &raw_spec_endpoint[..idx];
+                if extract_aws_regional_bedrock_host_region(prefix).is_some() {
                     None
                 } else {
                     Some(prefix.to_owned())
                 }
+            } else if extract_aws_regional_bedrock_host_region(raw_spec_endpoint).is_some() {
+                None
             } else {
-                Some(trimmed.to_owned())
+                Some(raw_spec_endpoint.to_owned())
             }
         });
 
     let region = resolve_bedrock_region(
         &spec.model_id,
-        None,
+        explicit_endpoint_region.as_deref(),
         profile.as_deref(),
         guardrail_id.as_deref(),
         custom_base.as_deref(),
@@ -2007,6 +2041,10 @@ fn build_bedrock_provider(
         fence: epochs.clone(),
     });
     let contrib_adapter: Arc<dyn ContributionResolver> = Arc::new(BedrockContribAdapter {
+        store: store.clone(),
+        session_id,
+    });
+    let image_adapter: Arc<dyn ImageBlobResolver> = Arc::new(BedrockImageBlobAdapter {
         store,
         session_id,
     });
@@ -2058,7 +2096,8 @@ fn build_bedrock_provider(
         let provider = BedrockConverseProvider::new_with_bearer(cfg, broker)
             .map_err(|e| format!("failed to construct BedrockConverseProvider (bearer): {e}"))?
             .with_epoch_provider(epoch_adapter)
-            .with_contribution_resolver(contrib_adapter);
+            .with_contribution_resolver(contrib_adapter)
+            .with_image_resolver(image_adapter);
         let mut resolved_spec = spec.clone();
         resolved_spec.endpoint_url = resolved_url;
         resolved_spec.context_window_tokens = caps.default_context_window;
@@ -2133,7 +2172,8 @@ fn build_bedrock_provider(
     let provider = BedrockConverseProvider::new_with_sigv4(cfg, Arc::new(aws_broker))
         .map_err(|e| format!("failed to construct BedrockConverseProvider (SigV4): {e}"))?
         .with_epoch_provider(epoch_adapter)
-        .with_contribution_resolver(contrib_adapter);
+        .with_contribution_resolver(contrib_adapter)
+        .with_image_resolver(image_adapter);
 
     let mut resolved_spec = spec.clone();
     resolved_spec.endpoint_url = resolved_url;

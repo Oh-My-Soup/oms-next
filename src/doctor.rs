@@ -1690,29 +1690,41 @@ pub async fn run_bedrock_models_cmd(
 
         let client = BedrockDiscoveryClient::new_default(auth)
             .map_err(|e| format!("failed creating Bedrock discovery client: {e}"))?;
-        let models = client
-            .discover_all(&resolved_region)
+        let discovered = client
+            .discover_all_detailed(&resolved_region)
             .await
             .map_err(|e| format!("Bedrock discovery in `{resolved_region}` failed: {e}"))?;
 
         if json_out {
             return print_json(&serde_json::json!({
                 "region": resolved_region,
-                "count": models.len(),
-                "models": models,
+                "count": discovered.models.len(),
+                "incomplete": discovered.incomplete,
+                "truncated": discovered.truncated,
+                "next_token": discovered.next_token,
+                "warnings": discovered.warnings,
+                "models": discovered.models,
             }));
         }
 
         println!(
-            "Amazon Bedrock Models & Inference Profiles in {} ({} discovered):",
+            "Amazon Bedrock Models & Inference Profiles in {} ({} discovered{}):",
             resolved_region,
-            models.len()
+            discovered.models.len(),
+            if discovered.incomplete {
+                ", INCOMPLETE"
+            } else {
+                ""
+            }
         );
-        if models.is_empty() {
+        for warning in &discovered.warnings {
+            eprintln!("warning: {warning}");
+        }
+        if discovered.models.is_empty() {
             println!("  (none)");
             return Ok(());
         }
-        for m in &models {
+        for m in &discovered.models {
             let kind_tag = if m.is_inference_profile {
                 "profile"
             } else {
