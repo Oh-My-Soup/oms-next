@@ -10,9 +10,9 @@ use oms_next::config::{
     ObserverChoice, OmsNextConfig, OmsResult, ToolPackPreset,
 };
 use oms_next::doctor::{
-    apply_module_selection, run_beads_cmd, run_doctor, run_init_wizard_with_path, run_memory_cmd,
-    run_module_disable_with_path, run_module_enable_with_path, run_module_list, run_providers_cmd,
-    run_tools_cmd, BeadsAction,
+    apply_module_selection, run_beads_cmd, run_bedrock_models_cmd, run_doctor,
+    run_init_wizard_with_path, run_memory_cmd, run_module_disable_with_path,
+    run_module_enable_with_path, run_module_list, run_providers_cmd, run_tools_cmd, BeadsAction,
 };
 use oms_next::ops::{
     run_build_profile, run_daemon_ping, run_daemon_serve, run_profile_show, run_session_export_v4,
@@ -60,6 +60,11 @@ enum Commands {
     Run(RunArgs),
     /// List all 9 opt-in LLM providers and their compile/credential status.
     Providers,
+    /// Amazon Bedrock control-plane utilities (live model & inference profile discovery; requires `provider-bedrock`).
+    Bedrock {
+        #[command(subcommand)]
+        command: BedrockCommands,
+    },
     /// List all 10 opt-in tool packs (compiled vs dynamically store-installable).
     Tools,
     /// Inspect active memory backend status or run a recall query.
@@ -272,6 +277,19 @@ struct RunArgs {
     /// Optional `~/.oms/agent` legacy catalog directory override.
     #[arg(long)]
     oms_agent_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+enum BedrockCommands {
+    /// Discover live Bedrock inference profiles and foundation models in an AWS region.
+    Models {
+        /// AWS region override (defaults to `AWS_REGION` / `AWS_DEFAULT_REGION` / profile region / `us-east-1`).
+        #[arg(long)]
+        region: Option<String>,
+        /// AWS shared profile name from `~/.aws/{credentials,config}`.
+        #[arg(long)]
+        profile: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -847,6 +865,11 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             run_single_turn(&cfg, opts, &args.prompt, json_out).await
         }
         Some(Commands::Providers) => run_providers_cmd(&cfg, json_out),
+        Some(Commands::Bedrock { command }) => match command {
+            BedrockCommands::Models { region, profile } => {
+                run_bedrock_models_cmd(region.as_deref(), profile.as_deref(), json_out).await
+            }
+        },
         Some(Commands::Tools) => run_tools_cmd(json_out),
         Some(Commands::Memory { command }) => match command {
             MemoryCommands::Status {

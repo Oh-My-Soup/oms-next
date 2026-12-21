@@ -207,7 +207,10 @@ impl ProviderKind {
                 "AWS_BEARER_TOKEN_BEDROCK",
                 "AWS_ACCESS_KEY_ID",
                 "AWS_SECRET_ACCESS_KEY",
+                "AWS_PROFILE",
                 "AWS_REGION",
+                "AWS_WEB_IDENTITY_TOKEN_FILE",
+                "BEDROCK_GUARDRAIL_ID",
             ],
             Self::Ollama => &["OLLAMA_HOST", "OLLAMA_BASE_URL", "OLLAMA_API_KEY"],
             Self::Azure => &[
@@ -245,13 +248,33 @@ pub const fn provider_supports_thinking_effort(kind: ProviderKind) -> bool {
 }
 
 /// Returns `true` if the resolved `spec` actually forwards reasoning/thinking effort on the wire
-/// (accounting for Bedrock non-Claude models that do not accept Anthropic thinking blocks) (`H31`).
+/// (accounting for Bedrock models that support Anthropic thinking or OpenAI/Ergo reasoning) (`H31`).
 pub fn spec_supports_thinking_effort(spec: &ResolvedProviderSpec) -> bool {
     if !provider_supports_thinking_effort(spec.kind) {
         return false;
     }
     match spec.kind {
-        ProviderKind::Bedrock => spec.model_id.to_ascii_lowercase().contains("claude"),
+        ProviderKind::Bedrock => {
+            #[cfg(feature = "provider-bedrock")]
+            {
+                let caps = oms_provider_bedrock::BedrockModelCapabilities::for_model(&spec.model_id);
+                !matches!(
+                    caps.reasoning_api,
+                    oms_provider_bedrock::BedrockReasoningApiKind::None
+                        | oms_provider_bedrock::BedrockReasoningApiKind::AmazonNovaTextOnly
+                )
+            }
+            #[cfg(not(feature = "provider-bedrock"))]
+            {
+                let lower = spec.model_id.to_ascii_lowercase();
+                lower.contains("claude")
+                    || lower.contains("fable")
+                    || lower.contains("ergo")
+                    || lower.starts_with("openai.")
+                    || lower.contains("gpt-5")
+                    || lower.contains("gpt-oss")
+            }
+        }
         _ => true,
     }
 }
@@ -478,8 +501,42 @@ pub fn discover_provider_statuses(oms_agent_dir: Option<&Path>) -> Vec<ProviderS
                             "env:AWS_ACCESS_KEY_ID+AWS_SECRET_ACCESS_KEY".to_owned(),
                             base_model,
                         )
+                    } else if non_empty_env("AWS_WEB_IDENTITY_TOKEN_FILE").is_some()
+                        && non_empty_env("AWS_ROLE_ARN").is_some()
+                    {
+                        (true, "env:web-identity(EKS IRSA)".to_owned(), base_model)
+                    } else if non_empty_env("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI").is_some()
+                        || non_empty_env("AWS_CONTAINER_CREDENTIALS_FULL_URI").is_some()
+                    {
+                        (true, "env:ECS container credentials".to_owned(), base_model)
                     } else {
-                        (false, "not configured".to_owned(), base_model)
+                        #[cfg(feature = "provider-bedrock")]
+                        {
+                            if oms_provider_bedrock::has_configured_aws_profile(None) {
+                                let prof = oms_provider_bedrock::resolve_aws_profile(None);
+                                (true, format!("aws-profile:{prof}"), base_model)
+                            } else {
+                                (false, "not configured".to_owned(), base_model)
+                            }
+                        }
+                        #[cfg(not(feature = "provider-bedrock"))]
+                        {
+                            let aws_creds = std::env::var_os("HOME")
+                                .map(|h| PathBuf::from(h).join(".aws").join("credentials"))
+                                .is_some_and(|p| p.is_file());
+                            let aws_cfg = std::env::var_os("HOME")
+                                .map(|h| PathBuf::from(h).join(".aws").join("config"))
+                                .is_some_and(|p| p.is_file());
+                            if non_empty_env("AWS_PROFILE").is_some() || aws_creds || aws_cfg {
+                                (
+                                    true,
+                                    "aws-profile (detected; enable provider-bedrock)".to_owned(),
+                                    base_model,
+                                )
+                            } else {
+                                (false, "not configured".to_owned(), base_model)
+                            }
+                        }
                     }
                 }
                 ProviderKind::Ollama => {
@@ -590,17 +647,43 @@ fn default_endpoint_for_provider(kind: ProviderKind, model_id: &str) -> String {
             .or_else(|| non_empty_env("GOOGLE_GEMINI_BASE_URL"))
             .unwrap_or_else(|| "https://generativelanguage.googleapis.com/v1beta".to_owned()),
         ProviderKind::Bedrock => {
-            if let Some(base) = non_empty_env("AWS_BEDROCK_ENDPOINT")
-                .or_else(|| non_empty_env("BEDROCK_BASE_URL"))
+            let base = non_empty_env("AWS_BEDROCK_ENDPOINT")
+                .or_else(|| non_empty_env("BEDROCK_BASE_URL"));
+            #[cfg(feature = "provider-bedrock")]
             {
-                base
-            } else {
-                let region = non_empty_env("AWS_REGION")
-                    .or_else(|| non_empty_env("AWS_DEFAULT_REGION"))
-                    .unwrap_or_else(|| "us-east-1".to_owned());
-                format!(
-                    "https://bedrock-runtime.{region}.amazonaws.com/model/{model_id}/converse-stream"
+                let profile = non_empty_env("AWS_PROFILE")
+                    .or_else(|| non_empty_env("AWS_DEFAULT_PROFILE"));
+                let guardrail_id = non_empty_env("BEDROCK_GUARDRAIL_ID");
+                let region = oms_provider_bedrock::resolve_bedrock_region(
+                    model_id,
+                    None,
+                    profile.as_deref(),
+                    guardrail_id.as_deref(),
+                    base.as_deref(),
+                );
+                oms_provider_bedrock::resolve_bedrock_converse_endpoint(
+                    &region,
+                    model_id,
+                    base.as_deref(),
                 )
+                .unwrap_or_else(|_| {
+                    format!(
+                        "https://bedrock-runtime.{region}.amazonaws.com/model/{model_id}/converse-stream"
+                    )
+                })
+            }
+            #[cfg(not(feature = "provider-bedrock"))]
+            {
+                if let Some(base) = base {
+                    base
+                } else {
+                    let region = non_empty_env("AWS_REGION")
+                        .or_else(|| non_empty_env("AWS_DEFAULT_REGION"))
+                        .unwrap_or_else(|| "us-east-1".to_owned());
+                    format!(
+                        "https://bedrock-runtime.{region}.amazonaws.com/model/{model_id}/converse-stream"
+                    )
+                }
             }
         }
         ProviderKind::Ollama => {
@@ -876,6 +959,19 @@ fn build_spec_for_kind(
     let endpoint_url =
         resolve_endpoint_for_spec(kind, &effective_model, cli_endpoint, cfg_endpoint);
     let display_name = format!("{}/{}", kind.as_str(), effective_model);
+    let context_window_tokens = {
+        #[cfg(feature = "provider-bedrock")]
+        if kind == ProviderKind::Bedrock {
+            oms_provider_bedrock::BedrockModelCapabilities::for_model(&effective_model)
+                .default_context_window
+        } else {
+            kind.default_context_window()
+        }
+        #[cfg(not(feature = "provider-bedrock"))]
+        {
+            kind.default_context_window()
+        }
+    };
     ResolvedProviderSpec {
         kind,
         provider_id: kind.as_str().to_owned(),
@@ -883,7 +979,7 @@ fn build_spec_for_kind(
         display_name,
         endpoint_url,
         thinking_effort: effort,
-        context_window_tokens: kind.default_context_window(),
+        context_window_tokens,
         source,
         from_oms_catalog: false,
     }
@@ -1298,7 +1394,6 @@ fn build_http_broker(
     feature = "provider-openai",
     feature = "provider-anthropic",
     feature = "provider-google",
-    feature = "provider-bedrock",
     feature = "provider-azure",
     feature = "provider-vertex",
     feature = "provider-openrouter",
@@ -1820,9 +1915,10 @@ fn build_bedrock_provider(
     system_instructions: Option<String>,
 ) -> OmsResult<BuiltProvider> {
     use oms_provider_bedrock::{
-        AwsBrokerSecretEntry, AwsCredentials, BedrockAdaptiveEffort, BedrockAuthMode,
-        BedrockConfig, BedrockConverseProvider, BedrockThinkingConfig, ContributionResolver,
-        EpochProvider, EpochSnapshot, ScopedAwsCredentialBroker, DEFAULT_BEDROCK_REGION,
+        resolve_bedrock_region, AwsCredentialChain, AwsCredentialChainOptions, BedrockAuthMode,
+        BedrockConfig, BedrockConverseProvider, BedrockGuardrailConfig, BedrockGuardrailTrace,
+        BedrockModelCapabilities, ContributionResolver, DynamicAwsCredentialBroker, EpochProvider,
+        EpochSnapshot,
     };
 
     struct BedrockEpochAdapter {
@@ -1849,9 +1945,21 @@ fn build_bedrock_provider(
         }
     }
 
-    let region = non_empty_env("AWS_REGION")
-        .or_else(|| non_empty_env("AWS_DEFAULT_REGION"))
-        .unwrap_or_else(|| DEFAULT_BEDROCK_REGION.to_owned());
+    let profile = non_empty_env("AWS_PROFILE").or_else(|| non_empty_env("AWS_DEFAULT_PROFILE"));
+    let guardrail_id = non_empty_env("BEDROCK_GUARDRAIL_ID");
+    let guardrail_cfg = guardrail_id.as_deref().map(|id| {
+        let mut g = BedrockGuardrailConfig::new(id);
+        if let Some(ver) = non_empty_env("BEDROCK_GUARDRAIL_VERSION") {
+            g = g.with_version(ver);
+        }
+        if let Some(trace) = non_empty_env("BEDROCK_GUARDRAIL_TRACE")
+            .as_deref()
+            .and_then(BedrockGuardrailTrace::parse)
+        {
+            g = g.with_trace(trace);
+        }
+        g
+    });
 
     // Derive optional custom base URL if caller overrode endpoint (strip `/model/.../converse-stream`).
     let custom_base = non_empty_env("AWS_BEDROCK_ENDPOINT")
@@ -1863,7 +1971,10 @@ fn build_bedrock_provider(
             }
             if let Some(idx) = trimmed.find("/model/") {
                 let prefix = &trimmed[..idx];
-                if prefix == format!("https://bedrock-runtime.{region}.amazonaws.com") {
+                if prefix.starts_with("https://bedrock-runtime.")
+                    && (prefix.ends_with(".amazonaws.com")
+                        || prefix.ends_with(".amazonaws.com.cn"))
+                {
                     None
                 } else {
                     Some(prefix.to_owned())
@@ -1872,6 +1983,24 @@ fn build_bedrock_provider(
                 Some(trimmed.to_owned())
             }
         });
+
+    let region = resolve_bedrock_region(
+        &spec.model_id,
+        None,
+        profile.as_deref(),
+        guardrail_id.as_deref(),
+        custom_base.as_deref(),
+    );
+
+    let caps = BedrockModelCapabilities::for_model(&spec.model_id);
+    let thinking_cfg = caps.thinking_config_for_effort(&spec.thinking_effort);
+    let force_cache = matches!(
+        non_empty_env("AWS_BEDROCK_FORCE_CACHE")
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true")
+    );
 
     let affinity = build_account_affinity(&format!("oms-next-bedrock-{region}"))?;
     let epoch_adapter: Arc<dyn EpochProvider> = Arc::new(BedrockEpochAdapter {
@@ -1882,52 +2011,42 @@ fn build_bedrock_provider(
         session_id,
     });
 
-    let thinking_cfg = match spec.thinking_effort.trim().to_ascii_lowercase().as_str() {
-        "off" => Some(BedrockThinkingConfig::Disabled),
-        "minimal" | "low" => Some(BedrockThinkingConfig::Adaptive {
-            effort: BedrockAdaptiveEffort::Low,
-            display: None,
-        }),
-        "medium" => Some(BedrockThinkingConfig::Adaptive {
-            effort: BedrockAdaptiveEffort::Medium,
-            display: None,
-        }),
-        "high" => Some(BedrockThinkingConfig::Adaptive {
-            effort: BedrockAdaptiveEffort::High,
-            display: None,
-        }),
-        "xhigh" | "max" => Some(BedrockThinkingConfig::Adaptive {
-            effort: BedrockAdaptiveEffort::Max,
-            display: None,
-        }),
-        _ => None,
+    let configure_common = |mut cfg: BedrockConfig| -> BedrockConfig {
+        cfg = cfg
+            .apply_model_capabilities(&caps)
+            .with_force_prompt_caching(force_cache)
+            .with_max_retries(2)
+            .with_redirect_policy(RedirectPolicy::DenyAll);
+        if let Some(ref prof) = profile {
+            cfg = cfg.with_profile(prof.clone());
+        }
+        if let Some(ref base) = custom_base {
+            cfg = cfg.with_base_url(base.clone());
+        }
+        if let Some(ref sys) = system_instructions {
+            cfg = cfg.with_system_override(sys.clone());
+        }
+        if let Some(ref g) = guardrail_cfg {
+            cfg = cfg.with_guardrail(g.clone());
+        }
+        if let Some(ref t) = thinking_cfg {
+            cfg = cfg.with_thinking(t.clone());
+        }
+        cfg
     };
-    let is_claude = spec.model_id.to_ascii_lowercase().contains("claude");
 
     if let Some(bearer) = non_empty_env("AWS_BEARER_TOKEN_BEDROCK") {
         let redactor = build_redactor_for_secrets(&[("bedrock_bearer", &bearer)])?;
         let secret_handle = SecretHandleId::new("bedrock-bearer-token")
             .map_err(|e| format!("invalid secret handle: {e}"))?;
-        let mut cfg = BedrockConfig::new(
+        let cfg = configure_common(BedrockConfig::new(
             region,
             spec.model_id.clone(),
             affinity,
             BedrockAuthMode::BearerToken {
                 secret_handle: secret_handle.clone(),
             },
-        )
-        .with_redirect_policy(RedirectPolicy::DenyAll);
-        if let Some(base) = custom_base {
-            cfg = cfg.with_base_url(base);
-        }
-        if let Some(sys) = system_instructions {
-            cfg = cfg.with_system_override(sys);
-        }
-        if is_claude {
-            if let Some(t) = thinking_cfg {
-                cfg = cfg.with_thinking(t);
-            }
-        }
+        ));
         let resolved_url = cfg
             .endpoint_url_for_model(&spec.model_id)
             .map_err(|e| format!("invalid Bedrock endpoint configuration: {e}"))?;
@@ -1940,45 +2059,40 @@ fn build_bedrock_provider(
             .map_err(|e| format!("failed to construct BedrockConverseProvider (bearer): {e}"))?
             .with_epoch_provider(epoch_adapter)
             .with_contribution_resolver(contrib_adapter);
+        let mut resolved_spec = spec.clone();
+        resolved_spec.endpoint_url = resolved_url;
+        resolved_spec.context_window_tokens = caps.default_context_window;
         return Ok(BuiltProvider {
-            spec: spec.clone(),
+            spec: resolved_spec,
             provider: Arc::new(provider),
             redactor,
         });
     }
 
-    let (_, access_key_id) = require_first_env(&["AWS_ACCESS_KEY_ID"], "bedrock")?;
-    let (_, secret_access_key) = require_first_env(&["AWS_SECRET_ACCESS_KEY"], "bedrock")?;
-    let session_token = non_empty_env("AWS_SESSION_TOKEN");
-
-    let mut secret_pairs: Vec<(&str, &str)> = vec![("aws_secret_access_key", &secret_access_key)];
-    if let Some(ref st) = session_token {
-        secret_pairs.push(("aws_session_token", st.as_str()));
+    // Dynamic 5-tier AWS credential chain (env -> Web Identity -> ~/.aws profile/SSO/role_arn -> ECS -> IMDSv2).
+    let mut secret_pairs: Vec<(&str, String)> = Vec::new();
+    if let Some(sk) = non_empty_env("AWS_SECRET_ACCESS_KEY") {
+        secret_pairs.push(("aws_secret_access_key", sk));
     }
-    let redactor = build_redactor_for_secrets(&secret_pairs)?;
-    let secret_handle = SecretHandleId::new("bedrock-sigv4-creds")
+    if let Some(st) = non_empty_env("AWS_SESSION_TOKEN") {
+        secret_pairs.push(("aws_session_token", st));
+    }
+    let secret_refs: Vec<(&str, &str)> = secret_pairs
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    let redactor = build_redactor_for_secrets(&secret_refs)?;
+    let secret_handle = SecretHandleId::new("bedrock-sigv4-dynamic")
         .map_err(|e| format!("invalid secret handle: {e}"))?;
 
-    let mut cfg = BedrockConfig::new(
+    let cfg = configure_common(BedrockConfig::new(
         region,
         spec.model_id.clone(),
         affinity,
         BedrockAuthMode::SigV4 {
             secret_handle: secret_handle.clone(),
         },
-    )
-    .with_redirect_policy(RedirectPolicy::DenyAll);
-    if let Some(base) = custom_base {
-        cfg = cfg.with_base_url(base);
-    }
-    if let Some(sys) = system_instructions {
-        cfg = cfg.with_system_override(sys);
-    }
-    if is_claude {
-        if let Some(t) = thinking_cfg {
-            cfg = cfg.with_thinking(t);
-        }
-    }
+    ));
 
     let resolved_url = cfg
         .endpoint_url_for_model(&spec.model_id)
@@ -1988,28 +2102,45 @@ fn build_bedrock_provider(
     let origin = canonical_origin(&parsed)
         .map_err(|e| format!("invalid Bedrock endpoint origin: {e}"))?;
 
+    let allow_credential_process = matches!(
+        non_empty_env("OMS_AWS_ALLOW_CREDENTIAL_PROCESS")
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true")
+    );
+    let chain = Arc::new(
+        AwsCredentialChain::new_default(
+            AwsCredentialChainOptions::default()
+                .with_allow_credential_process(allow_credential_process),
+        )
+        .map_err(|e| format!("failed to initialize AWS credential chain: {e}"))?,
+    );
+
     let underlying_http: Arc<dyn HttpCredentialBroker> =
         build_http_broker(epochs.clone(), &redactor, None)? as _;
-    let aws_broker = ScopedAwsCredentialBroker::new(epochs, underlying_http);
-    aws_broker
-        .register_credentials(
-            AwsBrokerSecretEntry::new(
-                secret_handle,
-                AwsCredentials::new(access_key_id, secret_access_key, session_token),
-                vec![origin],
-                Vec::new(),
-            )
-            .map_err(|e| format!("failed to register AWS SigV4 credentials in broker: {e}"))?,
-        )
-        .map_err(|e| format!("failed to store AWS SigV4 credentials in broker: {e}"))?;
+    let aws_broker = DynamicAwsCredentialBroker::new(
+        epochs,
+        chain,
+        underlying_http,
+        secret_handle,
+        profile,
+        vec![origin],
+        Vec::new(),
+    )
+    .map_err(|e| format!("failed to construct DynamicAwsCredentialBroker: {e}"))?;
 
     let provider = BedrockConverseProvider::new_with_sigv4(cfg, Arc::new(aws_broker))
         .map_err(|e| format!("failed to construct BedrockConverseProvider (SigV4): {e}"))?
         .with_epoch_provider(epoch_adapter)
         .with_contribution_resolver(contrib_adapter);
 
+    let mut resolved_spec = spec.clone();
+    resolved_spec.endpoint_url = resolved_url;
+    resolved_spec.context_window_tokens = caps.default_context_window;
+
     Ok(BuiltProvider {
-        spec: spec.clone(),
+        spec: resolved_spec,
         provider: Arc::new(provider),
         redactor,
     })

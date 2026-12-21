@@ -23,6 +23,7 @@ default = ["frontend-tui"]
 preset-openai = ["frontend-tui", "provider-openai", "tool-files"]
 preset-anthropic = ["frontend-tui", "provider-anthropic", "tool-files", "tool-shell"]
 preset-google = ["frontend-tui", "provider-google", "tool-files"]
+preset-bedrock = ["frontend-tui", "provider-bedrock", "tool-files", "tool-shell"]
 preset-local = ["frontend-tui", "provider-ollama", "tool-files", "tool-board", "memory-mnemopi"]
 full = [
     "all-providers",

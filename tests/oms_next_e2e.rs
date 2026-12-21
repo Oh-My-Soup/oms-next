@@ -853,3 +853,209 @@ async fn cli_run_executes_confined_file_read_against_local_mock_chat_completions
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(not(feature = "provider-bedrock"))]
+#[test]
+fn cli_bedrock_models_prints_clean_enable_hint_in_lean_build() {
+    let out = Command::new(oms_next_bin())
+        .args(["bedrock", "models"])
+        .output()
+        .expect("run oms-next bedrock models");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("provider-bedrock"),
+        "expected provider-bedrock enable hint in stderr, got: {stderr}"
+    );
+}
+
+#[cfg(feature = "provider-bedrock")]
+#[tokio::test]
+async fn cli_run_bedrock_executes_dynamic_aws_profile_sigv4_with_guardrail_against_local_mock() {
+    use oms_provider_bedrock::encode_eventstream_json_event;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let dir = temp_dir("run-bedrock-e2e");
+    let ws = dir.join("workspace");
+    let data_dir = dir.join("data");
+    let fake_home = dir.join("home");
+    let aws_dir = fake_home.join(".aws");
+    let cfg_path = dir.join("config.toml");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&aws_dir).unwrap();
+
+    fs::write(
+        aws_dir.join("config"),
+        "[profile bedrock-e2e]\nregion = us-west-2\n",
+    )
+    .unwrap();
+    fs::write(
+        aws_dir.join("credentials"),
+        "[bedrock-e2e]\naws_access_key_id = AKIAE2EBEDROCK000001\naws_secret_access_key = e2e-secret-access-key-xyz\n",
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::with_capacity(8192);
+        let header_end = loop {
+            let mut tmp = [0u8; 1024];
+            let n = sock.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break buf.len();
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let mut content_len = 0usize;
+        for line in head.split("\r\n") {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let mut body = buf[header_end..].to_vec();
+        if content_len > body.len() {
+            let mut rest = vec![0u8; content_len - body.len()];
+            sock.read_exact(&mut rest).await.unwrap();
+            body.extend_from_slice(&rest);
+        }
+
+        // Verify SigV4 authorization scope uses profile region `us-west-2` (geo-compatible with `us.`)
+        assert!(
+            head.contains("POST /model/us.anthropic.claude-opus-4-7-v1%3A0/converse-stream"),
+            "unexpected request line: {head}"
+        );
+        assert!(
+            head.contains("AWS4-HMAC-SHA256 Credential=AKIAE2EBEDROCK000001/")
+                && head.contains("/us-west-2/bedrock/aws4_request"),
+            "missing expected SigV4 authorization in headers: {head}"
+        );
+
+        let parsed_body: Value = serde_json::from_slice(&body).expect("valid converse JSON");
+        assert_eq!(
+            parsed_body["guardrailConfig"]["guardrailIdentifier"],
+            "gr-e2e-99"
+        );
+        assert_eq!(parsed_body["guardrailConfig"]["guardrailVersion"], "3");
+        assert_eq!(parsed_body["guardrailConfig"]["trace"], "enabled");
+        assert_eq!(
+            parsed_body["additionalModelRequestFields"]["thinking"]["type"],
+            "adaptive"
+        );
+        assert_eq!(
+            parsed_body["additionalModelRequestFields"]["thinking"]["display"],
+            "summarized"
+        );
+        assert_eq!(
+            parsed_body["additionalModelRequestFields"]["thinking"]["block_binding"]
+                ["prefix_mismatch_behavior"],
+            "drop_block"
+        );
+        assert_eq!(
+            parsed_body["additionalModelRequestFields"]["output_config"]["effort"],
+            "high"
+        );
+
+        let mut payload = Vec::new();
+        payload.extend(
+            encode_eventstream_json_event("messageStart", &serde_json::json!({ "role": "assistant" }))
+                .unwrap(),
+        );
+        payload.extend(
+            encode_eventstream_json_event(
+                "contentBlockDelta",
+                &serde_json::json!({ "contentBlockIndex": 0, "delta": { "text": "Bedrock E2E verified!" } }),
+            )
+            .unwrap(),
+        );
+        payload.extend(
+            encode_eventstream_json_event(
+                "messageStop",
+                &serde_json::json!({ "stopReason": "end_turn" }),
+            )
+            .unwrap(),
+        );
+        payload.extend(
+            encode_eventstream_json_event(
+                "metadata",
+                &serde_json::json!({ "usage": { "inputTokens": 15, "outputTokens": 5 } }),
+            )
+            .unwrap(),
+        );
+
+        let resp_head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        sock.write_all(resp_head.as_bytes()).await.unwrap();
+        sock.write_all(&payload).await.unwrap();
+        let _ = sock.shutdown().await;
+    });
+
+    let endpoint = format!("http://{addr}");
+    let bin = oms_next_bin();
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .env("HOME", &fake_home)
+            .env_remove("AWS_BEARER_TOKEN_BEDROCK")
+            .env_remove("AWS_ACCESS_KEY_ID")
+            .env_remove("AWS_SECRET_ACCESS_KEY")
+            .env_remove("AWS_SESSION_TOKEN")
+            .env_remove("AWS_REGION")
+            .env_remove("AWS_DEFAULT_REGION")
+            .env("AWS_PROFILE", "bedrock-e2e")
+            .env("BEDROCK_GUARDRAIL_ID", "gr-e2e-99")
+            .env("BEDROCK_GUARDRAIL_VERSION", "3")
+            .env("BEDROCK_GUARDRAIL_TRACE", "enabled")
+            .args([
+                "--json",
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "run",
+                "Verify full Bedrock dynamic profile + SigV4 + guardrails",
+                "--workspace",
+                ws.to_str().unwrap(),
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+                "--provider",
+                "bedrock",
+                "--model",
+                "us.anthropic.claude-opus-4-7-v1:0",
+                "--effort",
+                "high",
+                "--endpoint",
+                &endpoint,
+                "--tools",
+                "none",
+                "--memory",
+                "local",
+                "--observer",
+                "off",
+            ])
+            .output()
+            .expect("run oms-next bedrock e2e")
+    })
+    .await
+    .unwrap();
+
+    server_task.await.unwrap();
+    assert!(
+        out.status.success(),
+        "oms-next bedrock e2e failed: stderr={} stdout={}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).expect("valid json output");
+    assert_eq!(json["final_text"], "Bedrock E2E verified!");
+
+    let _ = fs::remove_dir_all(&dir);
+}

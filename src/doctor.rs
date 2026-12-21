@@ -1624,3 +1624,124 @@ fn run_beads_cmd_compiled(
         }
     }
 }
+
+/// Discover live Amazon Bedrock inference profiles and foundation models in `region`
+/// (`oms-next bedrock models [--region <r>] [--profile <p>]`).
+pub async fn run_bedrock_models_cmd(
+    region: Option<&str>,
+    profile: Option<&str>,
+    json_out: bool,
+) -> OmsResult<()> {
+    #[cfg(feature = "provider-bedrock")]
+    {
+        use oms_provider_bedrock::{
+            resolve_aws_region, AwsCredentialChain, AwsCredentialChainOptions,
+            BedrockDiscoveryAuth, BedrockDiscoveryClient,
+        };
+        use std::sync::Arc;
+
+        let resolved_region = resolve_aws_region(region, profile);
+        let auth = if let Ok(bearer) = std::env::var("AWS_BEARER_TOKEN_BEDROCK") {
+            let trimmed = bearer.trim();
+            if !trimmed.is_empty() {
+                BedrockDiscoveryAuth::BearerToken(trimmed.to_owned())
+            } else {
+                let allow_proc = matches!(
+                    std::env::var("OMS_AWS_ALLOW_CREDENTIAL_PROCESS")
+                        .ok()
+                        .as_deref()
+                        .map(str::to_ascii_lowercase)
+                        .as_deref(),
+                    Some("1" | "true")
+                );
+                let chain = Arc::new(
+                    AwsCredentialChain::new_default(
+                        AwsCredentialChainOptions::default()
+                            .with_allow_credential_process(allow_proc),
+                    )
+                    .map_err(|e| format!("failed initializing AWS credential chain: {e}"))?,
+                );
+                BedrockDiscoveryAuth::SigV4 {
+                    chain,
+                    profile: profile.map(ToOwned::to_owned),
+                }
+            }
+        } else {
+            let allow_proc = matches!(
+                std::env::var("OMS_AWS_ALLOW_CREDENTIAL_PROCESS")
+                    .ok()
+                    .as_deref()
+                    .map(str::to_ascii_lowercase)
+                    .as_deref(),
+                Some("1" | "true")
+            );
+            let chain = Arc::new(
+                AwsCredentialChain::new_default(
+                    AwsCredentialChainOptions::default()
+                        .with_allow_credential_process(allow_proc),
+                )
+                .map_err(|e| format!("failed initializing AWS credential chain: {e}"))?,
+            );
+            BedrockDiscoveryAuth::SigV4 {
+                chain,
+                profile: profile.map(ToOwned::to_owned),
+            }
+        };
+
+        let client = BedrockDiscoveryClient::new_default(auth)
+            .map_err(|e| format!("failed creating Bedrock discovery client: {e}"))?;
+        let models = client
+            .discover_all(&resolved_region)
+            .await
+            .map_err(|e| format!("Bedrock discovery in `{resolved_region}` failed: {e}"))?;
+
+        if json_out {
+            return print_json(&serde_json::json!({
+                "region": resolved_region,
+                "count": models.len(),
+                "models": models,
+            }));
+        }
+
+        println!(
+            "Amazon Bedrock Models & Inference Profiles in {} ({} discovered):",
+            resolved_region,
+            models.len()
+        );
+        if models.is_empty() {
+            println!("  (none)");
+            return Ok(());
+        }
+        for m in &models {
+            let kind_tag = if m.is_inference_profile {
+                "profile"
+            } else {
+                "model  "
+            };
+            let cache_tag = if m.capabilities.supports_prompt_caching {
+                "cache"
+            } else {
+                "-"
+            };
+            let stream_tag = if m.response_streaming_supported {
+                "stream"
+            } else {
+                "sync"
+            };
+            println!(
+                "  [{kind_tag}] {:<52} {:<26} reasoning={:?} {cache_tag}/{stream_tag}",
+                m.id, m.name, m.capabilities.reasoning_api
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "provider-bedrock"))]
+    {
+        let _ = (region, profile, json_out);
+        Err(crate::modules::format_enable_hint(
+            "provider-bedrock",
+            Some("oms/provider-bedrock"),
+        ))
+    }
+}
