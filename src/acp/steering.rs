@@ -12,7 +12,7 @@ use oms_runtime::{UserMessageState, digest256_from_bytes};
 use super::AcpSessionMeta;
 
 /// Verus-verified `oms_kernel::SteeringQueue` paired with an external payload map keyed by
-/// `QueueItemId` (`H20`). Guarantees zero-loss ownership preservation and strict FIFO
+/// `QueueItemId`. Guarantees zero-loss ownership preservation and strict FIFO
 /// restoration (`fifo_frozen`) whenever a turn fails or is cancelled before the session has the
 /// note.
 pub(super) struct AcpSteeringState {
@@ -118,7 +118,7 @@ impl AcpSteeringState {
     }
 }
 
-/// Settles a claimed steering note exactly once, also if `prompt` is dropped (`H20`).
+/// Settles a claimed steering note exactly once, also if `prompt` is dropped.
 ///
 /// The note is part of the user message of the turn. So it returns to the queue only if that
 /// message was not committed. Otherwise the next prompt would send it a second time.
@@ -169,10 +169,7 @@ impl Drop for ActiveSteeringGuard {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        path::PathBuf,
-        sync::{Mutex, atomic::AtomicU64},
-    };
+    use std::sync::{Mutex, atomic::AtomicU64};
 
     use super::*;
 
@@ -186,12 +183,9 @@ mod tests {
             numeric_id: 1,
             branch_id: AtomicU64::new(1),
             lease_epoch: AtomicU64::new(1),
-            cwd: PathBuf::new(),
-            model: String::new(),
             active_run_tracker: Arc::new(Mutex::new(None)),
             cancel_slot: Mutex::new(None),
             steering: Mutex::new(steering),
-            cancelled_runs: Mutex::new(Vec::new()),
             last_run_id: AtomicU64::new(0),
             last_turn_id: AtomicU64::new(0),
             is_stale: std::sync::atomic::AtomicBool::new(false),

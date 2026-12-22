@@ -753,12 +753,12 @@ fn cli_acp_stdio_initialize_handshake_responds_with_valid_jsonrpc() {
     assert_eq!(resp["id"], 1);
     assert!(resp["result"]["agentInfo"]["name"].is_string());
 
-    // H21: loading a nonexistent session MUST return a JSON-RPC error instead of creating one!
+    // A session that does not exist is an error, and is not created.
     let load_resp: Value = serde_json::from_str(lines[1]).expect("valid load JSON-RPC response");
     assert_eq!(load_resp["id"], 2);
     assert!(
         load_resp["error"].is_object(),
-        "H21 violated: expected SessionNotFound error, got {load_resp}"
+        "expected SessionNotFound error, got {load_resp}"
     );
 
     let _ = fs::remove_dir_all(&dir);

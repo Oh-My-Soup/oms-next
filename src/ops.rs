@@ -134,7 +134,7 @@ pub async fn run_single_turn(
         message = &mut signal => return Err(message),
         built = build_runtime_stack(cfg, &opts, approval_channel, None, Some(thinking_hook)) => built,
     };
-    let mut stack = built.map_err(|error| clean_terminal_text(&error))?;
+    let mut stack = built.map_err(|error| clean_terminal_text(&String::from(error)))?;
     print_notices(&stack.skipped_notices);
 
     let mut event_rx = stack.coordinator.subscribe_events();

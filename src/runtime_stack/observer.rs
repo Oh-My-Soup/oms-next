@@ -14,14 +14,14 @@ use oms_runtime::{ObserverLosses, SessionCoordinatorBuilder};
 #[cfg(feature = "observer-observational")]
 use oms_sdk::TrajectoryObserver;
 
-pub use self::losses::{ObserverLossReport, last_observer_losses};
+pub(crate) use self::losses::{ObserverLossReport, last_observer_losses};
 use crate::config::{ObserverChoice, OmsNextConfig};
 #[cfg(feature = "observer-observational")]
 use crate::providers::hide_url_secrets;
 
 /// Resolve the configured Observational WebSocket ingest URL from persistent config or
-/// the `OMS_OBSERVER_WS_URL` environment variable (`L4`).
-pub fn resolve_observer_ws_url(cfg: &OmsNextConfig) -> Option<String> {
+/// the `OMS_OBSERVER_WS_URL` environment variable.
+pub(crate) fn resolve_observer_ws_url(cfg: &OmsNextConfig) -> Option<String> {
     cfg.observer_ws_url
         .as_deref()
         .map(str::trim)
@@ -54,7 +54,7 @@ pub(super) struct ObserverConnection {
 
 #[cfg_attr(
     not(feature = "observer-observational"),
-    allow(
+    expect(
         clippy::unused_async,
         clippy::unused_self,
         unused_variables,
@@ -119,7 +119,7 @@ impl ConnectedObserver {
     }
 }
 
-/// Start the observer `choice` for the session and connect it to `builder` (`H26`, `L4`).
+/// Start the observer `choice` for the session and connect it to `builder`.
 #[cfg_attr(
     not(feature = "observer-observational"),
     expect(

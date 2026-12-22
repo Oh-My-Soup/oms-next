@@ -18,7 +18,7 @@ use crate::{
 
 /// Secret-free resolved provider specification ready for display or [`super::build_provider`].
 #[derive(Debug, Clone, Serialize)]
-pub struct ResolvedProviderSpec {
+pub(crate) struct ResolvedProviderSpec {
     pub kind: ProviderKind,
     pub provider_id: String,
     pub model_id: String,

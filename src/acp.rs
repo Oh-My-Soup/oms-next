@@ -1,12 +1,12 @@
 //! Agent Client Protocol (ACP) JSON-RPC 2.0 IDE stdio server frontend for `oms-next`
 //! (`#[cfg(feature = "frontend-acp")]`).
 //!
-//! Serves newline-delimited JSON-RPC 2.0 frames strictly over stdin/stdout (never writing
-//! logs or diagnostics to stdout), managing live durable [`ActiveRuntimeStack`] sessions
-//! with canonical session-key tracking, lock-free metadata queries (`load_session` / `cancel`),
-//! Verus-verified `oms_kernel::SteeringQueue` ownership with FIFO restoration,
-//! true SQLite WAL `fork_session`, cooperative `CancelSignal` cancellation, run-scoped
-//! redacted `session/update` event streaming, and graceful observer + confined tool teardown.
+//! Serves newline-delimited JSON-RPC 2.0 frames strictly over stdin/stdout (never writing logs or
+//! diagnostics to stdout), managing live durable sessions with canonical session-key tracking,
+//! lock-free metadata queries (`load_session` / `cancel`), Verus-verified
+//! `oms_kernel::SteeringQueue` ownership with FIFO restoration, true SQLite WAL `fork_session`,
+//! cooperative `CancelSignal` cancellation, run-scoped redacted `session/update` event streaming,
+//! and graceful observer + confined tool teardown.
 
 #![forbid(unsafe_code)]
 
@@ -48,8 +48,8 @@ use crate::{
     ops::print_notices,
     providers::{ProviderKind, parse_model_target_for_provider},
     runtime_stack::{
-        ActiveRuntimeStack, RuntimeLaunchOptions, SESSION_SAVE_LIMIT, allocate_next_session_id,
-        build_runtime_stack, scrub_with_redactor,
+        ActiveRuntimeStack, RuntimeLaunchOptions, SESSION_SAVE_LIMIT, StackError,
+        allocate_next_session_id, build_runtime_stack, scrub_with_redactor,
     },
     termination::interrupted,
 };
@@ -60,24 +60,34 @@ const TURN_END_LIMIT: Duration = Duration::from_secs(2);
 const TOOLS_END_LIMIT: Duration = Duration::from_secs(1);
 
 /// Lock-free / non-blocking session metadata stored OUTSIDE the `ActiveRuntimeStack` execution
-/// mutex (`H19`, `H20`, `H23`, `H24`) so `load_session`, `steer`, and `cancel` never block behind
-/// an active `prompt` turn.
+/// mutex so `load_session`, `steer`, and `cancel` never block behind an active `prompt` turn.
 struct AcpSessionMeta {
     session_id: String,
     numeric_id: u64,
     branch_id: AtomicU64,
     lease_epoch: AtomicU64,
-    cwd: PathBuf,
-    model: String,
     active_run_tracker: Arc<StdMutex<Option<ActiveRunHandle>>>,
     cancel_slot: StdMutex<Option<watch::Sender<bool>>>,
     steering: StdMutex<AcpSteeringState>,
-    cancelled_runs: StdMutex<Vec<(u64, u64, Option<String>)>>,
     last_run_id: AtomicU64,
     last_turn_id: AtomicU64,
     /// Another writer took over the session, for example `memory forget`. No prompt can succeed
     /// until `session/load` recovers it.
     is_stale: AtomicBool,
+}
+
+impl AcpSessionMeta {
+    /// Cancel the running turn. Returns whether there is one.
+    fn cancel_turn(&self) -> bool {
+        let slot = self
+            .cancel_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(turn) = slot.as_ref() {
+            turn.send_replace(true);
+        }
+        slot.is_some()
+    }
 }
 
 struct LiveAcpSession {
@@ -89,24 +99,24 @@ struct LiveAcpSession {
 }
 
 /// Live [`AcpSessionBackend`] backed by real `oms-next` [`ActiveRuntimeStack`] sessions.
-pub struct LiveAcpBackend {
+pub(crate) struct LiveAcpBackend {
     cfg: OmsNextConfig,
     base_opts: RuntimeLaunchOptions,
     sessions: Mutex<BTreeMap<String, Arc<LiveAcpSession>>>,
     fork_lock: Mutex<()>,
-    /// Held while a stale session is replaced, so that two requests do not recover it twice.
-    recovery_lock: Mutex<()>,
+    /// Held while a session is opened, so that two requests do not both open it.
+    load_lock: Mutex<()>,
 }
 
 impl LiveAcpBackend {
     /// Construct a new live ACP backend using the loaded `oms-next` profile & launch options.
-    pub fn new(cfg: OmsNextConfig, base_opts: RuntimeLaunchOptions) -> Self {
+    fn new(cfg: OmsNextConfig, base_opts: RuntimeLaunchOptions) -> Self {
         Self {
             cfg,
             base_opts,
             sessions: Mutex::new(BTreeMap::new()),
             fork_lock: Mutex::new(()),
-            recovery_lock: Mutex::new(()),
+            load_lock: Mutex::new(()),
         }
     }
 
@@ -122,52 +132,27 @@ impl LiveAcpBackend {
         Err(AcpError::SessionNotFound(raw_id.to_owned()))
     }
 
-    /// The live session, if another writer took it over.
-    async fn stale_session(&self, key: &str) -> Option<Arc<LiveAcpSession>> {
-        self.lookup_session(key)
-            .await
-            .ok()
-            .filter(|session| session.meta.is_stale.load(Ordering::Acquire))
-    }
-
-    /// Inspect recorded cancelled `(run_id, reason)` entries for a live session (diagnostics/testing).
-    pub async fn cancelled_runs(&self, session_id: &str) -> Vec<(u64, Option<String>)> {
-        let Ok(session) = self.lookup_session(session_id).await else {
-            return Vec::new();
-        };
-        let log = session
-            .meta
-            .cancelled_runs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        log.iter()
-            .map(|(rid, _tid, reason)| (*rid, reason.clone()))
-            .collect()
-    }
-
-    /// Inspect recorded cancelled `(run_id, turn_id, reason)` tuples for a live session (`H19`).
-    pub async fn cancelled_run_turns(&self, session_id: &str) -> Vec<(u64, u64, Option<String>)> {
-        let Ok(session) = self.lookup_session(session_id).await else {
-            return Vec::new();
-        };
-        let cancelled = session
-            .meta
-            .cancelled_runs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        cancelled
-    }
-
-    /// Inspect the active workspace/model metadata for a live session without locking its stack.
-    pub async fn session_workspace_and_model(&self, session_id: &str) -> Option<(PathBuf, String)> {
-        let session = self.lookup_session(session_id).await.ok()?;
-        Some((session.meta.cwd.clone(), session.meta.model.clone()))
+    /// The answer to `session/load` if the session is already open on `branch_id`, or on any branch
+    /// if it is `None`. Does not wait for a running turn.
+    async fn already_loaded(&self, key: &str, branch_id: Option<u64>) -> Option<LoadSessionResult> {
+        let session = self.lookup_session(key).await.ok()?;
+        let current_branch = session.meta.branch_id.load(Ordering::Acquire);
+        if session.meta.is_stale.load(Ordering::Acquire)
+            || branch_id.is_some_and(|branch| branch != current_branch)
+        {
+            return None;
+        }
+        Some(LoadSessionResult {
+            session_id: session.meta.session_id.clone(),
+            branch_id: current_branch,
+            lease_epoch: session.meta.lease_epoch.load(Ordering::Acquire),
+            loaded: true,
+        })
     }
 
     /// Cancel any in-flight turns cooperatively and cleanly tear down every session's observer
-    /// and confined tool hosts on EOF (`H26`, `L5`).
-    pub async fn shutdown_all(&self) {
+    /// and confined tool hosts on EOF.
+    async fn shutdown_all(&self) {
         let drained: Vec<Arc<LiveAcpSession>> = {
             let mut guard = self.sessions.lock().await;
             std::mem::take(&mut *guard).into_values().collect()
@@ -175,14 +160,7 @@ impl LiveAcpBackend {
 
         // Every turn gets its signal at once, so none waits for another session to close.
         for session in &drained {
-            let slot = session
-                .meta
-                .cancel_slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(tx) = slot.as_ref() {
-                tx.send_replace(true);
-            }
+            session.meta.cancel_turn();
         }
         let mut closing: JoinSet<()> = drained.into_iter().map(close_session).collect();
         // A panic in one session must not keep the others from being closed.
@@ -205,7 +183,13 @@ impl LiveAcpBackend {
             None,
         )
         .await
-        .map_err(|err| map_runtime_build_error(launch_opts.session_id, err))?;
+        .map_err(|error| match error {
+            StackError::SessionNotFound(_) => AcpError::SessionNotFound(canonical_session_key(
+                &launch_opts.session_id.unwrap_or_default().to_string(),
+            )),
+            StackError::BranchNotFound(message) => AcpError::InvalidParams(message),
+            other => AcpError::Io(other.into()),
+        })?;
         print_notices(&stack.skipped_notices);
 
         let numeric_id = stack.session_id.as_u64();
@@ -213,20 +197,15 @@ impl LiveAcpBackend {
         let branch_id = stack.branch_id.as_u64();
         let lease_epoch = stack.coordinator.writer_lease_epoch().as_u64();
         let active_run_tracker = stack.coordinator.active_run_tracker();
-        let cwd = stack.workspace.clone();
-        let model = stack.provider_spec.display_name.clone();
 
         let meta = Arc::new(AcpSessionMeta {
             session_id: canonical_id,
             numeric_id,
             branch_id: AtomicU64::new(branch_id),
             lease_epoch: AtomicU64::new(lease_epoch),
-            cwd,
-            model,
             active_run_tracker,
             cancel_slot: StdMutex::new(None),
             steering: StdMutex::new(AcpSteeringState::new()),
-            cancelled_runs: StdMutex::new(Vec::new()),
             last_run_id: AtomicU64::new(0),
             last_turn_id: AtomicU64::new(0),
             is_stale: AtomicBool::new(false),
@@ -307,48 +286,30 @@ impl AcpSessionBackend for LiveAcpBackend {
         }
         let canonical = canonical_session_key(&params.session_id);
 
-        let mut stale = self.stale_session(&canonical).await;
-        let mut _recovery = None;
-        if stale.is_some() {
-            _recovery = Some(self.recovery_lock.lock().await);
-            // Another request may have recovered it in the meantime.
-            stale = self.stale_session(&canonical).await;
+        if let Some(loaded) = self.already_loaded(&canonical, params.branch_id).await {
+            return Ok(loaded);
+        }
+        let loading = self.load_lock.lock().await;
+        // Another request may have opened it in the meantime.
+        if let Some(loaded) = self.already_loaded(&canonical, params.branch_id).await {
+            return Ok(loaded);
         }
 
-        // `H23` & `H24`: Answer metadata queries immediately from lock-free `AcpSessionMeta`
-        // without waiting on an active `prompt` holding `session.stack`.
-        let live = match &stale {
-            Some(_) => None,
-            None => self.lookup_session(&canonical).await.ok(),
-        };
-        if let Some(existing) = live {
-            let current_branch = existing.meta.branch_id.load(Ordering::Acquire);
-            let branch_matches = params
-                .branch_id
-                .is_none_or(|branch| branch == current_branch);
-            if branch_matches {
-                return Ok(LoadSessionResult {
-                    session_id: existing.meta.session_id.clone(),
-                    branch_id: current_branch,
-                    lease_epoch: existing.meta.lease_epoch.load(Ordering::Acquire),
-                    loaded: true,
-                });
-            }
-        }
-
-        // `H21`: Enforce `require_existing_session = true` and pass requested `branch_id` so
-        // missing sessions fail closed with `AcpError::SessionNotFound` instead of creating a new one.
+        // The session is still open here if another writer took it over, or if the request names
+        // another branch.
+        let replaced = self.lookup_session(&canonical).await.ok();
         let mut launch_opts = self.base_opts.clone();
         let mut parent_session_id = None;
         let mut branch_id = params.branch_id;
-        if let Some(stale) = &stale {
+        if let Some(replaced) = &replaced {
             // Go on with the model and the workspace that the session had.
-            launch_opts = stale.launch_opts.clone();
-            parent_session_id.clone_from(&stale.parent_session_id);
-            branch_id = branch_id.or_else(|| Some(stale.meta.branch_id.load(Ordering::Acquire)));
+            launch_opts = replaced.launch_opts.clone();
+            parent_session_id.clone_from(&replaced.parent_session_id);
+            branch_id = branch_id.or_else(|| Some(replaced.meta.branch_id.load(Ordering::Acquire)));
         }
         launch_opts.session_id = Some(numeric_id);
         launch_opts.branch_id = branch_id;
+        // A session that does not exist is an error here, and must not be created.
         launch_opts.require_existing_session = true;
         if let Some(cwd) = params
             .cwd
@@ -370,11 +331,12 @@ impl AcpSessionBackend for LiveAcpBackend {
             .lock()
             .await
             .insert(key.clone(), Arc::clone(&session));
-        // Until here the stale session stayed, so that a failed recovery loses nothing of it.
-        if let Some(stale) = stale {
+        drop(loading);
+        // Until here the replaced session stayed, so that a failed load loses nothing of it.
+        if let Some(replaced) = replaced {
             // Notes that no turn has taken yet.
             let notes = std::mem::replace(
-                &mut *stale
+                &mut *replaced
                     .meta
                     .steering
                     .lock()
@@ -386,7 +348,9 @@ impl AcpSessionBackend for LiveAcpBackend {
                 .steering
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = notes;
-            close_session(stale).await;
+            // The new session holds the lease, so a turn of the old one can save nothing more.
+            replaced.meta.cancel_turn();
+            close_session(replaced).await;
         }
 
         Ok(LoadSessionResult {
@@ -440,7 +404,7 @@ impl AcpSessionBackend for LiveAcpBackend {
 
         let from_branch = params.from_branch_id.map_or(default_branch, BranchId::new);
 
-        // `H22`: Execute real durable SQLite WAL `SqliteSessionStore::fork_session` copying
+        // Execute real durable SQLite WAL `SqliteSessionStore::fork_session` copying
         // parent transcript, scoped blobs, and adopted receipts into a fresh child session.
         let new_sid = {
             let _fork_guard = self.fork_lock.lock().await;
@@ -508,7 +472,7 @@ impl AcpSessionBackend for LiveAcpBackend {
                 .steering
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _ = st.enqueue(params.text)?;
+            st.enqueue(params.text)?;
         }
         let active_run = *session
             .meta
@@ -529,75 +493,19 @@ impl AcpSessionBackend for LiveAcpBackend {
 
     async fn cancel(&self, params: CancelParams) -> Result<CancelResult, AcpError> {
         let session = self.lookup_session(&params.session_id).await?;
-        let active_opt = *session
+        let active_run = *session
             .meta
             .active_run_tracker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        // `H19`: Validate against the coordinator's real active `(run_id, turn_id)`.
-        // If no matching active run exists, return `cancelled: false`.
-        let matched_active = match active_opt {
-            Some(active) => {
-                if let Some(requested_rid) = params.run_id {
-                    if requested_rid != active.run_id.as_u64() {
-                        return Ok(CancelResult {
-                            cancelled: false,
-                            session_id: session.meta.session_id.clone(),
-                        });
-                    }
-                }
-                Some(active)
-            }
-            None => None,
-        };
-
-        let trigger = {
-            let slot = session
-                .meta
-                .cancel_slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            slot.clone()
-        };
-
-        let Some(tx) = trigger else {
-            return Ok(CancelResult {
-                cancelled: false,
-                session_id: session.meta.session_id.clone(),
-            });
-        };
-
-        // If `params.run_id` was explicitly provided while `active_run_tracker` has not yet
-        // published an active run, refuse to cancel blindly.
-        if matched_active.is_none() && params.run_id.is_some() {
-            return Ok(CancelResult {
-                cancelled: false,
-                session_id: session.meta.session_id.clone(),
-            });
-        }
-
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "a closed receiver means the turn already finished"
-        )]
-        let _ = tx.send(true);
-        let (recorded_run, recorded_turn) = match matched_active {
-            Some(active) => (active.run_id.as_u64(), active.turn_id.as_u64()),
-            None => (
-                session.meta.last_run_id.load(Ordering::Acquire),
-                session.meta.last_turn_id.load(Ordering::Acquire),
-            ),
-        };
-        session
-            .meta
-            .cancelled_runs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((recorded_run, recorded_turn, params.reason));
-
+        // A request for one run must not cancel another. The run gets its ID a moment after the
+        // turn can be cancelled, and such a request is refused until then.
+        let is_other_run = params
+            .run_id
+            .is_some_and(|requested| active_run.is_none_or(|run| run.run_id.as_u64() != requested));
         Ok(CancelResult {
-            cancelled: true,
+            cancelled: !is_other_run && session.meta.cancel_turn(),
             session_id: session.meta.session_id.clone(),
         })
     }
@@ -672,20 +580,12 @@ fn parse_numeric_session_id(raw: &str) -> Result<u64, AcpError> {
     Ok(parsed)
 }
 
-fn map_runtime_build_error(requested_session_id: Option<u64>, err: String) -> AcpError {
-    if let Some(sid) = requested_session_id {
-        let lower = err.to_ascii_lowercase();
-        if lower.contains("not found") || lower.contains("sessionnotfound") {
-            return AcpError::SessionNotFound(canonical_session_key(&format!("sess-{sid}")));
-        }
-    }
-    AcpError::Io(err)
-}
-
-#[cfg(all(test, feature = "observer-observational", feature = "provider-ollama"))]
-#[allow(clippy::unwrap_used, reason = "test code")]
+#[cfg(all(feature = "observer-observational", feature = "provider-ollama"))]
+#[cfg(test)]
 mod tests {
     use std::{fs, net::TcpListener, path::Path, time::Instant};
+
+    use tokio::{task::JoinHandle, time::timeout};
 
     use super::*;
     use crate::config::{MemoryBackendChoice, ObserverChoice, ToolPackPreset};
@@ -783,12 +683,9 @@ mod tests {
 
         let recovered = backend.load_session(load()).await.unwrap();
         assert!(recovered.lease_epoch > taken.lease_epoch);
-        let (_, model) = backend
-            .session_workspace_and_model(&session.session_id)
-            .await
-            .unwrap();
-        assert!(model.contains("other-model"), "{model}");
         let live = backend.lookup_session(&session.session_id).await.unwrap();
+        let model = live.stack.lock().await.provider_spec.model_id.clone();
+        assert_eq!(model, "other-model");
         let note = live
             .meta
             .steering
@@ -806,6 +703,124 @@ mod tests {
         assert_eq!(again.lease_epoch, recovered.lease_epoch);
         backend.shutdown_all().await;
         other_program.shutdown_all().await;
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A provider that takes connections and never answers, and a backend with a new session.
+    async fn silent_session(name: &str) -> (PathBuf, TcpListener, Arc<LiveAcpBackend>, String) {
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = std::env::temp_dir().join(format!("oms-next-acp-{name}-{}", std::process::id()));
+        let mut opts = launch_options(&dir, &silent.local_addr().unwrap().to_string());
+        opts.observer_override = Some(ObserverChoice::Off);
+        let backend = Arc::new(LiveAcpBackend::new(OmsNextConfig::default(), opts));
+        let session = backend.new_session(NewSessionParams::default()).await;
+        (dir, silent, backend, session.unwrap().session_id)
+    }
+
+    /// Start a turn, and return it with its events once it runs.
+    async fn running_turn(
+        backend: &Arc<LiveAcpBackend>,
+        session_id: &str,
+    ) -> (
+        JoinHandle<Result<PromptResult, AcpError>>,
+        mpsc::Receiver<EngineEvent>,
+    ) {
+        let (event_tx, mut events) = mpsc::channel(256);
+        let (backend, params) = (Arc::clone(backend), hello(session_id));
+        let turn = tokio::spawn(async move { backend.prompt(params, event_tx).await });
+        events.recv().await.unwrap();
+        (turn, events)
+    }
+
+    fn load_params(session_id: &str) -> LoadSessionParams {
+        LoadSessionParams {
+            session_id: session_id.to_owned(),
+            branch_id: None,
+            cwd: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_is_cancelled_when_its_client_is_gone() {
+        let (dir, _silent, backend, session_id) = silent_session("gone").await;
+        let (turn, events) = running_turn(&backend, &session_id).await;
+        drop(events);
+        let ended = timeout(Duration::from_secs(20), turn).await.unwrap();
+        assert_eq!(ended.unwrap().unwrap().stop_reason, "cancelled");
+        backend.shutdown_all().await;
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_replaced_session_does_not_go_on_with_its_turn() {
+        let (dir, _silent, backend, session_id) = silent_session("replaced").await;
+        let (turn, _events) = running_turn(&backend, &session_id).await;
+        let old = backend.lookup_session(&session_id).await.unwrap();
+        old.meta.is_stale.store(true, Ordering::Release);
+        drop(old);
+        backend
+            .load_session(load_params(&session_id))
+            .await
+            .unwrap();
+        // The result says how the turn ended, which does not matter here.
+        let ended = timeout(Duration::from_secs(20), turn).await.unwrap();
+        assert!(ended.is_ok());
+        backend.shutdown_all().await;
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn loads_of_one_session_at_once_open_it_once() {
+        let (dir, _silent, backend, session_id) = silent_session("loads").await;
+        backend.shutdown_all().await;
+        let load = || backend.load_session(load_params(&session_id));
+        let (first, second) = tokio::join!(load(), load());
+        assert_eq!(first.unwrap().lease_epoch, second.unwrap().lease_epoch);
+        backend.shutdown_all().await;
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sessions_that_start_at_once_get_different_ids() {
+        let (dir, _silent, backend, session_id) = silent_session("ids").await;
+        let mut starting = JoinSet::new();
+        for _ in 0..4 {
+            let backend = Arc::clone(&backend);
+            starting.spawn(async move { backend.new_session(NewSessionParams::default()).await });
+        }
+        let mut ids = std::collections::BTreeSet::from([session_id]);
+        while let Some(started) = starting.join_next().await {
+            ids.insert(started.unwrap().unwrap().session_id);
+        }
+        assert_eq!(ids.len(), 5, "{ids:?}");
+        backend.shutdown_all().await;
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_a_missing_session_is_reported_as_missing() {
+        let (dir, _silent, backend, session_id) = silent_session("missing").await;
+        backend.shutdown_all().await;
+
+        let error = backend.load_session(load_params("sess-99")).await;
+        assert!(matches!(error, Err(AcpError::SessionNotFound(_))));
+        let error = backend
+            .load_session(LoadSessionParams {
+                cwd: Some(dir.join("not found").to_str().unwrap().to_owned()),
+                ..load_params(&session_id)
+            })
+            .await;
+        assert!(matches!(error, Err(AcpError::Io(_))), "{error:?}");
+        let error = backend
+            .load_session(LoadSessionParams {
+                branch_id: Some(77),
+                ..load_params(&session_id)
+            })
+            .await;
+        assert!(
+            matches!(error, Err(AcpError::InvalidParams(_))),
+            "{error:?}"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 

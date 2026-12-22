@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    pin::pin,
     sync::{Arc, PoisonError, atomic::Ordering},
 };
 
@@ -35,7 +36,7 @@ impl Drop for CancelSlotGuard {
 
 /// Selects and redacts the events of one turn, and records what the client got.
 ///
-/// `M8` & `M9`: Filters strictly by the active turn's `run_id`, buffers `TurnCompleted`
+/// Filters strictly by the active turn's `run_id`, buffers `TurnCompleted`
 /// until `run_turn_cancellable` finishes so any lagged/missing `summary.final_text` is
 /// emitted BEFORE `TurnCompleted`, and tracks per-turn streamed byte counts.
 struct TurnEventFilter {
@@ -208,7 +209,7 @@ async fn send_event(event_tx: &mpsc::Sender<EngineEvent>, event: EngineEvent) {
     let _ = event_tx.send(event).await;
 }
 
-/// `H20`: Claim & submit the next pending steering item via Verus-verified `SteeringQueue`, and
+/// Claim & submit the next pending steering item via Verus-verified `SteeringQueue`, and
 /// put its text in front of `prompt_text`.
 fn claim_steering_note(
     meta: &Arc<AcpSessionMeta>,
@@ -243,7 +244,7 @@ pub(super) async fn run_prompt(
 
     let (mut steering_guard, prompt_text) = claim_steering_note(&session.meta, prompt_text)?;
 
-    // `H17`: Create fresh cooperative `CancelSignal::channel()` and publish its trigger
+    // Create fresh cooperative `CancelSignal::channel()` and publish its trigger
     // in the lock-free `cancel_slot` so concurrent `session/cancel` cancels cleanly.
     let (cancel_tx, cancel_signal) = CancelSignal::channel();
     {
@@ -267,14 +268,26 @@ pub(super) async fn run_prompt(
         TurnEventFilter::new(sid, redactor.clone()),
     ));
 
-    // `H17`: Always await `run_turn_cancellable` to completion — NEVER drop the
-    // coordinator future via `tokio::select!`.
+    // Always await `run_turn_cancellable` to completion. A dropped turn cannot record how its tool
+    // calls ended.
     steering_guard.turn_starts();
-    let turn_res = stack
-        .coordinator
-        .run_turn_cancellable(&prompt_text, cancel_signal)
-        .await;
-    // `H20`: A steering note that the session already has must not return to the queue.
+    let turn_res = {
+        let mut turn = pin!(
+            stack
+                .coordinator
+                .run_turn_cancellable(&prompt_text, cancel_signal)
+        );
+        tokio::select! {
+            biased;
+            result = &mut turn => result,
+            () = event_tx.closed() => {
+                // The client is gone. Without it nobody sees or stops what the turn does next.
+                session.meta.cancel_turn();
+                turn.await
+            }
+        }
+    };
+    // A steering note that the session already has must not return to the queue.
     steering_guard.turn_ended(stack.coordinator.last_user_message_state());
 
     session.meta.lease_epoch.store(
@@ -321,7 +334,7 @@ async fn finish_turn(
     meta.last_run_id.store(run_id, Ordering::Release);
     meta.last_turn_id.store(turn_id, Ordering::Release);
 
-    // `M8`: Emit any lagged/missing `summary.final_text` BEFORE emitting `TurnCompleted`.
+    // Emit any lagged/missing `summary.final_text` BEFORE emitting `TurnCompleted`.
     let clean_final = scrub_with_redactor(&forwarded.redactor, &summary.final_text);
     let saw_len = forwarded
         .saw_text_by_turn
