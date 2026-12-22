@@ -162,10 +162,6 @@ pub(super) async fn handle_user_prompt(
                     .await;
             }
 
-            let total_tokens = summary
-                .usage
-                .input_tokens
-                .saturating_add(summary.usage.output_tokens);
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
             let est_from_chars = metrics
                 .streamed_chars
@@ -182,7 +178,8 @@ pub(super) async fn handle_user_prompt(
                 .update_tx
                 .send(InteractiveRuntimeUpdate::Telemetry {
                     tok_per_sec: tps,
-                    context_used_tokens: (total_tokens > 0).then_some(total_tokens),
+                    context_used_tokens: (summary.context_tokens > 0)
+                        .then_some(summary.context_tokens),
                 })
                 .await;
         }
