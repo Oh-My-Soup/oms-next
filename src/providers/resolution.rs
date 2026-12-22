@@ -220,8 +220,8 @@ impl<'a> Selection<'a> {
     fn is_for_another_provider(&self, chosen: &Selection<'_>, chosen_kind: ProviderKind) -> bool {
         // The catalog has keys of its own, although its models also run on the OpenAI module.
         #[cfg(feature = "provider-openai")]
-        if chosen.provider_kind.is_some()
-            && self.provider_kind.is_some()
+        if chosen.names_a_provider()
+            && self.names_a_provider()
             && self.explicit_catalog != chosen.explicit_catalog
         {
             return true;
@@ -229,6 +229,12 @@ impl<'a> Selection<'a> {
         self.provider_kind
             .or(self.model_kind)
             .is_some_and(|kind| kind != chosen_kind)
+    }
+
+    /// Whether the provider is part of the choice, also as the prefix of the model.
+    #[cfg(feature = "provider-openai")]
+    const fn names_a_provider(&self) -> bool {
+        self.provider_kind.is_some() || self.model_kind.is_some()
     }
 
     const fn is_present(&self) -> bool {
@@ -574,6 +580,16 @@ mod tests {
                 (None, Some("anthropic/claude-sonnet-4-6")),
             ] {
                 let url = endpoint(&other, provider, model);
+                assert!(!url.contains(PROXY), "{url}");
+            }
+        }
+
+        #[cfg(feature = "provider-openai")]
+        {
+            // Both run on the OpenAI module, but the catalog has keys of its own.
+            let catalog = cfg(Some("oms-catalog"), None);
+            for (provider, model) in [(Some("openai"), None), (None, Some("openai/gpt-5"))] {
+                let url = endpoint(&catalog, provider, model);
                 assert!(!url.contains(PROXY), "{url}");
             }
         }
