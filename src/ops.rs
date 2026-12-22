@@ -6,6 +6,11 @@
 //! - Deterministic custom static profile builder (`build`)
 
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "command line output"
+)]
 
 use std::{
     fs,
@@ -49,13 +54,12 @@ use crate::{
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |duration| duration.as_secs())
 }
 
 fn print_json<T: Serialize>(value: &T) -> OmsResult<()> {
     let serialized = serde_json::to_string_pretty(value)
-        .map_err(|e| format!("failed to serialize JSON output: {e}"))?;
+        .map_err(|error| format!("failed to serialize JSON output: {error}"))?;
     println!("{serialized}");
     Ok(())
 }
@@ -93,10 +97,10 @@ fn parse_context_scope(raw: &str) -> OmsResult<(ExecutionContextScope, Option<Pa
         };
         let sid: u64 = sid_str
             .parse()
-            .map_err(|e| format!("invalid session_id `{sid_str}`: {e}"))?;
+            .map_err(|error| format!("invalid session_id `{sid_str}`: {error}"))?;
         let bid: u64 = bid_str
             .parse()
-            .map_err(|e| format!("invalid branch_id `{bid_str}`: {e}"))?;
+            .map_err(|error| format!("invalid branch_id `{bid_str}`: {error}"))?;
         if sid == 0 || bid == 0 {
             return Err("session_id and branch_id must be >= 1".to_owned());
         }
@@ -176,6 +180,10 @@ pub async fn run_single_turn(
                 Ok(EngineEvent::AssistantTextDelta { delta, .. }) => {
                     if stream_human && !delta.is_empty() {
                         print!("{delta}");
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort flush of live streamed text"
+                        )]
                         let _ = std::io::stdout().flush();
                         stats.streamed_bytes = stats.streamed_bytes.saturating_add(delta.len());
                         stats.streamed_text.push_str(&delta);
@@ -248,7 +256,6 @@ pub async fn run_single_turn(
                             "[warning:event_stream_lagged] dropped {skipped} event(s); final output will be reconciled"
                         );
                     }
-                    continue;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
@@ -277,22 +284,22 @@ pub async fn run_single_turn(
         eprintln!("[warning:shutdown] {scrubbed}");
     }
 
-    let summary = turn_res.map_err(|e| {
-        let raw = format!("turn execution failed: {e}");
+    let summary = turn_res.map_err(|error| {
+        let raw = format!("turn execution failed: {error}");
         scrub_with_redactor(&redactor, &raw)
     })?;
 
     let final_text = scrub_with_redactor(&redactor, &summary.final_text);
     let thinking_summary = {
         let event_reasoning = scrub_with_redactor(&redactor, stream_stats.reasoning_text.trim());
-        if !event_reasoning.is_empty() {
-            Some(event_reasoning)
-        } else {
+        if event_reasoning.is_empty() {
             thinking_buf
                 .lock()
                 .ok()
                 .map(|raw| scrub_with_redactor(&redactor, raw.trim()))
-                .filter(|s| !s.is_empty())
+                .filter(|text| !text.is_empty())
+        } else {
+            Some(event_reasoning)
         }
     };
 
@@ -407,14 +414,14 @@ pub fn run_store_init_dev(
     json_out: bool,
 ) -> OmsResult<()> {
     let trust_root_id = StoreTrustRootId::new(trust_root.trim())
-        .map_err(|e| format!("invalid --trust-root: {e}"))?;
+        .map_err(|error| format!("invalid --trust-root: {error}"))?;
 
     let keypair = StoreKeypair::generate();
     let secret_hex = keypair.secret_key_hex();
     let pubkey_hex = keypair.public_key_hex();
 
     let decoded_pub = hex::decode(&pubkey_hex)
-        .map_err(|e| format!("internal error decoding generated public key hex: {e}"))?;
+        .map_err(|error| format!("internal error decoding generated public key hex: {error}"))?;
     if decoded_pub.len() != 32 {
         return Err("internal error: generated Ed25519 public key was not 32 bytes".to_owned());
     }
@@ -429,7 +436,7 @@ pub fn run_store_init_dev(
         Vec::new(),
         now_unix_secs(),
     )
-    .map_err(|e| format!("failed to initialize signed local store: {e}"))?;
+    .map_err(|error| format!("failed to initialize signed local store: {error}"))?;
 
     let out = InitDevOutput {
         trust_root_id: trust_root_id.as_str().to_owned(),
@@ -469,28 +476,40 @@ pub fn run_store_publish_dev(
     json_out: bool,
 ) -> OmsResult<()> {
     let trust_root_id = StoreTrustRootId::new(trust_root.trim())
-        .map_err(|e| format!("invalid --trust-root: {e}"))?;
+        .map_err(|error| format!("invalid --trust-root: {error}"))?;
 
-    let secret_hex = fs::read_to_string(key_file)
-        .map_err(|e| format!("failed to read --key-file `{}`: {e}", key_file.display()))?;
-    let keypair = StoreKeypair::from_secret_hex(&secret_hex).map_err(|e| {
+    let secret_hex = fs::read_to_string(key_file).map_err(|error| {
         format!(
-            "invalid Ed25519 secret key in `{}`: {e}",
+            "failed to read --key-file `{}`: {error}",
+            key_file.display()
+        )
+    })?;
+    let keypair = StoreKeypair::from_secret_hex(&secret_hex).map_err(|error| {
+        format!(
+            "invalid Ed25519 secret key in `{}`: {error}",
             key_file.display()
         )
     })?;
 
-    let manifest_toml = fs::read_to_string(manifest_path).map_err(|e| {
+    let manifest_toml = fs::read_to_string(manifest_path).map_err(|error| {
         format!(
-            "failed to read --manifest `{}`: {e}",
+            "failed to read --manifest `{}`: {error}",
             manifest_path.display()
         )
     })?;
-    let manifest = ModuleManifest::from_toml_str(&manifest_toml)
-        .map_err(|e| format!("invalid module manifest `{}`: {e}", manifest_path.display()))?;
+    let manifest = ModuleManifest::from_toml_str(&manifest_toml).map_err(|error| {
+        format!(
+            "invalid module manifest `{}`: {error}",
+            manifest_path.display()
+        )
+    })?;
 
-    let binary_bytes = fs::read(binary_path)
-        .map_err(|e| format!("failed to read --binary `{}`: {e}", binary_path.display()))?;
+    let binary_bytes = fs::read(binary_path).map_err(|error| {
+        format!(
+            "failed to read --binary `{}`: {error}",
+            binary_path.display()
+        )
+    })?;
 
     let mut targets = if store_dir.join(STORE_INDEX_SIG_FILENAME).exists() {
         let existing_root = TrustedStoreRoot::new(
@@ -498,19 +517,19 @@ pub fn run_store_publish_dev(
             keypair.public_key_hex(),
             store_dir.to_path_buf(),
         )
-        .map_err(|e| format!("failed to construct trust root for existing store: {e}"))?;
-        let verified = existing_root
-            .load_verified_index()
-            .map_err(|e| format!("existing store index failed verification before publish: {e}"))?;
+        .map_err(|error| format!("failed to construct trust root for existing store: {error}"))?;
+        let verified = existing_root.load_verified_index().map_err(|error| {
+            format!("existing store index failed verification before publish: {error}")
+        })?;
         verified.index.targets
     } else {
         Vec::new()
     };
 
     let packaged = package_module_tar_gz(&manifest, &binary_bytes, &[])
-        .map_err(|e| format!("failed to package module archive: {e}"))?;
+        .map_err(|error| format!("failed to package module archive: {error}"))?;
     let target = write_packaged_artifact_to_store(store_dir, &trust_root_id, &packaged)
-        .map_err(|e| format!("failed to write packaged artifact into store: {e}"))?;
+        .map_err(|error| format!("failed to write packaged artifact into store: {error}"))?;
 
     targets.retain(|existing| {
         !(existing.module_id == target.module_id
@@ -526,7 +545,7 @@ pub fn run_store_publish_dev(
         targets,
         now_unix_secs(),
     )
-    .map_err(|e| format!("failed to sign updated store index: {e}"))?;
+    .map_err(|error| format!("failed to sign updated store index: {error}"))?;
 
     let out = PublishDevOutput {
         trust_root_id: trust_root_id.as_str().to_owned(),
@@ -558,7 +577,10 @@ pub fn run_store_publish_dev(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public entry point taking one parameter per command line option"
+)]
 pub async fn run_store_grant(
     data_dir: &Path,
     store_root: Option<&str>,
@@ -573,15 +595,15 @@ pub async fn run_store_grant(
     json_out: bool,
 ) -> OmsResult<()> {
     let trust_root_id = StoreTrustRootId::new(trust_root.trim())
-        .map_err(|e| format!("invalid --trust-root: {e}"))?;
+        .map_err(|error| format!("invalid --trust-root: {error}"))?;
     let (context, project_path) = parse_context_scope(context_raw)?;
 
     let grant_store = HostGrantStore::open(data_dir.join("grants.sqlite"))
-        .map_err(|e| format!("failed to open HostGrantStore: {e}"))?;
+        .map_err(|error| format!("failed to open HostGrantStore: {error}"))?;
     if let Some(ref proj) = project_path {
         grant_store
             .assert_outside_project(proj)
-            .map_err(|e| format!("unsafe grant store location: {e}"))?;
+            .map_err(|error| format!("unsafe grant store location: {error}"))?;
     }
 
     let host_target = current_target_triple();
@@ -594,43 +616,45 @@ pub async fn run_store_grant(
             );
             let trusted_root = store_cfg
                 .admit_phase1()
-                .map_err(|e| format!("store rejected by Phase 1 policy: {e}"))?;
+                .map_err(|error| format!("store rejected by Phase 1 policy: {error}"))?;
             let verified_index = trusted_root
                 .load_verified_index()
-                .map_err(|e| format!("failed to verify store index: {e}"))?;
+                .map_err(|error| format!("failed to verify store index: {error}"))?;
             verified_index
                 .index
                 .resolve_target(module, version, &host_target)
-                .map_err(|e| format!("failed to resolve module `{module}` in store: {e}"))?
+                .map_err(|error| format!("failed to resolve module `{module}` in store: {error}"))?
                 .clone()
         }
         (None, None, Some(repo_url), Some(bootstrap_path)) => {
             let now = now_unix_secs();
             let bootstrap = TufBootstrapRoot::from_path(trust_root_id.clone(), bootstrap_path, now)
-                .map_err(|e| format!("failed to load TUF --bootstrap-root: {e}"))?;
+                .map_err(|error| format!("failed to load TUF --bootstrap-root: {error}"))?;
             let tuf_cfg = TufRemoteStoreConfig::new(trust_root_id, repo_url.trim(), bootstrap)
-                .map_err(|e| format!("invalid TUF remote configuration: {e}"))?
+                .map_err(|error| format!("invalid TUF remote configuration: {error}"))?
                 .with_offline(offline);
             let store_mgr = StoreManager::new(data_dir.to_path_buf(), grant_store.clone());
             let tuf_state = store_mgr
                 .open_tuf_state_store()
-                .map_err(|e| format!("failed to open TufStateStore: {e}"))?;
+                .map_err(|error| format!("failed to open TufStateStore: {error}"))?;
             if let Some(ref proj) = project_path {
                 tuf_state
                     .assert_outside_project(proj)
-                    .map_err(|e| format!("unsafe TUF state store location: {e}"))?;
+                    .map_err(|error| format!("unsafe TUF state store location: {error}"))?;
             }
             let client = TufRemoteClient::new(tuf_cfg, tuf_state)
-                .map_err(|e| format!("failed to initialize TUF client: {e}"))?;
+                .map_err(|error| format!("failed to initialize TUF client: {error}"))?;
             let catalog = client
                 .sync_verified_targets_at(now)
                 .await
-                .map_err(|e| format!("failed to verify TUF remote metadata: {e}"))?;
+                .map_err(|error| format!("failed to verify TUF remote metadata: {error}"))?;
             catalog
                 .targets
                 .signed
                 .resolve_target(module, version, &host_target)
-                .map_err(|e| format!("failed to resolve module `{module}` in TUF targets: {e}"))?
+                .map_err(|error| {
+                    format!("failed to resolve module `{module}` in TUF targets: {error}")
+                })?
                 .clone()
         }
         _ => {
@@ -643,7 +667,7 @@ pub async fn run_store_grant(
 
     let policy_epoch = grant_store
         .current_policy_epoch()
-        .map_err(|e| format!("failed to read current policy_epoch: {e}"))?;
+        .map_err(|error| format!("failed to read current policy_epoch: {error}"))?;
     let identity = target.module_identity();
     let record = grant_store
         .grant(
@@ -653,7 +677,7 @@ pub async fn run_store_grant(
             policy_epoch,
             None,
         )
-        .map_err(|e| format!("failed to persist local host grant: {e}"))?;
+        .map_err(|error| format!("failed to persist local host grant: {error}"))?;
 
     let out = GrantOutput {
         grant_id: record.grant_id,
@@ -683,7 +707,10 @@ pub async fn run_store_grant(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public entry point taking one parameter per command line option"
+)]
 pub async fn run_store_install(
     module_id: &str,
     data_dir: &Path,
@@ -696,22 +723,22 @@ pub async fn run_store_install(
     json_out: bool,
 ) -> OmsResult<()> {
     let trust_root_id = StoreTrustRootId::new(trust_root.trim())
-        .map_err(|e| format!("invalid --trust-root: {e}"))?;
+        .map_err(|error| format!("invalid --trust-root: {error}"))?;
     let (context, project_path) = parse_context_scope(context_raw)?;
 
     let store_cfg =
         StoreConfig::from_source(trust_root_id, pubkey.trim().to_owned(), store_root.trim());
 
     let grant_store = HostGrantStore::open(data_dir.join("grants.sqlite"))
-        .map_err(|e| format!("failed to open HostGrantStore: {e}"))?;
+        .map_err(|error| format!("failed to open HostGrantStore: {error}"))?;
     if let Some(ref proj) = project_path {
         grant_store
             .assert_outside_project(proj)
-            .map_err(|e| format!("unsafe grant store location: {e}"))?;
+            .map_err(|error| format!("unsafe grant store location: {error}"))?;
     }
     let policy_epoch = grant_store
         .current_policy_epoch()
-        .map_err(|e| format!("failed to read current policy_epoch: {e}"))?;
+        .map_err(|error| format!("failed to read current policy_epoch: {error}"))?;
 
     let store_mgr = StoreManager::new(data_dir.to_path_buf(), grant_store);
     let installed = store_mgr
@@ -724,12 +751,12 @@ pub async fn run_store_install(
             allow_ungranted,
         )
         .await
-        .map_err(|e| format!("module install failed: {e}"))?;
+        .map_err(|error| format!("module install failed: {error}"))?;
 
     let discovered_tools: Vec<String> = installed
         .discovered_tools
         .iter()
-        .map(|t| t.tool_id.clone())
+        .map(|tool| tool.tool_id.clone())
         .collect();
 
     let out = InstallOutput {
@@ -768,12 +795,12 @@ pub fn run_store_verify(
 ) -> OmsResult<()> {
     let (context, _project_path) = parse_context_scope(context_raw)?;
     let grant_store = HostGrantStore::open(data_dir.join("grants.sqlite"))
-        .map_err(|e| format!("failed to open HostGrantStore: {e}"))?;
+        .map_err(|error| format!("failed to open HostGrantStore: {error}"))?;
     let store_mgr = StoreManager::new(data_dir.to_path_buf(), grant_store);
 
     let report = store_mgr
         .verify_installed(module_id, &context)
-        .map_err(|e| format!("verification failed for `{module_id}`: {e}"))?;
+        .map_err(|error| format!("verification failed for `{module_id}`: {error}"))?;
 
     if !report.grant_check.is_authorized() {
         if json_out {
@@ -792,7 +819,7 @@ pub fn run_store_verify(
         let tools: Vec<&str> = report
             .discovered_tools
             .iter()
-            .map(|t| t.tool_id.as_str())
+            .map(|tool| tool.tool_id.as_str())
             .collect();
         println!("Verified installed module:");
         println!(
@@ -818,12 +845,12 @@ pub fn run_store_verify(
 pub fn run_profile_show(data_dir: &Path, context_raw: &str, json_out: bool) -> OmsResult<()> {
     let (context, _project_path) = parse_context_scope(context_raw)?;
     let grant_store = HostGrantStore::open(data_dir.join("grants.sqlite"))
-        .map_err(|e| format!("failed to open HostGrantStore: {e}"))?;
+        .map_err(|error| format!("failed to open HostGrantStore: {error}"))?;
     let store_mgr = StoreManager::new(data_dir.to_path_buf(), grant_store);
 
     let summary = store_mgr
         .show_profile(&context)
-        .map_err(|e| format!("failed to inspect profile: {e}"))?;
+        .map_err(|error| format!("failed to inspect profile: {error}"))?;
 
     if json_out {
         print_json(&summary)?;
@@ -835,21 +862,21 @@ pub fn run_profile_show(data_dir: &Path, context_raw: &str, json_out: bool) -> O
         println!("  policy_epoch     : {}", summary.policy_epoch.as_u64());
         println!("  capability_epoch : {}", summary.capability_epoch.as_u64());
         println!("  active_modules   : {}", summary.active_modules.len());
-        for m in &summary.active_modules {
-            let tools: Vec<&str> = m
+        for module in &summary.active_modules {
+            let tools: Vec<&str> = module
                 .discovered_tools
                 .iter()
-                .map(|t| t.tool_id.as_str())
+                .map(|tool| tool.tool_id.as_str())
                 .collect();
-            let digest_hex = m.identity.artifact_digest.as_hex();
-            let digest_short = &digest_hex[..digest_hex.len().min(16)];
+            let digest_hex = module.identity.artifact_digest.as_hex();
+            let digest_short = digest_hex.get(..16).unwrap_or(digest_hex);
             println!(
                 "    - {}@{} (trust_root={}, digest={}..., authorized={}, tools=[{}])",
-                m.identity.module_id,
-                m.identity.version,
-                m.identity.store_trust_root_id,
+                module.identity.module_id,
+                module.identity.version,
+                module.identity.store_trust_root_id,
                 digest_short,
-                m.grant_check.is_authorized(),
+                module.grant_check.is_authorized(),
                 tools.join(", ")
             );
         }
@@ -938,20 +965,20 @@ pub async fn run_session_list(
 
     if db_path.is_file() {
         let store = SqliteSessionStore::open(&db_path)
-            .map_err(|e| format!("failed to open `{}`: {e}", db_path.display()))?;
-        let listed = store
-            .list_sessions(limit, offset)
-            .map_err(|e| format!("failed listing sessions in `{}`: {e}", db_path.display()))?;
+            .map_err(|error| format!("failed to open `{}`: {error}", db_path.display()))?;
+        let listed = store.list_sessions(limit, offset).map_err(|error| {
+            format!(
+                "failed listing sessions in `{}`: {error}",
+                db_path.display()
+            )
+        })?;
         for row in listed {
             let sid = row.session_id;
             let title = store.get_title(sid).ok().flatten();
-            let context_key = store
-                .load_header(sid)
-                .await
-                .ok()
-                .flatten()
-                .map(|h| execution_context_key(&h.context_scope))
-                .unwrap_or_else(|| "unknown".to_owned());
+            let context_key = store.load_header(sid).await.ok().flatten().map_or_else(
+                || "unknown".to_owned(),
+                |header| execution_context_key(&header.context_scope),
+            );
             items.push(SessionListItem {
                 session_id: sid.as_u64(),
                 active_branch_id: row.active_branch_id.as_u64(),
@@ -974,21 +1001,20 @@ pub async fn run_session_list(
         if items.is_empty() {
             println!("  (no sessions found)");
         } else {
-            for s in &items {
-                let title_str = s
+            for item in &items {
+                let title_str = item
                     .title
                     .as_deref()
-                    .filter(|t| !t.trim().is_empty())
-                    .map(|t| format!(" — {t}"))
-                    .unwrap_or_default();
+                    .filter(|title| !title.trim().is_empty())
+                    .map_or_default(|title| format!(" — {title}"));
                 println!(
                     "  #{}  branch={}  rev={}  msgs={}  state={}  context={}{}",
-                    s.session_id,
-                    s.active_branch_id,
-                    s.revision,
-                    s.message_count,
-                    s.move_state,
-                    s.context_key,
+                    item.session_id,
+                    item.active_branch_id,
+                    item.revision,
+                    item.message_count,
+                    item.move_state,
+                    item.context_key,
                     title_str
                 );
             }
@@ -1006,13 +1032,17 @@ pub fn run_session_import_v3(
     if session_id == 0 {
         return Err("--session-id must be >= 1".to_owned());
     }
-    fs::create_dir_all(data_dir)
-        .map_err(|e| format!("failed to create --data-dir `{}`: {e}", data_dir.display()))?;
+    fs::create_dir_all(data_dir).map_err(|error| {
+        format!(
+            "failed to create --data-dir `{}`: {error}",
+            data_dir.display()
+        )
+    })?;
 
     let jsonl_text = fs::read_to_string(jsonl)
-        .map_err(|e| format!("failed to read --jsonl `{}`: {e}", jsonl.display()))?;
+        .map_err(|error| format!("failed to read --jsonl `{}`: {error}", jsonl.display()))?;
     let store = SqliteSessionStore::open(data_dir.join("sessions.sqlite"))
-        .map_err(|e| format!("failed to open sessions.sqlite: {e}"))?;
+        .map_err(|error| format!("failed to open sessions.sqlite: {error}"))?;
 
     let writer_id = EngineId::new(u64::from(std::process::id()).max(1));
     let report = store
@@ -1022,7 +1052,7 @@ pub fn run_session_import_v3(
             writer_id,
             LeaseEpoch::initial(),
         )
-        .map_err(|e| format!("JSONL v3 import failed: {e}"))?;
+        .map_err(|error| format!("JSONL v3 import failed: {error}"))?;
 
     if json_out {
         print_json(&report)?;
@@ -1053,10 +1083,10 @@ pub fn run_session_export_v4(
         return Err("--session-id must be >= 1".to_owned());
     }
     let store = SqliteSessionStore::open(data_dir.join("sessions.sqlite"))
-        .map_err(|e| format!("failed to open sessions.sqlite: {e}"))?;
+        .map_err(|error| format!("failed to open sessions.sqlite: {error}"))?;
     let exported = store
         .export_jsonl_v4(SessionId::new(session_id))
-        .map_err(|e| format!("JSONL v4 export failed: {e}"))?;
+        .map_err(|error| format!("JSONL v4 export failed: {error}"))?;
     let line_count = exported.lines().count();
 
     if let Some(path) = out_path {
@@ -1088,23 +1118,29 @@ pub fn run_session_export_v4(
         print_json(&out)?;
     } else {
         print!("{exported}");
-        let _ = std::io::stdout().flush();
+        std::io::stdout()
+            .flush()
+            .map_err(|error| format!("failed to flush JSONL v4 export to stdout: {error}"))?;
     }
     Ok(())
 }
 
 pub fn run_session_import_v4(data_dir: &Path, jsonl: &Path, json_out: bool) -> OmsResult<()> {
-    fs::create_dir_all(data_dir)
-        .map_err(|e| format!("failed to create --data-dir `{}`: {e}", data_dir.display()))?;
+    fs::create_dir_all(data_dir).map_err(|error| {
+        format!(
+            "failed to create --data-dir `{}`: {error}",
+            data_dir.display()
+        )
+    })?;
     let jsonl_v4 = fs::read_to_string(jsonl)
-        .map_err(|e| format!("failed to read --jsonl `{}`: {e}", jsonl.display()))?;
+        .map_err(|error| format!("failed to read --jsonl `{}`: {error}", jsonl.display()))?;
     let store = SqliteSessionStore::open(data_dir.join("sessions.sqlite"))
-        .map_err(|e| format!("failed to open sessions.sqlite: {e}"))?;
+        .map_err(|error| format!("failed to open sessions.sqlite: {error}"))?;
 
     let writer_id = EngineId::new(u64::from(std::process::id()).max(1));
     let header = store
         .import_jsonl_v4(&jsonl_v4, writer_id, LeaseEpoch::initial())
-        .map_err(|e| format!("JSONL v4 import failed: {e}"))?;
+        .map_err(|error| format!("JSONL v4 import failed: {error}"))?;
 
     let out = SessionImportV4Output {
         session_id: header.session_id.as_u64(),
@@ -1129,7 +1165,10 @@ pub fn run_session_import_v4(data_dir: &Path, jsonl: &Path, json_out: bool) -> O
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public entry point taking one parameter per command line option"
+)]
 pub fn run_session_move(
     source_db: &Path,
     dest_db: &Path,
@@ -1156,21 +1195,21 @@ pub fn run_session_move(
         return Err("--new-writer-id must be >= 1".to_owned());
     }
 
-    let coordinator = TwoPhaseMoveCoordinator::open(coordinator_db).map_err(|e| {
+    let coordinator = TwoPhaseMoveCoordinator::open(coordinator_db).map_err(|error| {
         format!(
-            "failed to open 2PC coordinator database `{}`: {e}",
+            "failed to open 2PC coordinator database `{}`: {error}",
             coordinator_db.display()
         )
     })?;
-    let source = SqliteSessionStore::open(source_db).map_err(|e| {
+    let source = SqliteSessionStore::open(source_db).map_err(|error| {
         format!(
-            "failed to open source session database `{}`: {e}",
+            "failed to open source session database `{}`: {error}",
             source_db.display()
         )
     })?;
-    let dest = SqliteSessionStore::open(dest_db).map_err(|e| {
+    let dest = SqliteSessionStore::open(dest_db).map_err(|error| {
         format!(
-            "failed to open destination session database `{}`: {e}",
+            "failed to open destination session database `{}`: {error}",
             dest_db.display()
         )
     })?;
@@ -1184,7 +1223,7 @@ pub fn run_session_move(
         Some(explicit) => MoveTxId::new(explicit),
         None => coordinator
             .reserve_next_move_tx(sid, src_node, dst_node)
-            .map_err(|e| format!("failed atomically reserving 2PC move tx_id: {e}"))?,
+            .map_err(|error| format!("failed atomically reserving 2PC move tx_id: {error}"))?,
     };
 
     let report = execute_two_phase_session_move(
@@ -1197,16 +1236,14 @@ pub fn run_session_move(
         dst_node,
         EngineId::new(new_writer_raw),
     )
-    .map_err(|e| format!("2PC session move failed: {e}"))?;
+    .map_err(|error| format!("2PC session move failed: {error}"))?;
 
     let source_ms = source
         .move_state(report.session_id)
-        .map(|ms| format!("{ms:?}"))
-        .unwrap_or_else(|_| "MovedOut".to_owned());
+        .map_or_else(|_| "MovedOut".to_owned(), |ms| format!("{ms:?}"));
     let dest_ms = dest
         .move_state(report.session_id)
-        .map(|ms| format!("{ms:?}"))
-        .unwrap_or_else(|_| "Active".to_owned());
+        .map_or_else(|_| "Active".to_owned(), |ms| format!("{ms:?}"));
 
     let out = SessionMoveOutput {
         tx_id: report.tx_id,
@@ -1261,21 +1298,21 @@ pub fn run_session_recover_move(
         return Err("--fallback-writer-id must be >= 1".to_owned());
     }
 
-    let coordinator = TwoPhaseMoveCoordinator::open(coordinator_db).map_err(|e| {
+    let coordinator = TwoPhaseMoveCoordinator::open(coordinator_db).map_err(|error| {
         format!(
-            "failed to open 2PC coordinator database `{}`: {e}",
+            "failed to open 2PC coordinator database `{}`: {error}",
             coordinator_db.display()
         )
     })?;
-    let source = SqliteSessionStore::open(source_db).map_err(|e| {
+    let source = SqliteSessionStore::open(source_db).map_err(|error| {
         format!(
-            "failed to open source session database `{}`: {e}",
+            "failed to open source session database `{}`: {error}",
             source_db.display()
         )
     })?;
-    let dest = SqliteSessionStore::open(dest_db).map_err(|e| {
+    let dest = SqliteSessionStore::open(dest_db).map_err(|error| {
         format!(
-            "failed to open destination session database `{}`: {e}",
+            "failed to open destination session database `{}`: {error}",
             dest_db.display()
         )
     })?;
@@ -1287,14 +1324,13 @@ pub fn run_session_recover_move(
         MoveTxId::new(tx_id),
         EngineId::new(fallback_writer_raw),
     )
-    .map_err(|e| format!("2PC session move recovery failed: {e}"))?;
+    .map_err(|error| format!("2PC session move recovery failed: {error}"))?;
 
     let out = match outcome {
         MoveRecoveryOutcome::RolledForwardCommit(rep) => {
             let source_ms = source
                 .move_state(rep.session_id)
-                .map(|ms| format!("{ms:?}"))
-                .unwrap_or_else(|_| "MovedOut".to_owned());
+                .map_or_else(|_| "MovedOut".to_owned(), |ms| format!("{ms:?}"));
             let dest_ms = dest
                 .move_state(rep.session_id)
                 .ok()
@@ -1319,8 +1355,7 @@ pub fn run_session_recover_move(
         } => {
             let source_ms = source
                 .move_state(session_id)
-                .map(|ms| format!("{ms:?}"))
-                .unwrap_or_else(|_| "Active".to_owned());
+                .map_or_else(|_| "Active".to_owned(), |ms| format!("{ms:?}"));
             SessionRecoverMoveOutput {
                 tx_id,
                 outcome: "aborted_back_to_source",
@@ -1372,8 +1407,12 @@ struct DaemonPingOutput {
 }
 
 pub async fn run_daemon_serve(socket: &Path, json_out: bool) -> OmsResult<()> {
-    let server = DaemonServer::bind(socket, DaemonServices::new())
-        .map_err(|e| format!("failed to bind daemon socket `{}`: {e}", socket.display()))?;
+    let server = DaemonServer::bind(socket, DaemonServices::new()).map_err(|error| {
+        format!(
+            "failed to bind daemon socket `{}`: {error}",
+            socket.display()
+        )
+    })?;
     let handle = server.spawn();
 
     let ready = DaemonServeReadyOutput {
@@ -1390,12 +1429,16 @@ pub async fn run_daemon_serve(socket: &Path, json_out: bool) -> OmsResult<()> {
             ready.daemon_pid
         );
     }
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort flush of the ready notice; the daemon serves regardless"
+    )]
     let _ = std::io::stdout().flush();
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(|e| format!("failed to install SIGTERM handler: {e}"))?;
+        .map_err(|error| format!("failed to install SIGTERM handler: {error}"))?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-        .map_err(|e| format!("failed to install SIGINT handler: {e}"))?;
+        .map_err(|error| format!("failed to install SIGINT handler: {error}"))?;
 
     tokio::select! {
         _ = sigterm.recv() => {}
@@ -1407,16 +1450,16 @@ pub async fn run_daemon_serve(socket: &Path, json_out: bool) -> OmsResult<()> {
 }
 
 pub async fn run_daemon_ping(socket: &Path, json_out: bool) -> OmsResult<()> {
-    let mut client = DaemonClient::connect(socket).await.map_err(|e| {
+    let mut client = DaemonClient::connect(socket).await.map_err(|error| {
         format!(
-            "failed to connect to daemon socket `{}`: {e}",
+            "failed to connect to daemon socket `{}`: {error}",
             socket.display()
         )
     })?;
     let daemon_pid = client
         .ping()
         .await
-        .map_err(|e| format!("daemon ping failed: {e}"))?;
+        .map_err(|error| format!("daemon ping failed: {error}"))?;
 
     let out = DaemonPingOutput {
         status: "pong",
@@ -1460,9 +1503,9 @@ struct BuildProfileOutput {
 }
 
 fn load_ed25519_signing_key_file(path: &Path) -> OmsResult<SigningKey> {
-    let meta = fs::symlink_metadata(path).map_err(|e| {
+    let meta = fs::symlink_metadata(path).map_err(|error| {
         format!(
-            "failed to stat --signing-key-file `{}`: {e}",
+            "failed to stat --signing-key-file `{}`: {error}",
             path.display()
         )
     })?;
@@ -1478,15 +1521,15 @@ fn load_ed25519_signing_key_file(path: &Path) -> OmsResult<SigningKey> {
             path.display()
         ));
     }
-    let raw = fs::read_to_string(path).map_err(|e| {
+    let raw = fs::read_to_string(path).map_err(|error| {
         format!(
-            "failed to read --signing-key-file `{}`: {e}",
+            "failed to read --signing-key-file `{}`: {error}",
             path.display()
         )
     })?;
-    let decoded = hex::decode(raw.trim()).map_err(|e| {
+    let decoded = hex::decode(raw.trim()).map_err(|error| {
         format!(
-            "invalid hex in --signing-key-file `{}` (expected 64-char hex Ed25519 secret key): {e}",
+            "invalid hex in --signing-key-file `{}` (expected 64-char hex Ed25519 secret key): {error}",
             path.display()
         )
     })?;
@@ -1499,7 +1542,10 @@ fn load_ed25519_signing_key_file(path: &Path) -> OmsResult<SigningKey> {
     Ok(SigningKey::from_bytes(&secret_bytes))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public entry point taking one parameter per command line option"
+)]
 pub fn run_build_profile(
     profile_path: &Path,
     output_dir: &Path,
@@ -1510,17 +1556,17 @@ pub fn run_build_profile(
     signing_key_file: Option<&Path>,
     json_out: bool,
 ) -> OmsResult<()> {
-    let profile_spec = ProfileSpec::from_toml_file(profile_path).map_err(|e| {
+    let profile_spec = ProfileSpec::from_toml_file(profile_path).map_err(|error| {
         format!(
-            "invalid profile specification `{}`: {e}",
+            "invalid profile specification `{}`: {error}",
             profile_path.display()
         )
     })?;
 
     let opt_in_manifest = match tcb_opt_in {
-        Some(opt_in_path) => TcbOptInManifest::from_toml_file(opt_in_path).map_err(|e| {
+        Some(opt_in_path) => TcbOptInManifest::from_toml_file(opt_in_path).map_err(|error| {
             format!(
-                "invalid TCB opt-in manifest `{}`: {e}",
+                "invalid TCB opt-in manifest `{}`: {error}",
                 opt_in_path.display()
             )
         })?,
@@ -1547,7 +1593,7 @@ pub fn run_build_profile(
     };
 
     let report = assemble_profile_bundle(&profile_spec, &opt_in_manifest, output_dir, &options)
-        .map_err(|e| format!("profile assembly failed: {e}"))?;
+        .map_err(|error| format!("profile assembly failed: {error}"))?;
 
     let (signed, signer_public_key_hex, signature_hex) = match report.attestation.signature {
         Some(ref sig) => (

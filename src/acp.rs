@@ -72,7 +72,11 @@ impl AcpSteeringState {
         let idx = self
             .queue
             .enqueue(QueueKind::Steering, digest)
-            .map_err(|e| AcpError::Io(format!("steering queue enqueue failed: {e:?}")))?;
+            .map_err(|error| AcpError::Io(format!("steering queue enqueue failed: {error:?}")))?;
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "SteeringQueue::enqueue returns the index of the item it just pushed"
+        )]
         let item_id = self.queue.items()[idx].id.0;
         self.payloads.insert(item_id, text);
         Ok(item_id)
@@ -91,9 +95,9 @@ impl AcpSteeringState {
             match self.queue.reclaim_next_restored() {
                 Ok(idx) => Some(idx),
                 Err(KernelError::InvalidStateTransition) => None,
-                Err(e) => {
+                Err(error) => {
                     return Err(AcpError::Io(format!(
-                        "steering queue reclaim_next_restored failed: {e:?}"
+                        "steering queue reclaim_next_restored failed: {error:?}"
                     )));
                 }
             }
@@ -101,9 +105,9 @@ impl AcpSteeringState {
             match self.queue.claim_next_queued() {
                 Ok(idx) => Some(idx),
                 Err(KernelError::InvalidStateTransition) => None,
-                Err(e) => {
+                Err(error) => {
                     return Err(AcpError::Io(format!(
-                        "steering queue claim_next_queued failed: {e:?}"
+                        "steering queue claim_next_queued failed: {error:?}"
                     )));
                 }
             }
@@ -113,9 +117,13 @@ impl AcpSteeringState {
             return Ok(None);
         };
 
-        self.queue
-            .submit_active(None)
-            .map_err(|e| AcpError::Io(format!("steering queue submit_active failed: {e:?}")))?;
+        self.queue.submit_active(None).map_err(|error| {
+            AcpError::Io(format!("steering queue submit_active failed: {error:?}"))
+        })?;
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "idx was just returned by the queue's claim, which only yields in-range indices"
+        )]
         let item_id = self.queue.items()[idx].id.0;
         let text = self.payloads.get(&item_id).cloned().unwrap_or_default();
         Ok(Some((item_id, text)))
@@ -132,6 +140,10 @@ impl AcpSteeringState {
     /// payload in `payloads` and activating `fifo_frozen` so later items cannot leapfrog.
     fn reject_and_restore(&mut self) {
         if self.queue.reject_active().is_ok() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "follows a successful reject; a refusal leaves the item active, which the next claim reports"
+            )]
             let _ = self.queue.restore_active();
         }
     }
@@ -174,7 +186,7 @@ impl Drop for CancelSlotGuard {
             .meta
             .cancel_slot
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot = None;
     }
 }
@@ -198,7 +210,11 @@ impl ActiveSteeringGuard {
 
     fn accept(mut self) {
         if let Some(id) = self.item_id {
-            let mut st = self.meta.steering.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self
+                .meta
+                .steering
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.mark_accepted_and_recorded(id);
         }
         self.resolved = true;
@@ -206,7 +222,11 @@ impl ActiveSteeringGuard {
 
     fn restore(mut self) {
         if self.item_id.is_some() {
-            let mut st = self.meta.steering.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self
+                .meta
+                .steering
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.reject_and_restore();
         }
         self.resolved = true;
@@ -216,7 +236,11 @@ impl ActiveSteeringGuard {
 impl Drop for ActiveSteeringGuard {
     fn drop(&mut self) {
         if !self.resolved && self.item_id.is_some() {
-            let mut st = self.meta.steering.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self
+                .meta
+                .steering
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.reject_and_restore();
         }
     }
@@ -271,7 +295,7 @@ impl LiveAcpBackend {
             .meta
             .cancelled_runs
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         log.iter()
             .map(|(rid, _tid, reason)| (*rid, reason.clone()))
             .collect()
@@ -286,7 +310,7 @@ impl LiveAcpBackend {
             .meta
             .cancelled_runs
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         cancelled
     }
@@ -311,14 +335,22 @@ impl LiveAcpBackend {
                     .meta
                     .cancel_slot
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(tx) = slot.as_ref() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "a closed receiver means the turn already finished"
+                    )]
                     let _ = tx.send(true);
                 }
             }
             if let Ok(mut stack) =
                 tokio::time::timeout(SESSION_TEARDOWN_TIMEOUT, session.stack.lock()).await
             {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort teardown at EOF; the remaining sessions must still be torn down"
+                )]
                 let _ = stack.shutdown_gracefully().await;
             }
         }
@@ -387,7 +419,7 @@ impl AcpSessionBackend for LiveAcpBackend {
             .cwd
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|value| !value.is_empty())
         {
             launch_opts.workspace = PathBuf::from(cwd);
         }
@@ -396,7 +428,7 @@ impl AcpSessionBackend for LiveAcpBackend {
             .model
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|value| !value.is_empty())
         {
             let explicit_provider = launch_opts
                 .provider_override
@@ -404,13 +436,13 @@ impl AcpSessionBackend for LiveAcpBackend {
                 .and_then(ProviderKind::parse);
             let (kind, model_id, effort) =
                 parse_model_target_for_provider(model, explicit_provider);
-            if let Some(k) = kind {
-                launch_opts.provider_override = Some(k.as_str().to_owned());
+            if let Some(provider) = kind {
+                launch_opts.provider_override = Some(provider.as_str().to_owned());
             }
-            if !model_id.is_empty() {
-                launch_opts.model_override = Some(model_id);
-            } else {
+            if model_id.is_empty() {
                 launch_opts.model_override = Some(model.to_owned());
+            } else {
+                launch_opts.model_override = Some(model_id);
             }
             if let Some(eff) = effort {
                 launch_opts.thinking_effort_override = Some(eff);
@@ -446,8 +478,7 @@ impl AcpSessionBackend for LiveAcpBackend {
             let current_branch = existing.meta.branch_id.load(Ordering::Acquire);
             let branch_matches = params
                 .branch_id
-                .map(|b| b == current_branch)
-                .unwrap_or(true);
+                .is_none_or(|branch| branch == current_branch);
             if branch_matches {
                 return Ok(LoadSessionResult {
                     session_id: existing.meta.session_id.clone(),
@@ -468,7 +499,7 @@ impl AcpSessionBackend for LiveAcpBackend {
             .cwd
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|value| !value.is_empty())
         {
             launch_opts.workspace = PathBuf::from(cwd);
         }
@@ -511,13 +542,14 @@ impl AcpSessionBackend for LiveAcpBackend {
                 if !db_path.is_file() {
                     return Err(AcpError::SessionNotFound(params.session_id));
                 }
-                let store = SqliteSessionStore::open(&db_path)
-                    .map_err(|e| AcpError::Io(format!("failed opening sessions.sqlite: {e}")))?;
+                let store = SqliteSessionStore::open(&db_path).map_err(|error| {
+                    AcpError::Io(format!("failed opening sessions.sqlite: {error}"))
+                })?;
                 let header = store
                     .load_header(SessionId::new(numeric_id))
                     .await
-                    .map_err(|e| {
-                        AcpError::Io(format!("failed loading parent session header: {e}"))
+                    .map_err(|error| {
+                        AcpError::Io(format!("failed loading parent session header: {error}"))
                     })?
                     .ok_or_else(|| AcpError::SessionNotFound(params.session_id.clone()))?;
                 (
@@ -528,17 +560,16 @@ impl AcpSessionBackend for LiveAcpBackend {
                 )
             };
 
-        let from_branch = params
-            .from_branch_id
-            .map(BranchId::new)
-            .unwrap_or(default_branch);
+        let from_branch = params.from_branch_id.map_or(default_branch, BranchId::new);
 
         // `H22`: Execute real durable SQLite WAL `SqliteSessionStore::fork_session` copying
         // parent transcript, scoped blobs, and adopted receipts into a fresh child session.
         let new_sid = {
             let _fork_guard = self.fork_lock.lock().await;
             let store = SqliteSessionStore::open(fork_opts.data_dir.join("sessions.sqlite"))
-                .map_err(|e| AcpError::Io(format!("failed opening sessions.sqlite: {e}")))?;
+                .map_err(|error| {
+                    AcpError::Io(format!("failed opening sessions.sqlite: {error}"))
+                })?;
             let candidate_sid = allocate_next_session_id(&store).map_err(AcpError::Io)?;
             store
                 .fork_session(
@@ -569,13 +600,13 @@ impl AcpSessionBackend for LiveAcpBackend {
             .await?;
         let branch_id = forked.meta.branch_id.load(Ordering::Acquire);
         let lease_epoch = forked.meta.lease_epoch.load(Ordering::Acquire);
-        let new_id = forked.meta.session_id.clone();
+        let child_id = forked.meta.session_id.clone();
         let parent_id = forked.parent_session_id.clone().unwrap_or(parent_canonical);
 
-        self.sessions.lock().await.insert(new_id.clone(), forked);
+        self.sessions.lock().await.insert(child_id.clone(), forked);
 
         Ok(ForkSessionResult {
-            session_id: new_id,
+            session_id: child_id,
             parent_session_id: parent_id,
             branch_id,
             lease_epoch,
@@ -602,7 +633,7 @@ impl AcpSessionBackend for LiveAcpBackend {
                 .meta
                 .steering
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.claim_and_submit_next()?
         };
         let steering_guard = ActiveSteeringGuard::new(
@@ -626,7 +657,7 @@ impl AcpSessionBackend for LiveAcpBackend {
                 .meta
                 .cancel_slot
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = Some(cancel_tx);
         }
         let _cancel_guard = CancelSlotGuard {
@@ -815,7 +846,6 @@ impl AcpSessionBackend for LiveAcpBackend {
                             }
                             Err(broadcast::error::RecvError::Lagged(_)) => {
                                 lagged = true;
-                                continue;
                             }
                             Err(broadcast::error::RecvError::Closed) => break,
                         }
@@ -840,7 +870,6 @@ impl AcpSessionBackend for LiveAcpBackend {
                                 }
                                 Err(broadcast::error::TryRecvError::Lagged(_)) => {
                                     lagged = true;
-                                    continue;
                                 }
                                 Err(
                                     broadcast::error::TryRecvError::Empty
@@ -876,6 +905,10 @@ impl AcpSessionBackend for LiveAcpBackend {
         );
         drop(_cancel_guard);
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a closed receiver means the forwarder already exited"
+        )]
         let _ = done_tx.send(());
         let fwd_report = match forwarder.await {
             Ok(report) => report,
@@ -909,6 +942,10 @@ impl AcpSessionBackend for LiveAcpBackend {
                     && (saw_len == 0 || (fwd_report.lagged && saw_len < clean_final.len()));
                 if needs_reconcile {
                     if fwd_report.lagged && saw_len > 0 {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "a closed receiver means the client is gone"
+                        )]
                         let _ = event_tx
                             .send(EngineEvent::Warning {
                                 code: "STREAM_LAGGED".to_owned(),
@@ -917,6 +954,10 @@ impl AcpSessionBackend for LiveAcpBackend {
                             })
                             .await;
                     }
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "a closed receiver means the client is gone"
+                    )]
                     let _ = event_tx
                         .send(EngineEvent::AssistantTextDelta {
                             session_id: sid,
@@ -935,6 +976,10 @@ impl AcpSessionBackend for LiveAcpBackend {
                             turn_id: summary.turn_id,
                             finish_reason: summary.finish_reason,
                         });
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "a closed receiver means the client is gone"
+                )]
                 let _ = event_tx.send(terminal_ev).await;
 
                 Ok(PromptResult {
@@ -947,17 +992,21 @@ impl AcpSessionBackend for LiveAcpBackend {
                 // `H20`: Turn cancelled before acceptance -> restore steering item in FIFO order!
                 steering_guard.restore();
 
-                let run_id = fwd_report
-                    .observed_run_id
-                    .map(RunId::as_u64)
-                    .unwrap_or_else(|| session.meta.last_run_id.load(Ordering::Acquire).max(1));
-                let turn_id = fwd_report
-                    .observed_turn_id
-                    .map(TurnId::as_u64)
-                    .unwrap_or_else(|| session.meta.last_turn_id.load(Ordering::Acquire).max(1));
+                let run_id = fwd_report.observed_run_id.map_or_else(
+                    || session.meta.last_run_id.load(Ordering::Acquire).max(1),
+                    RunId::as_u64,
+                );
+                let turn_id = fwd_report.observed_turn_id.map_or_else(
+                    || session.meta.last_turn_id.load(Ordering::Acquire).max(1),
+                    TurnId::as_u64,
+                );
                 session.meta.last_run_id.store(run_id, Ordering::Release);
                 session.meta.last_turn_id.store(turn_id, Ordering::Release);
 
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "a closed receiver means the client is gone"
+                )]
                 let _ = event_tx
                     .send(EngineEvent::TurnCompleted {
                         session_id: sid,
@@ -986,6 +1035,10 @@ impl AcpSessionBackend for LiveAcpBackend {
                 });
 
                 if !fwd_report.saw_turn_failed {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "a closed receiver means the client is gone"
+                    )]
                     let _ = event_tx
                         .send(EngineEvent::TurnFailed {
                             session_id: sid,
@@ -1008,17 +1061,17 @@ impl AcpSessionBackend for LiveAcpBackend {
                 .meta
                 .steering
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _ = st.enqueue(params.text)?;
         }
         let active_run = *session
             .meta
             .active_run_tracker
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let run_id = params
             .run_id
-            .or_else(|| active_run.map(|h| h.run_id.as_u64()))
+            .or_else(|| active_run.map(|handle| handle.run_id.as_u64()))
             .unwrap_or_else(|| session.meta.last_run_id.load(Ordering::Acquire).max(1));
 
         Ok(SteeringResult {
@@ -1034,7 +1087,7 @@ impl AcpSessionBackend for LiveAcpBackend {
             .meta
             .active_run_tracker
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         // `H19`: Validate against the coordinator's real active `(run_id, turn_id)`.
         // If no matching active run exists, return `cancelled: false`.
@@ -1058,7 +1111,7 @@ impl AcpSessionBackend for LiveAcpBackend {
                 .meta
                 .cancel_slot
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             slot.clone()
         };
 
@@ -1078,6 +1131,10 @@ impl AcpSessionBackend for LiveAcpBackend {
             });
         }
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a closed receiver means the turn already finished"
+        )]
         let _ = tx.send(true);
         let (recorded_run, recorded_turn) = match matched_active {
             Some(active) => (active.run_id.as_u64(), active.turn_id.as_u64()),
@@ -1090,7 +1147,7 @@ impl AcpSessionBackend for LiveAcpBackend {
             .meta
             .cancelled_runs
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((recorded_run, recorded_turn, params.reason));
 
         Ok(CancelResult {
@@ -1112,7 +1169,7 @@ pub async fn run_acp_stdio_server(cfg: OmsNextConfig, opts: RuntimeLaunchOptions
     let serve_res = server.serve(reader, writer).await;
     backend.shutdown_all().await;
 
-    serve_res.map_err(|e| format!("ACP server error: {e}"))
+    serve_res.map_err(|error| format!("ACP server error: {error}"))
 }
 
 fn make_approval_channel(auto_approve: bool) -> Arc<dyn TrustedApprovalChannel> {
@@ -1262,7 +1319,7 @@ fn scrub_engine_event(redactor: &StreamingLiteralRedactor, event: EngineEvent) -
                     prompt: scrub_with_redactor(redactor, &prompt),
                     options: options
                         .into_iter()
-                        .map(|o| scrub_with_redactor(redactor, &o))
+                        .map(|option| scrub_with_redactor(redactor, &option))
                         .collect(),
                 },
                 HostUiRequest::PromptInput {
@@ -1272,7 +1329,7 @@ fn scrub_engine_event(redactor: &StreamingLiteralRedactor, event: EngineEvent) -
                 } => HostUiRequest::PromptInput {
                     request_id,
                     prompt: scrub_with_redactor(redactor, &prompt),
-                    placeholder: placeholder.map(|p| scrub_with_redactor(redactor, &p)),
+                    placeholder: placeholder.map(|text| scrub_with_redactor(redactor, &text)),
                 },
                 HostUiRequest::Notify {
                     request_id,

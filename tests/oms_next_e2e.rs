@@ -2,6 +2,7 @@
 //! custom picked module subsets, and full feature builds.
 
 #![forbid(unsafe_code)]
+#![allow(clippy::let_underscore_must_use, reason = "test code")]
 
 use std::{
     fs,
@@ -463,7 +464,7 @@ fn cli_beads_dag_lifecycle_add_dep_ready_claim_close() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|b| b["id"].as_str().unwrap())
+        .map(|bead| bead["id"].as_str().unwrap())
         .collect();
     assert_eq!(ready_ids, vec![id_a.as_str()]);
 
@@ -514,7 +515,7 @@ fn cli_beads_dag_lifecycle_add_dep_ready_claim_close() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|b| b["id"].as_str().unwrap())
+        .map(|bead| bead["id"].as_str().unwrap())
         .collect();
     assert_eq!(ready_ids_after, vec![id_b.as_str()]);
 
@@ -1012,9 +1013,9 @@ async fn cli_run_bedrock_executes_dynamic_aws_profile_sigv4_with_guardrail_again
         let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
         let mut content_len = 0usize;
         for line in head.split("\r\n") {
-            if let Some((k, v)) = line.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("content-length") {
-                    content_len = v.trim().parse().unwrap_or(0);
+            if let Some((name, value)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = value.trim().parse().unwrap_or(0);
                 }
             }
         }

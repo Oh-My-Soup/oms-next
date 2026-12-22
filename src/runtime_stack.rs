@@ -71,6 +71,10 @@ impl Default for SessionLaunchMode {
 
 /// Options controlling how [`build_runtime_stack`] constructs or resumes a durable session.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "public options struct; each bool is an independent launch flag that callers set by name"
+)]
 pub struct RuntimeLaunchOptions {
     pub workspace: PathBuf,
     pub data_dir: PathBuf,
@@ -164,13 +168,13 @@ pub fn resolve_observer_ws_url(cfg: &OmsNextConfig) -> Option<String> {
     cfg.observer_ws_url
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned)
         .or_else(|| {
             std::env::var("OMS_OBSERVER_WS_URL")
                 .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
         })
 }
 
@@ -227,7 +231,7 @@ pub fn allocate_next_session_id(store: &SqliteSessionStore) -> OmsResult<Session
     loop {
         let page = store
             .list_sessions(PAGE_SIZE, offset)
-            .map_err(|e| format!("failed listing sessions to allocate ID: {e}"))?;
+            .map_err(|error| format!("failed listing sessions to allocate ID: {error}"))?;
         let page_len = page.len();
         if let Some(last) = page.last() {
             max_id = max_id.max(last.session_id.as_u64());
@@ -250,7 +254,11 @@ fn format_scope_label(scope: &ExecutionContextScope) -> String {
         ExecutionContextScope::Project {
             project_fingerprint,
             label,
-        } => match label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        } => match label
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
             Some(lbl) => format!("project:{lbl}"),
             None => format!("project:{}", project_fingerprint.as_hex()),
         },
@@ -331,7 +339,7 @@ impl ContributionBlobLoader for CompositeContributionBlobLoader {
 pub fn build_cli_redactor(secret: &str) -> OmsResult<StreamingLiteralRedactor> {
     if secret.is_empty() {
         return StreamingLiteralRedactor::with_default_limit(Vec::new())
-            .map_err(|e| format!("failed to construct empty streaming redactor: {e}"));
+            .map_err(|error| format!("failed to construct empty streaming redactor: {error}"));
     }
     let max_pattern_bytes = secret.len().max(DEFAULT_MAX_PATTERN_BYTES);
     StreamingLiteralRedactor::new(
@@ -342,7 +350,7 @@ pub fn build_cli_redactor(secret: &str) -> OmsResult<StreamingLiteralRedactor> {
         )],
         max_pattern_bytes,
     )
-    .map_err(|e| format!("failed to build streaming secret redactor: {e}"))
+    .map_err(|error| format!("failed to build streaming secret redactor: {error}"))
 }
 
 /// Scrub `text` through `redactor`, replacing any registered secret literals with `[REDACTED]`.
@@ -373,30 +381,30 @@ pub async fn build_runtime_stack(
     let (context_scope, expose_workspace_root) =
         config::resolve_workspace_policy(&opts.workspace, &opts.data_dir, opts.explicit_data_dir)?;
 
-    fs::create_dir_all(&opts.data_dir).map_err(|e| {
+    fs::create_dir_all(&opts.data_dir).map_err(|error| {
         format!(
-            "failed to create OMS data directory `{}`: {e}",
+            "failed to create OMS data directory `{}`: {error}",
             opts.data_dir.display()
         )
     })?;
 
     // 2. Open durable SQLite WAL session store and context-bound host grant store.
     let session_store = SqliteSessionStore::open(opts.data_dir.join("sessions.sqlite"))
-        .map_err(|e| format!("failed to open sessions.sqlite: {e}"))?;
+        .map_err(|error| format!("failed to open sessions.sqlite: {error}"))?;
     let grant_store = HostGrantStore::open(opts.data_dir.join("grants.sqlite"))
-        .map_err(|e| format!("failed to open grants.sqlite: {e}"))?;
+        .map_err(|error| format!("failed to open grants.sqlite: {error}"))?;
     if expose_workspace_root {
         grant_store
             .assert_outside_project(&opts.workspace)
-            .map_err(|e| format!("unsafe grant store inside workspace: {e}"))?;
+            .map_err(|error| format!("unsafe grant store inside workspace: {error}"))?;
     }
 
     let policy_epoch = grant_store
         .current_policy_epoch()
-        .map_err(|e| format!("failed reading current policy_epoch: {e}"))?;
+        .map_err(|error| format!("failed reading current policy_epoch: {error}"))?;
     let capability_epoch = grant_store
         .current_capability_epoch()
-        .map_err(|e| format!("failed reading current capability_epoch: {e}"))?;
+        .map_err(|error| format!("failed reading current capability_epoch: {error}"))?;
     let epochs = LiveEpochFence::new(LiveEpochs::new(
         LeaseEpoch::initial(),
         policy_epoch,
@@ -404,14 +412,14 @@ pub async fn build_runtime_stack(
     ));
 
     // 3. Configure confined filesystem capability broker (`"workspace"` handle).
-    let ws_handle =
-        ResourceHandleId::new("workspace").map_err(|e| format!("invalid workspace handle: {e}"))?;
+    let ws_handle = ResourceHandleId::new("workspace")
+        .map_err(|error| format!("invalid workspace handle: {error}"))?;
     let fs_broker = Arc::new(ConfinedFsCapBroker::new(epochs.clone()));
     if expose_workspace_root {
         let workspace_root = BrokeredRoot::open_default(ws_handle.clone(), &opts.workspace)
-            .map_err(|e| {
+            .map_err(|error| {
                 format!(
-                    "failed opening confined workspace root `{}`: {e}",
+                    "failed opening confined workspace root `{}`: {error}",
                     opts.workspace.display()
                 )
             })?;
@@ -419,41 +427,28 @@ pub async fn build_runtime_stack(
     }
 
     // 4. Allocate or resume durable `(session_id, branch_id)` (`H21`).
-    let (session_id, branch_id, should_recover) = match opts.session_id {
-        Some(explicit_id) => {
-            let sid = SessionId::new(explicit_id);
-            let existing_header = session_store
-                .load_header(sid)
-                .await
-                .map_err(|e| format!("failed checking session {explicit_id}: {e}"))?;
-            match existing_header {
-                Some(header) => {
-                    let bid = opts
-                        .branch_id
-                        .map(BranchId::new)
-                        .unwrap_or(header.active_branch_id);
-                    (sid, bid, true)
-                }
-                None => {
-                    if opts.require_existing_session {
-                        return Err(format!("session not found: {explicit_id}"));
-                    }
-                    let bid = opts
-                        .branch_id
-                        .map(BranchId::new)
-                        .unwrap_or_else(BranchId::initial);
-                    (sid, bid, false)
-                }
-            }
-        }
-        None => {
-            let sid = allocate_next_session_id(&session_store)?;
+    let (session_id, branch_id, should_recover) = if let Some(explicit_id) = opts.session_id {
+        let sid = SessionId::new(explicit_id);
+        let existing_header = session_store
+            .load_header(sid)
+            .await
+            .map_err(|error| format!("failed checking session {explicit_id}: {error}"))?;
+        if let Some(header) = existing_header {
             let bid = opts
                 .branch_id
-                .map(BranchId::new)
-                .unwrap_or_else(BranchId::initial);
+                .map_or(header.active_branch_id, BranchId::new);
+            (sid, bid, true)
+        } else {
+            if opts.require_existing_session {
+                return Err(format!("session not found: {explicit_id}"));
+            }
+            let bid = opts.branch_id.map_or_else(BranchId::initial, BranchId::new);
             (sid, bid, false)
         }
+    } else {
+        let sid = allocate_next_session_id(&session_store)?;
+        let bid = opts.branch_id.map_or_else(BranchId::initial, BranchId::new);
+        (sid, bid, false)
     };
 
     // 5. Resolve & construct active Slot 1 provider behind scoped credential broker.
@@ -485,9 +480,8 @@ pub async fn build_runtime_stack(
         .goal_override
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|goal| format!("\nActive session goal: {goal}"))
-        .unwrap_or_default();
+        .filter(|text| !text.is_empty())
+        .map_or_default(|goal| format!("\nActive session goal: {goal}"));
     let system_instructions = if expose_workspace_root {
         format!(
             "You are OMS v2 (oms-next), a formally verified modular Rust coding assistant. Authorized workspace filesystem root_handle is \"{}\"; pass root_handle: \"{}\" when invoking filesystem tools such as read_file or list_dir.{mode_clause}{goal_clause}",
@@ -520,7 +514,7 @@ pub async fn build_runtime_stack(
         session_id.as_u64(),
         branch_id.as_u64()
     ))
-    .map_err(|e| format!("invalid authorization domain: {e}"))?;
+    .map_err(|error| format!("invalid authorization domain: {error}"))?;
 
     let store_mgr = StoreManager::new(opts.data_dir.clone(), grant_store);
     let mut assembled = tools::assemble_tools(
@@ -599,7 +593,7 @@ pub async fn build_runtime_stack(
                         oms_memory_mnemopi::MnemopiMemorySystem::open(
                             opts.data_dir.join("mnemopi.sqlite"),
                         )
-                        .map_err(|e| format!("failed opening mnemopi.sqlite: {e}"))?,
+                        .map_err(|error| format!("failed opening mnemopi.sqlite: {error}"))?,
                     );
                     let mnemopi_loader: Arc<dyn ContributionBlobLoader> =
                         Arc::new(MnemopiContributionBlobLoader {
@@ -611,8 +605,9 @@ pub async fn build_runtime_stack(
                 #[cfg(not(feature = "memory-mnemopi"))]
                 {
                     let local_mem = Arc::new(
-                        LocalMemorySystem::open(opts.data_dir.join("memory.sqlite"))
-                            .map_err(|e| format!("failed opening fallback memory.sqlite: {e}"))?,
+                        LocalMemorySystem::open(opts.data_dir.join("memory.sqlite")).map_err(
+                            |error| format!("failed opening fallback memory.sqlite: {error}"),
+                        )?,
                     );
                     let local_loader: Arc<dyn ContributionBlobLoader> = Arc::clone(&local_mem) as _;
                     builder =
@@ -627,7 +622,7 @@ pub async fn build_runtime_stack(
             MemoryBackendChoice::Local => {
                 let local_mem = Arc::new(
                     LocalMemorySystem::open(opts.data_dir.join("memory.sqlite"))
-                        .map_err(|e| format!("failed opening memory.sqlite: {e}"))?,
+                        .map_err(|error| format!("failed opening memory.sqlite: {error}"))?,
                 );
                 let local_loader: Arc<dyn ContributionBlobLoader> = Arc::clone(&local_mem) as _;
                 builder = builder.with_memory(local_mem as Arc<dyn oms_sdk::MemorySystem>, None);
@@ -717,12 +712,12 @@ pub async fn build_runtime_stack(
             ExecutionModeChoice::Explore => AgentMode::Prewalk,
         };
         let mw_module_id = ModuleId::new("oms/middleware-core")
-            .map_err(|e| format!("invalid middleware module_id: {e}"))?;
+            .map_err(|error| format!("invalid middleware module_id: {error}"))?;
         let mw_identity = ModuleIdentity {
             store_trust_root_id: StoreTrustRootId::new("local-builtin")
-                .map_err(|e| format!("invalid middleware trust root: {e}"))?,
+                .map_err(|error| format!("invalid middleware trust root: {error}"))?,
             publisher_id: PublisherId::new("oms-dev")
-                .map_err(|e| format!("invalid middleware publisher: {e}"))?,
+                .map_err(|error| format!("invalid middleware publisher: {error}"))?,
             module_id: mw_module_id.clone(),
             version: semver::Version::new(0, 1, 0),
             target_triple: oms_store::current_target_triple(),
@@ -762,6 +757,10 @@ pub async fn build_runtime_stack(
                 if let Some(obs) = observer_handle.take() {
                     obs.shutdown(std::time::Duration::from_secs(2)).await;
                 }
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort cleanup; the session error below is the one to report"
+                )]
                 let _ = assembled.host.shutdown_all().await;
                 return Err(format!(
                     "failed to recover session {}: {}",
@@ -778,6 +777,10 @@ pub async fn build_runtime_stack(
                 if let Some(obs) = observer_handle.take() {
                     obs.shutdown(std::time::Duration::from_secs(2)).await;
                 }
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort cleanup; the session error below is the one to report"
+                )]
                 let _ = assembled.host.shutdown_all().await;
                 return Err(format!(
                     "failed to create session {}: {}",
@@ -817,7 +820,7 @@ pub fn query_memory_status_and_recall(
     limit: usize,
 ) -> OmsResult<MemoryInspectionReport> {
     let bounded_limit = limit.clamp(1, 100);
-    let trimmed_query = query.map(str::trim).filter(|s| !s.is_empty());
+    let trimmed_query = query.map(str::trim).filter(|text| !text.is_empty());
     let scope_label = format_scope_label(scope);
 
     match choice {
@@ -854,7 +857,7 @@ pub fn query_memory_status_and_recall(
                 }
 
                 let mem = oms_memory_mnemopi::MnemopiMemorySystem::open(&db_path)
-                    .map_err(|e| format!("failed opening `{}`: {e}", db_path.display()))?;
+                    .map_err(|error| format!("failed opening `{}`: {error}", db_path.display()))?;
                 let fts_total =
                     u64::try_from(mem.fts_total_count().unwrap_or(0)).unwrap_or(u64::MAX);
                 let counts = mem.scope_counts(scope).unwrap_or_default();
@@ -867,24 +870,24 @@ pub fn query_memory_status_and_recall(
                 )
                 .unwrap_or(u64::MAX);
 
-                let hits: Vec<serde_json::Value> = if let Some(q) = trimmed_query {
+                let hits: Vec<serde_json::Value> = if let Some(recall_query) = trimmed_query {
                     let opts = oms_memory_mnemopi::RecallOptions {
                         top_k: bounded_limit,
                         ..oms_memory_mnemopi::RecallOptions::default()
                     };
                     let recall_hits = mem
-                        .recall(scope, q, &opts)
-                        .map_err(|e| format!("mnemopi recall failed: {e}"))?;
+                        .recall(scope, recall_query, &opts)
+                        .map_err(|error| format!("mnemopi recall failed: {error}"))?;
                     recall_hits
                         .into_iter()
-                        .map(|h| {
+                        .map(|hit| {
                             json!({
-                                "id": h.episode.id,
-                                "scope_key": h.episode.scope_key,
-                                "score": h.score,
-                                "content": h.episode.content,
-                                "tier": h.episode.tier,
-                                "belief_status": h.belief_status,
+                                "id": hit.episode.id,
+                                "scope_key": hit.episode.scope_key,
+                                "score": hit.score,
+                                "content": hit.episode.content,
+                                "tier": hit.episode.tier,
+                                "belief_status": hit.belief_status,
                             })
                         })
                         .collect()
@@ -940,29 +943,29 @@ pub fn query_memory_status_and_recall(
             }
 
             let mem = LocalMemorySystem::open(&db_path)
-                .map_err(|e| format!("failed opening `{}`: {e}", db_path.display()))?;
+                .map_err(|error| format!("failed opening `{}`: {error}", db_path.display()))?;
             let notes = mem
                 .list_notes(scope)
-                .map_err(|e| format!("failed listing local memory notes: {e}"))?;
+                .map_err(|error| format!("failed listing local memory notes: {error}"))?;
             let total = u64::try_from(notes.len()).unwrap_or(u64::MAX);
 
-            let needle = trimmed_query.map(|q| q.to_ascii_lowercase());
+            let needle = trimmed_query.map(str::to_ascii_lowercase);
             let hits: Vec<serde_json::Value> = notes
                 .into_iter()
-                .filter(|n| match &needle {
-                    Some(q) => {
-                        n.key.to_ascii_lowercase().contains(q)
-                            || n.content.to_ascii_lowercase().contains(q)
+                .filter(|note| match &needle {
+                    Some(wanted) => {
+                        note.key.to_ascii_lowercase().contains(wanted)
+                            || note.content.to_ascii_lowercase().contains(wanted)
                     }
                     None => true,
                 })
                 .take(bounded_limit)
-                .map(|n| {
+                .map(|note| {
                     json!({
-                        "key": n.key,
-                        "content": n.content,
-                        "priority": n.priority,
-                        "updated_at_unix_ms": n.updated_at_unix_ms,
+                        "key": note.key,
+                        "content": note.content,
+                        "priority": note.priority,
+                        "updated_at_unix_ms": note.updated_at_unix_ms,
                     })
                 })
                 .collect();
@@ -1009,18 +1012,18 @@ pub fn inspect_beads_summary(workspace: &Path) -> OmsResult<BeadsSummaryReport> 
             });
         }
 
-        let repo = oms_tool_board::BeadsRepository::open(workspace).map_err(|e| {
+        let repo = oms_tool_board::BeadsRepository::open(workspace).map_err(|error| {
             format!(
-                "failed opening Beads repository in `{}`: {e}",
+                "failed opening Beads repository in `{}`: {error}",
                 workspace.display()
             )
         })?;
         let stats = repo
             .stats()
-            .map_err(|e| format!("failed computing Beads stats: {e}"))?;
+            .map_err(|error| format!("failed computing Beads stats: {error}"))?;
         let ready = repo
             .ready(10, 0)
-            .map_err(|e| format!("failed listing ready beads: {e}"))?;
+            .map_err(|error| format!("failed listing ready beads: {error}"))?;
         let ready_preview: Vec<serde_json::Value> = ready
             .into_iter()
             .filter_map(|issue| serde_json::to_value(issue).ok())
@@ -1065,6 +1068,8 @@ pub fn inspect_board_summary(data_dir: &Path) -> OmsResult<BoardSummaryReport> {
     let db_path_str = db_path.display().to_string();
     #[cfg(feature = "tool-board")]
     {
+        const PAGE_SIZE: usize = 200;
+
         if !db_path.is_file() {
             return Ok(BoardSummaryReport {
                 compiled: true,
@@ -1082,23 +1087,26 @@ pub fn inspect_board_summary(data_dir: &Path) -> OmsResult<BoardSummaryReport> {
             });
         }
 
-        let store = oms_tool_board::BoardStore::open_path(&db_path)
-            .map_err(|e| format!("failed opening Board store `{}`: {e}", db_path.display()))?;
+        let store = oms_tool_board::BoardStore::open_path(&db_path).map_err(|error| {
+            format!(
+                "failed opening Board store `{}`: {error}",
+                db_path.display()
+            )
+        })?;
         let turf = store
             .turf(None)
-            .map_err(|e| format!("failed reading Board governance turf state: {e}"))?;
+            .map_err(|error| format!("failed reading Board governance turf state: {error}"))?;
         let watermark_clock = turf.watermark;
-        let halted = turf.halts.iter().any(|h| h.active);
-        let active_dibs_count = turf.locks.iter().filter(|l| !l.stale).count();
+        let halted = turf.halts.iter().any(|halt| halt.active);
+        let active_dibs_count = turf.locks.iter().filter(|lock| !lock.stale).count();
 
-        const PAGE_SIZE: usize = 200;
         let mut thread_count = 0usize;
         let mut post_count = 0usize;
         let mut offset = 0usize;
         loop {
             let page = store
                 .threads(None, PAGE_SIZE, offset)
-                .map_err(|e| format!("failed listing Board threads: {e}"))?;
+                .map_err(|error| format!("failed listing Board threads: {error}"))?;
             let page_len = page.len();
             thread_count = thread_count.saturating_add(page_len);
             for thread in page {

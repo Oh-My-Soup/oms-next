@@ -288,8 +288,8 @@ pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
 pub fn compiled_module_features() -> Vec<&'static str> {
     all_module_entries()
         .into_iter()
-        .filter(|e| e.compiled)
-        .map(|e| e.feature)
+        .filter(|entry| entry.compiled)
+        .map(|entry| entry.feature)
         .collect()
 }
 
@@ -301,17 +301,17 @@ pub fn resolve_module_features(input: &str) -> OmsResult<Vec<&'static str>> {
     match norm.as_str() {
         "all-providers" => Ok(all_module_entries()
             .into_iter()
-            .filter(|e| e.slot == ModuleSlot::Provider)
-            .map(|e| e.feature)
+            .filter(|entry| entry.slot == ModuleSlot::Provider)
+            .map(|entry| entry.feature)
             .collect()),
         "all-tools" => Ok(all_module_entries()
             .into_iter()
-            .filter(|e| e.slot == ModuleSlot::Tool)
-            .map(|e| e.feature)
+            .filter(|entry| entry.slot == ModuleSlot::Tool)
+            .map(|entry| entry.feature)
             .collect()),
         "full" | "all" => Ok(all_module_entries()
             .into_iter()
-            .map(|e| e.feature)
+            .map(|entry| entry.feature)
             .collect()),
         "beads" => Ok(vec!["tool-board"]),
         "mcp-bridge" => Ok(vec!["tool-mcp-bridge"]),
@@ -339,14 +339,14 @@ pub fn resolve_module_features(input: &str) -> OmsResult<Vec<&'static str>> {
 pub fn normalize_feature_list(features: &[String]) -> Vec<String> {
     let valid: BTreeSet<&'static str> = all_module_entries()
         .into_iter()
-        .map(|e| e.feature)
+        .map(|entry| entry.feature)
         .collect();
     let mut set = BTreeSet::new();
     for raw in features {
         if let Ok(resolved) = resolve_module_features(raw) {
-            for f in resolved {
-                if valid.contains(f) {
-                    set.insert(f.to_owned());
+            for feature in resolved {
+                if valid.contains(feature) {
+                    set.insert(feature.to_owned());
                 }
             }
         }
@@ -357,9 +357,9 @@ pub fn normalize_feature_list(features: &[String]) -> Vec<String> {
 /// Locate the `oms-next` Cargo package source directory for `oms-next module apply`.
 pub fn detect_source_dir(cfg: &OmsNextConfig) -> Option<PathBuf> {
     if let Some(dir) = &cfg.source_dir {
-        let p = PathBuf::from(dir);
-        if p.join("Cargo.toml").is_file() {
-            return Some(p);
+        let path = PathBuf::from(dir);
+        if path.join("Cargo.toml").is_file() {
+            return Some(path);
         }
     }
     let compile_time = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -369,8 +369,7 @@ pub fn detect_source_dir(cfg: &OmsNextConfig) -> Option<PathBuf> {
     if let Ok(cwd) = std::env::current_dir() {
         if cwd.join("Cargo.toml").is_file()
             && std::fs::read_to_string(cwd.join("Cargo.toml"))
-                .map(|s| s.contains("name = \"oms-next\""))
-                .unwrap_or(false)
+                .is_ok_and(|manifest| manifest.contains("name = \"oms-next\""))
         {
             return Some(cwd);
         }
@@ -384,9 +383,13 @@ pub fn format_enable_hint(feature: &str, store_module_id: Option<&str>) -> Strin
         "Module `{feature}` is not enabled in this lean `oms-next` build.\n  Enable & rebuild with only your chosen modules:\n    oms-next module enable {feature} && oms-next module apply"
     );
     if let Some(store_id) = store_module_id {
-        msg.push_str(&format!(
-            "\n  Or load `{store_id}` dynamically from a signed store without recompiling:\n    oms-next store install {store_id} ..."
-        ));
+        msg.extend([
+            "\n  Or load `",
+            store_id,
+            "` dynamically from a signed store without recompiling:\n    oms-next store install ",
+            store_id,
+            " ...",
+        ]);
     }
     msg
 }

@@ -119,8 +119,10 @@ impl ExecutionModeChoice {
 /// Built-in tool pack preset or explicit tool list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum ToolPackPreset {
     /// Workspace files + Verus-verified Beads/Board + approval-gated shell.
+    #[default]
     Standard,
     /// Read-only files + Beads/Board (zero shell execution).
     Safe,
@@ -130,12 +132,6 @@ pub enum ToolPackPreset {
     None,
     /// Explicit comma-separated tool names (`files,board,lsp`).
     Custom(Vec<String>),
-}
-
-impl Default for ToolPackPreset {
-    fn default() -> Self {
-        Self::Standard
-    }
 }
 
 impl ToolPackPreset {
@@ -149,8 +145,8 @@ impl ToolPackPreset {
             _ => {
                 let items: Vec<String> = trimmed
                     .split(',')
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty())
+                    .map(|item| item.trim().to_ascii_lowercase())
+                    .filter(|item| !item.is_empty())
                     .collect();
                 if items.is_empty() {
                     Self::Standard
@@ -305,14 +301,15 @@ impl OmsNextConfig {
             return Ok(Self::default());
         }
         let raw = fs::read_to_string(path)
-            .map_err(|e| format!("failed reading config `{}`: {e}", path.display()))?;
-        toml::from_str(&raw).map_err(|e| format!("failed parsing config `{}`: {e}", path.display()))
+            .map_err(|error| format!("failed reading config `{}`: {error}", path.display()))?;
+        toml::from_str(&raw)
+            .map_err(|error| format!("failed parsing config `{}`: {error}", path.display()))
     }
 
     /// Atomically persist this configuration to `path` with mode `0o600`.
     pub fn save_to_path(&self, path: &Path) -> OmsResult<()> {
         let rendered = toml::to_string_pretty(self)
-            .map_err(|e| format!("failed serializing oms-next config: {e}"))?;
+            .map_err(|error| format!("failed serializing oms-next config: {error}"))?;
         let header = "# oms-next configuration (secret-free — API keys are read from environment variables or ~/.oms/agent/)\n\n";
         let full = format!("{header}{rendered}");
         write_file_atomic_mode(path, full.as_bytes(), 0o600)
@@ -341,8 +338,8 @@ pub fn default_config_path() -> Option<PathBuf> {
             return Some(PathBuf::from(trimmed).join("oms-next").join("config.toml"));
         }
     }
-    std::env::var_os("HOME").map(|h| {
-        PathBuf::from(h)
+    std::env::var_os("HOME").map(|home| {
+        PathBuf::from(home)
             .join(".config")
             .join("oms-next")
             .join("config.toml")
@@ -383,8 +380,7 @@ pub fn resolve_workspace_policy(
 
     let running_in_home = std::env::var_os("HOME")
         .map(PathBuf::from)
-        .map(|h| fs::canonicalize(&h).unwrap_or(h) == canonical_ws)
-        .unwrap_or(false);
+        .is_some_and(|home| fs::canonicalize(&home).unwrap_or(home) == canonical_ws);
 
     if explicit_data_dir && data_inside_ws {
         return Err(format!(
@@ -407,11 +403,15 @@ pub fn resolve_workspace_policy(
 }
 
 /// Atomically write `bytes` to `target` with exact Unix permission `mode`, refusing symlinks.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "best-effort temp file removal; the write or rename error is the one to report"
+)]
 pub fn write_file_atomic_mode(target: &Path, bytes: &[u8], mode: u32) -> OmsResult<()> {
     if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
+        fs::create_dir_all(parent).map_err(|error| {
             format!(
-                "failed creating parent directory `{}`: {e}",
+                "failed creating parent directory `{}`: {error}",
                 parent.display()
             )
         })?;
@@ -427,8 +427,7 @@ pub fn write_file_atomic_mode(target: &Path, bytes: &[u8], mode: u32) -> OmsResu
 
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |elapsed| elapsed.as_nanos());
     let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
@@ -441,23 +440,28 @@ pub fn write_file_atomic_mode(target: &Path, bytes: &[u8], mode: u32) -> OmsResu
         .create_new(true)
         .mode(mode)
         .open(&tmp_path)
-        .map_err(|e| format!("failed creating temp file `{}`: {e}", tmp_path.display()))?;
+        .map_err(|error| {
+            format!(
+                "failed creating temp file `{}`: {error}",
+                tmp_path.display()
+            )
+        })?;
     if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!("failed writing `{}`: {err}", tmp_path.display()));
     }
     drop(file);
 
-    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode)).map_err(|e| {
+    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode)).map_err(|error| {
         format!(
-            "failed setting permissions on `{}`: {e}",
+            "failed setting permissions on `{}`: {error}",
             tmp_path.display()
         )
     })?;
-    fs::rename(&tmp_path, target).map_err(|e| {
+    fs::rename(&tmp_path, target).map_err(|error| {
         let _ = fs::remove_file(&tmp_path);
         format!(
-            "failed renaming `{}` -> `{}`: {e}",
+            "failed renaming `{}` -> `{}`: {error}",
             tmp_path.display(),
             target.display()
         )
@@ -473,10 +477,10 @@ pub async fn detect_git_status(workspace: &Path) -> (Option<String>, bool) {
         .output()
         .await
         .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty() && s != "HEAD");
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty() && name != "HEAD");
 
     let dirty = if branch.is_some() {
         tokio::process::Command::new("git")
@@ -485,9 +489,8 @@ pub async fn detect_git_status(workspace: &Path) -> (Option<String>, bool) {
             .output()
             .await
             .ok()
-            .filter(|o| o.status.success())
-            .map(|o| !o.stdout.is_empty())
-            .unwrap_or(false)
+            .filter(|output| output.status.success())
+            .is_some_and(|output| !output.stdout.is_empty())
     } else {
         false
     };

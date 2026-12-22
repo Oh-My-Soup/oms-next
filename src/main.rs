@@ -2,6 +2,7 @@
 //! OMS v2 Rust coding agent.
 
 #![forbid(unsafe_code)]
+#![expect(clippy::print_stderr, reason = "command line output")]
 
 use std::{
     path::{Path, PathBuf},
@@ -101,7 +102,13 @@ enum Commands {
 }
 
 #[derive(Debug, Clone, Args, Default)]
-#[cfg_attr(not(feature = "frontend-tui"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "frontend-tui"),
+    allow(
+        dead_code,
+        reason = "the options are read only when the terminal UI is compiled in"
+    )
+)]
 struct TuiArgs {
     /// Workspace root directory (defaults to current working directory).
     #[arg(long)]
@@ -389,7 +396,13 @@ enum BeadsSubcommands {
 }
 
 #[derive(Debug, Args)]
-#[cfg_attr(not(feature = "frontend-acp"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "frontend-acp"),
+    allow(
+        dead_code,
+        reason = "the options are read only when the ACP server is compiled in"
+    )
+)]
 struct AcpArgs {
     /// Workspace root directory (defaults to current working directory).
     #[arg(long)]
@@ -511,6 +524,7 @@ enum SessionCommands {
         #[arg(long, default_value_t = 100)]
         limit: usize,
         /// Pagination offset into sessions ordered by session_id ASC.
+        #[expect(clippy::doc_markdown, reason = "clap prints this comment as help text")]
         #[arg(long, default_value_t = 0)]
         offset: usize,
     },
@@ -617,19 +631,19 @@ fn default_workspace() -> PathBuf {
 }
 
 fn default_actor(explicit: Option<String>) -> String {
-    if let Some(a) = explicit.filter(|s| !s.trim().is_empty()) {
-        return a;
+    if let Some(actor) = explicit.filter(|name| !name.trim().is_empty()) {
+        return actor;
     }
     std::env::var("USER")
         .ok()
-        .filter(|s| !s.trim().is_empty())
+        .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| "cli".to_owned())
 }
 
 fn parse_optional_memory(raw: Option<&str>) -> OmsResult<Option<MemoryBackendChoice>> {
     match raw {
-        Some(s) => MemoryBackendChoice::parse(s).map(Some).ok_or_else(|| {
-            format!("invalid --memory `{s}` (expected `mnemopi`, `local`, or `off`)")
+        Some(value) => MemoryBackendChoice::parse(value).map(Some).ok_or_else(|| {
+            format!("invalid --memory `{value}` (expected `mnemopi`, `local`, or `off`)")
         }),
         None => Ok(None),
     }
@@ -637,26 +651,26 @@ fn parse_optional_memory(raw: Option<&str>) -> OmsResult<Option<MemoryBackendCho
 
 fn parse_optional_observer(raw: Option<&str>) -> OmsResult<Option<ObserverChoice>> {
     match raw {
-        Some(s) => ObserverChoice::parse(s)
-            .map(Some)
-            .ok_or_else(|| format!("invalid --observer `{s}` (expected `observational` or `off`)")),
+        Some(value) => ObserverChoice::parse(value).map(Some).ok_or_else(|| {
+            format!("invalid --observer `{value}` (expected `observational` or `off`)")
+        }),
         None => Ok(None),
     }
 }
 
 fn parse_optional_mode(raw: Option<&str>) -> OmsResult<Option<ExecutionModeChoice>> {
     match raw {
-        Some(s) => ExecutionModeChoice::parse(s).map(Some).ok_or_else(|| {
-            format!("invalid --mode `{s}` (expected `normal`, `plan`, or `explore`)")
+        Some(value) => ExecutionModeChoice::parse(value).map(Some).ok_or_else(|| {
+            format!("invalid --mode `{value}` (expected `normal`, `plan`, or `explore`)")
         }),
         None => Ok(None),
     }
 }
 
 fn parse_optional_effort(raw: Option<&str>) -> OmsResult<Option<String>> {
-    match raw.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(s) => {
-            let norm = s.to_ascii_lowercase();
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => {
+            let norm = value.to_ascii_lowercase();
             if matches!(
                 norm.as_str(),
                 "off" | "minimal" | "low" | "medium" | "high" | "xhigh"
@@ -664,7 +678,7 @@ fn parse_optional_effort(raw: Option<&str>) -> OmsResult<Option<String>> {
                 Ok(Some(norm))
             } else {
                 Err(format!(
-                    "invalid --effort `{s}` (expected `off`, `minimal`, `low`, `medium`, `high`, or `xhigh`)"
+                    "invalid --effort `{value}` (expected `off`, `minimal`, `low`, `medium`, `high`, or `xhigh`)"
                 ))
             }
         }
@@ -679,7 +693,10 @@ fn resolve_memory_scope(
     scope_override: Option<&str>,
 ) -> OmsResult<ExecutionContextScope> {
     let ws = workspace.unwrap_or_else(default_workspace);
-    match scope_override.map(str::trim).filter(|s| !s.is_empty()) {
+    match scope_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         Some(raw)
             if raw.eq_ignore_ascii_case("user") || raw.eq_ignore_ascii_case("user_global") =>
         {
@@ -1097,6 +1114,14 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
     }
 }
 
+#[cfg_attr(
+    not(feature = "frontend-tui"),
+    expect(
+        clippy::print_stdout,
+        clippy::unused_async,
+        reason = "without the terminal UI this prints a summary and awaits nothing"
+    )
+)]
 async fn dispatch_bare_default(
     cfg: OmsNextConfig,
     config_path: Option<PathBuf>,
@@ -1122,7 +1147,7 @@ async fn dispatch_bare_default(
             println!(
                 "{}",
                 serde_json::to_string_pretty(&payload)
-                    .map_err(|e| format!("failed serializing JSON output: {e}"))?
+                    .map_err(|error| format!("failed serializing JSON output: {error}"))?
             );
         } else {
             println!(
@@ -1152,6 +1177,13 @@ async fn dispatch_bare_default(
     }
 }
 
+#[cfg_attr(
+    not(feature = "frontend-tui"),
+    expect(
+        clippy::unused_async,
+        reason = "the function awaits only when this module is compiled in"
+    )
+)]
 async fn dispatch_tui(
     cfg: OmsNextConfig,
     config_path: Option<PathBuf>,
@@ -1178,6 +1210,13 @@ async fn dispatch_tui(
     }
 }
 
+#[cfg_attr(
+    not(feature = "frontend-acp"),
+    expect(
+        clippy::unused_async,
+        reason = "the function awaits only when this module is compiled in"
+    )
+)]
 async fn dispatch_acp(cfg: OmsNextConfig, args: AcpArgs) -> OmsResult<()> {
     #[cfg(feature = "frontend-acp")]
     {

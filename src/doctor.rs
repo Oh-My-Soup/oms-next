@@ -3,6 +3,11 @@
 //! `providers` / `tools` / `memory` / `beads` inspection & management commands.
 
 #![forbid(unsafe_code)]
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "command line output"
+)]
 
 use std::{
     collections::BTreeSet,
@@ -208,7 +213,7 @@ struct ToolsCmdOutput {
 
 fn print_json<T: Serialize>(value: &T) -> OmsResult<()> {
     let rendered = serde_json::to_string_pretty(value)
-        .map_err(|e| format!("failed serializing JSON output: {e}"))?;
+        .map_err(|error| format!("failed serializing JSON output: {error}"))?;
     println!("{rendered}");
     Ok(())
 }
@@ -280,8 +285,8 @@ fn verus_kernel_statuses() -> VerusSummary {
             role: "Mnemopi 5-voice RRF fusion, belief ledger & conservative reward counters",
         },
     ];
-    let linked_kernels = kernels.iter().filter(|k| k.linked).count();
-    let integrated_in_runtime_path = kernels.iter().filter(|k| k.integrated).count();
+    let linked_kernels = kernels.iter().filter(|kernel| kernel.linked).count();
+    let integrated_in_runtime_path = kernels.iter().filter(|kernel| kernel.integrated).count();
     VerusSummary {
         total_kernels: TOTAL_VERUS_KERNELS,
         linked_kernels,
@@ -296,7 +301,7 @@ fn detect_oms_models_yml(cfg: &OmsNextConfig) -> Option<PathBuf> {
         .oms_agent_dir
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|value| !value.is_empty())
     {
         return Some(PathBuf::from(dir).join("models.yml"));
     }
@@ -306,8 +311,8 @@ fn detect_oms_models_yml(cfg: &OmsNextConfig) -> Option<PathBuf> {
             return Some(PathBuf::from(trimmed).join("models.yml"));
         }
     }
-    std::env::var_os("HOME").map(|h| {
-        PathBuf::from(h)
+    std::env::var_os("HOME").map(|home| {
+        PathBuf::from(home)
             .join(".oms")
             .join("agent")
             .join("models.yml")
@@ -315,10 +320,10 @@ fn detect_oms_models_yml(cfg: &OmsNextConfig) -> Option<PathBuf> {
 }
 
 fn json_str_field<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    for k in keys {
-        if let Some(s) = val.get(*k).and_then(Value::as_str) {
-            if !s.is_empty() {
-                return Some(s);
+    for key in keys {
+        if let Some(text) = val.get(*key).and_then(Value::as_str) {
+            if !text.is_empty() {
+                return Some(text);
             }
         }
     }
@@ -448,9 +453,9 @@ pub fn run_doctor(
     };
 
     let config_path = default_config_path();
-    let config_exists = config_path.as_ref().is_some_and(|p| p.is_file());
+    let config_exists = config_path.as_ref().is_some_and(|path| path.is_file());
     let models_yml_path = detect_oms_models_yml(cfg);
-    let models_yml_exists = models_yml_path.as_ref().is_some_and(|p| p.is_file());
+    let models_yml_exists = models_yml_path.as_ref().is_some_and(|path| path.is_file());
     let source_dir = detect_source_dir(cfg);
 
     let report = DoctorReport {
@@ -491,23 +496,23 @@ pub fn run_doctor(
         report.verus.total_kernels,
         report.verus.total_proofs
     );
-    for k in &report.verus.kernels {
-        let mark = if k.linked && k.integrated {
+    for kernel in &report.verus.kernels {
+        let mark = if kernel.linked && kernel.integrated {
             "✓"
-        } else if k.linked {
+        } else if kernel.linked {
             "◆"
         } else {
             "○"
         };
-        let origin = match k.required_feature {
-            Some(f) if !k.linked => format!("opt-in ({f})"),
-            Some(f) if k.integrated => format!("linked+active ({f})"),
-            Some(f) => format!("linked-only ({f})"),
+        let origin = match kernel.required_feature {
+            Some(feature) if !kernel.linked => format!("opt-in ({feature})"),
+            Some(feature) if kernel.integrated => format!("linked+active ({feature})"),
+            Some(feature) => format!("linked-only ({feature})"),
             None => "core (always active)".to_owned(),
         };
         println!(
             "  {mark} {:<22} {:<26} [{}] {}",
-            k.name, origin, k.runtime_consumer, k.role
+            kernel.name, origin, kernel.runtime_consumer, kernel.role
         );
     }
 
@@ -553,16 +558,16 @@ pub fn run_doctor(
     }
 
     println!("\n◆ Providers ({} total):", report.providers.len());
-    for p in &report.providers {
-        println!("{}", format_provider_line(p));
+    for provider in &report.providers {
+        println!("{}", format_provider_line(provider));
     }
 
     println!(
         "\n◆ Tools ({} total; any tool can also be loaded from signed stores):",
         report.tools.len()
     );
-    for t in &report.tools {
-        println!("{}", format_tool_line(t));
+    for tool in &report.tools {
+        println!("{}", format_tool_line(tool));
     }
 
     println!("\n◆ Memory, Observer, Middleware & Frontends:");
@@ -623,14 +628,14 @@ pub fn run_doctor(
 
     println!("\n◆ Paths & Catalog:");
     match &report.paths.config_path {
-        Some(p) => println!(
+        Some(path) => println!(
             "  {} config.toml : {} ({})",
             if report.paths.config_exists {
                 "✓"
             } else {
                 "○"
             },
-            p.display(),
+            path.display(),
             if report.paths.config_exists {
                 "present"
             } else {
@@ -640,14 +645,14 @@ pub fn run_doctor(
         None => println!("  ○ config.toml : unavailable (HOME unset)"),
     }
     match &report.paths.models_yml_path {
-        Some(p) => println!(
+        Some(path) => println!(
             "  {} models.yml  : {} ({})",
             if report.paths.models_yml_exists {
                 "✓"
             } else {
                 "○"
             },
-            p.display(),
+            path.display(),
             if report.paths.models_yml_exists {
                 "detected"
             } else {
@@ -697,7 +702,7 @@ fn prompt_stdin_line(prompt: &str, default_val: &str) -> OmsResult<String> {
     print!("{prompt} [{default_val}]: ");
     io::stdout()
         .flush()
-        .map_err(|e| format!("failed flushing stdout: {e}"))?;
+        .map_err(|error| format!("failed flushing stdout: {error}"))?;
     let mut line = String::new();
     match io::stdin().read_line(&mut line) {
         Ok(0) => Ok(default_val.to_owned()),
@@ -709,7 +714,7 @@ fn prompt_stdin_line(prompt: &str, default_val: &str) -> OmsResult<String> {
                 Ok(trimmed.to_owned())
             }
         }
-        Err(e) => Err(format!("failed reading stdin: {e}")),
+        Err(error) => Err(format!("failed reading stdin: {error}")),
     }
 }
 
@@ -718,7 +723,7 @@ fn prompt_stdin_yn(prompt: &str, default_yes: bool) -> OmsResult<bool> {
     print!("{prompt} [{hint}]: ");
     io::stdout()
         .flush()
-        .map_err(|e| format!("failed flushing stdout: {e}"))?;
+        .map_err(|error| format!("failed flushing stdout: {error}"))?;
     let mut line = String::new();
     match io::stdin().read_line(&mut line) {
         Ok(0) => Ok(default_yes),
@@ -730,7 +735,7 @@ fn prompt_stdin_yn(prompt: &str, default_yes: bool) -> OmsResult<bool> {
                 Ok(matches!(trimmed.as_str(), "y" | "yes" | "1" | "true"))
             }
         }
-        Err(e) => Err(format!("failed reading stdin: {e}")),
+        Err(error) => Err(format!("failed reading stdin: {error}")),
     }
 }
 
@@ -738,8 +743,8 @@ fn derive_tools_setting_from_modules(enabled_modules: &[String]) -> String {
     let enabled_set: BTreeSet<&str> = enabled_modules.iter().map(String::as_str).collect();
     let selected_tools: Vec<&str> = all_module_entries()
         .into_iter()
-        .filter(|e| e.slot == ModuleSlot::Tool && enabled_set.contains(e.feature))
-        .map(|e| e.short_name)
+        .filter(|entry| entry.slot == ModuleSlot::Tool && enabled_set.contains(entry.feature))
+        .map(|entry| entry.short_name)
         .collect();
     if selected_tools.is_empty() {
         "none".to_owned()
@@ -751,10 +756,12 @@ fn derive_tools_setting_from_modules(enabled_modules: &[String]) -> String {
 fn any_tool_module<'a>(features: impl IntoIterator<Item = &'a str>) -> bool {
     let tool_features: BTreeSet<&'static str> = all_module_entries()
         .into_iter()
-        .filter(|e| e.slot == ModuleSlot::Tool)
-        .map(|e| e.feature)
+        .filter(|entry| entry.slot == ModuleSlot::Tool)
+        .map(|entry| entry.feature)
         .collect();
-    features.into_iter().any(|f| tool_features.contains(f))
+    features
+        .into_iter()
+        .any(|feature| tool_features.contains(feature))
 }
 
 fn parse_csv_modules(raw: &str) -> OmsResult<Vec<String>> {
@@ -775,7 +782,10 @@ fn parse_csv_modules(raw: &str) -> OmsResult<Vec<String>> {
 }
 
 /// Interactive or scripted zero-bloat setup wizard (`oms-next init`).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public signature mirrors the `init` command line flags"
+)]
 pub fn run_init_wizard(
     cfg: &mut OmsNextConfig,
     non_interactive: bool,
@@ -802,7 +812,10 @@ pub fn run_init_wizard(
 }
 
 /// Internal variant supporting explicit `--config <path>` targeting without touching `~/.config`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public signature mirrors the `init` command line flags"
+)]
 pub fn run_init_wizard_with_path(
     cfg: &mut OmsNextConfig,
     config_path: Option<&Path>,
@@ -841,8 +854,10 @@ pub fn run_init_wizard_with_path(
 
         let current_providers: Vec<&str> = all_module_entries()
             .into_iter()
-            .filter(|e| e.slot == ModuleSlot::Provider && current_set.contains(e.feature))
-            .map(|e| e.short_name)
+            .filter(|entry| {
+                entry.slot == ModuleSlot::Provider && current_set.contains(entry.feature)
+            })
+            .map(|entry| entry.short_name)
             .collect();
         let prov_default = if current_providers.is_empty() {
             "none".to_owned()
@@ -884,8 +899,8 @@ pub fn run_init_wizard_with_path(
 
         let current_tools: Vec<&str> = all_module_entries()
             .into_iter()
-            .filter(|e| e.slot == ModuleSlot::Tool && current_set.contains(e.feature))
-            .map(|e| e.short_name)
+            .filter(|entry| entry.slot == ModuleSlot::Tool && current_set.contains(entry.feature))
+            .map(|entry| entry.short_name)
             .collect();
         let tools_default = if current_tools.is_empty() {
             "none".to_owned()
@@ -933,7 +948,10 @@ pub fn run_init_wizard_with_path(
         normalize_feature_list(&picked)
     };
 
-    if let Some(prov) = provider_arg.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(prov) = provider_arg
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         cfg.default_provider = Some(prov.to_ascii_lowercase());
         if let Ok(resolved) = resolve_module_features(prov) {
             for feat in resolved {
@@ -945,13 +963,17 @@ pub fn run_init_wizard_with_path(
         }
     }
 
-    if let Some(model) = model_arg.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(model) = model_arg.map(str::trim).filter(|value| !value.is_empty()) {
         cfg.default_model = Some(model.to_owned());
     }
 
     cfg.enabled_modules = chosen;
     cfg.tools = derive_tools_setting_from_modules(&cfg.enabled_modules);
-    cfg.memory = if cfg.enabled_modules.iter().any(|m| m == "memory-mnemopi") {
+    cfg.memory = if cfg
+        .enabled_modules
+        .iter()
+        .any(|module| module == "memory-mnemopi")
+    {
         MemoryBackendChoice::Mnemopi
     } else if cfg.memory == MemoryBackendChoice::Mnemopi {
         MemoryBackendChoice::Local
@@ -961,7 +983,7 @@ pub fn run_init_wizard_with_path(
     cfg.observer = if cfg
         .enabled_modules
         .iter()
-        .any(|m| m == "observer-observational")
+        .any(|module| module == "observer-observational")
     {
         ObserverChoice::Observational
     } else {
@@ -988,11 +1010,11 @@ pub fn run_init_wizard_with_path(
     println!("  memory          : {}", cfg.memory.as_str());
     println!("  observer        : {}", cfg.observer.as_str());
     println!("  theme / shape   : {} / {}", cfg.theme, cfg.composer_shape);
-    if let Some(ref p) = cfg.default_provider {
-        println!("  default_provider: {p}");
+    if let Some(ref provider) = cfg.default_provider {
+        println!("  default_provider: {provider}");
     }
-    if let Some(ref m) = cfg.default_model {
-        println!("  default_model   : {m}");
+    if let Some(ref model) = cfg.default_model {
+        println!("  default_model   : {model}");
     }
 
     if apply {
@@ -1015,22 +1037,22 @@ pub fn run_module_list(cfg: &OmsNextConfig, json_out: bool) -> OmsResult<()> {
 
     let entries: Vec<ModuleListEntryReport> = catalog
         .iter()
-        .map(|e: &ModuleCatalogEntry| ModuleListEntryReport {
-            feature: e.feature,
-            short_name: e.short_name,
-            repo: e.repo,
-            slot: e.slot,
-            store_module_id: e.store_module_id,
-            description: e.description,
-            compiled: e.compiled,
-            configured: configured_set.contains(e.feature),
+        .map(|entry: &ModuleCatalogEntry| ModuleListEntryReport {
+            feature: entry.feature,
+            short_name: entry.short_name,
+            repo: entry.repo,
+            slot: entry.slot,
+            store_module_id: entry.store_module_id,
+            description: entry.description,
+            compiled: entry.compiled,
+            configured: configured_set.contains(entry.feature),
         })
         .collect();
 
     let compiled_set: BTreeSet<&str> = entries
         .iter()
-        .filter(|e| e.compiled)
-        .map(|e| e.feature)
+        .filter(|entry| entry.compiled)
+        .map(|entry| entry.feature)
         .collect();
     let needs_rebuild = compiled_set != configured_set;
 
@@ -1065,26 +1087,25 @@ pub fn run_module_list(cfg: &OmsNextConfig, json_out: bool) -> OmsResult<()> {
 
     for (slot, heading) in slots {
         println!("\n◆ {heading}:");
-        for m in out.modules.iter().filter(|e| e.slot == slot) {
-            let mark = match (m.compiled, m.configured) {
+        for module in out.modules.iter().filter(|entry| entry.slot == slot) {
+            let mark = match (module.compiled, module.configured) {
                 (true, true) => "✓",
                 (true, false) => "−",
                 (false, true) => "+",
                 (false, false) => "○",
             };
-            let state = match (m.compiled, m.configured) {
+            let state = match (module.compiled, module.configured) {
                 (true, true) => "compiled",
                 (true, false) => "compiled (pending remove)",
                 (false, true) => "selected (pending apply)",
                 (false, false) => "available",
             };
-            let store_hint = m
+            let store_hint = module
                 .store_module_id
-                .map(|id| format!(" [store: {id}]"))
-                .unwrap_or_default();
+                .map_or_default(|id| format!(" [store: {id}]"));
             println!(
                 "  {mark} {:<24} ({:<13}) {:<26} {}{}",
-                m.feature, m.short_name, state, m.description, store_hint
+                module.feature, module.short_name, state, module.description, store_hint
             );
         }
     }
@@ -1140,10 +1161,13 @@ pub fn run_module_enable_with_path(
     if any_tool_module(resolved.iter().map(String::as_str)) {
         cfg.tools = derive_tools_setting_from_modules(&cfg.enabled_modules);
     }
-    if resolved.iter().any(|f| f == "memory-mnemopi") {
+    if resolved.iter().any(|feature| feature == "memory-mnemopi") {
         cfg.memory = MemoryBackendChoice::Mnemopi;
     }
-    if resolved.iter().any(|f| f == "observer-observational") {
+    if resolved
+        .iter()
+        .any(|feature| feature == "observer-observational")
+    {
         cfg.observer = ObserverChoice::Observational;
     }
     if cfg.source_dir.is_none() {
@@ -1221,7 +1245,7 @@ pub fn run_module_disable_with_path(
     let normalized_current = normalize_feature_list(&cfg.enabled_modules);
     cfg.enabled_modules = normalized_current
         .into_iter()
-        .filter(|m| !to_remove.contains(m))
+        .filter(|module| !to_remove.contains(module))
         .collect();
 
     if any_tool_module(to_remove.iter().map(String::as_str)) {
@@ -1334,15 +1358,14 @@ pub fn apply_module_selection(cfg: &OmsNextConfig, release: bool) -> OmsResult<(
     let status = Command::new(&cargo_bin)
         .args(&args)
         .status()
-        .map_err(|e| format!("failed spawning `{}`: {e}", cargo_bin.display()))?;
+        .map_err(|error| format!("failed spawning `{}`: {error}", cargo_bin.display()))?;
 
     if !status.success() {
         return Err(format!(
             "`cargo install` exited with status {}",
             status
                 .code()
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "signal".to_owned())
+                .map_or_else(|| "signal".to_owned(), |code| code.to_string())
         ));
     }
 
@@ -1368,15 +1391,15 @@ pub fn run_providers_cmd(cfg: &OmsNextConfig, json_out: bool) -> OmsResult<()> {
     }
 
     println!("oms-next Providers (9 opt-in repositories):");
-    if let Some(ref p) = out.default_provider {
-        println!("  default_provider : {p}");
+    if let Some(ref provider) = out.default_provider {
+        println!("  default_provider : {provider}");
     }
-    if let Some(ref m) = out.default_model {
-        println!("  default_model    : {m}");
+    if let Some(ref model) = out.default_model {
+        println!("  default_model    : {model}");
     }
     println!();
-    for p in &out.providers {
-        println!("{}", format_provider_line(p));
+    for provider in &out.providers {
+        println!("{}", format_provider_line(provider));
     }
     println!("\nEnable any provider without bloat:");
     println!("  oms-next module enable <provider> --apply");
@@ -1394,8 +1417,8 @@ pub fn run_tools_cmd(json_out: bool) -> OmsResult<()> {
 
     println!("oms-next Tools (10 opt-in repositories; also loadable from signed stores):");
     println!();
-    for t in &out.tools {
-        println!("{}", format_tool_line(t));
+    for tool in &out.tools {
+        println!("{}", format_tool_line(tool));
     }
     println!("\nCompile a tool in statically:");
     println!("  oms-next module enable <tool> --apply");
@@ -1421,7 +1444,7 @@ pub fn run_memory_cmd(
     }
 
     let report_val = serde_json::to_value(&report)
-        .map_err(|e| format!("failed formatting memory inspection report: {e}"))?;
+        .map_err(|error| format!("failed formatting memory inspection report: {error}"))?;
 
     println!("oms-next Memory ({}):", report.backend);
     println!("  compiled    : {}", report.compiled);
@@ -1443,8 +1466,8 @@ pub fn run_memory_cmd(
         println!("\n{hint}");
     }
 
-    if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
-        println!("  query       : {q}");
+    if let Some(needle) = query.map(str::trim).filter(|value| !value.is_empty()) {
+        println!("  query       : {needle}");
         let hits = report_val
             .get("hits")
             .or_else(|| report_val.get("results"))
@@ -1459,8 +1482,7 @@ pub fn run_memory_cmd(
                     let score_suffix = item
                         .get("score")
                         .and_then(Value::as_f64)
-                        .map(|s| format!(" (score={s:.3})"))
-                        .unwrap_or_default();
+                        .map_or_default(|score| format!(" (score={score:.3})"));
                     if !key.is_empty() && !body.is_empty() {
                         println!("    {}. [{}]{} {}", idx + 1, key, score_suffix, body);
                     } else if !body.is_empty() {
@@ -1504,13 +1526,16 @@ fn print_beads_issues_human(heading: &str, issues: &[oms_tool_board::BeadsIssue]
         let assignee = issue
             .assignee
             .as_deref()
-            .filter(|a| !a.is_empty())
-            .map(|a| format!(" @{a}"))
-            .unwrap_or_default();
+            .filter(|name| !name.is_empty())
+            .map_or_default(|name| format!(" @{name}"));
         let blockers = if issue.blocked_by.is_empty() {
             String::new()
         } else {
-            let ids: Vec<&str> = issue.blocked_by.iter().map(|b| b.id.as_str()).collect();
+            let ids: Vec<&str> = issue
+                .blocked_by
+                .iter()
+                .map(|blocker| blocker.id.as_str())
+                .collect();
             format!(" [blocked by: {}]", ids.join(", "))
         };
         println!(
@@ -1534,7 +1559,7 @@ fn run_beads_cmd_compiled(workspace: &Path, action: BeadsAction, json_out: bool)
             let issues = match BeadsRepository::open(workspace) {
                 Ok(repo) => repo
                     .list(None, 50, 0)
-                    .map_err(|e| format!("failed listing beads: {e}"))?,
+                    .map_err(|error| format!("failed listing beads: {error}"))?,
                 Err(BeadsError::NotInitialized(_)) => Vec::new(),
                 Err(err) => return Err(format!("failed opening beads repository: {err}")),
             };
@@ -1549,7 +1574,7 @@ fn run_beads_cmd_compiled(workspace: &Path, action: BeadsAction, json_out: bool)
             let issues = match BeadsRepository::open(workspace) {
                 Ok(repo) => repo
                     .ready(50, 0)
-                    .map_err(|e| format!("failed computing beads ready frontier: {e}"))?,
+                    .map_err(|error| format!("failed computing beads ready frontier: {error}"))?,
                 Err(BeadsError::NotInitialized(_)) => Vec::new(),
                 Err(err) => return Err(format!("failed opening beads repository: {err}")),
             };
@@ -1566,12 +1591,12 @@ fn run_beads_cmd_compiled(workspace: &Path, action: BeadsAction, json_out: bool)
             actor,
         } => {
             let repo = BeadsRepository::initialize(workspace, None)
-                .map_err(|e| format!("failed initializing beads repository: {e}"))?;
+                .map_err(|error| format!("failed initializing beads repository: {error}"))?;
             let mut input = CreateIssueInput::new(title, actor);
             input.priority = Some(priority);
             let created = repo
                 .create(input)
-                .map_err(|e| format!("failed creating bead: {e}"))?;
+                .map_err(|error| format!("failed creating bead: {error}"))?;
             if json_out {
                 print_json(&created)?;
             } else {
@@ -1584,7 +1609,7 @@ fn run_beads_cmd_compiled(workspace: &Path, action: BeadsAction, json_out: bool)
         }
         BeadsAction::Claim { id, actor } => {
             let repo = BeadsRepository::open(workspace)
-                .map_err(|e| format!("failed opening beads repository: {e}"))?;
+                .map_err(|error| format!("failed opening beads repository: {error}"))?;
             let claimed = repo
                 .update(UpdateIssueInput {
                     id,
@@ -1592,7 +1617,7 @@ fn run_beads_cmd_compiled(workspace: &Path, action: BeadsAction, json_out: bool)
                     actor,
                     ..UpdateIssueInput::default()
                 })
-                .map_err(|e| format!("failed claiming bead: {e}"))?;
+                .map_err(|error| format!("failed claiming bead: {error}"))?;
             if json_out {
                 print_json(&claimed)?;
             } else {
@@ -1608,11 +1633,11 @@ fn run_beads_cmd_compiled(workspace: &Path, action: BeadsAction, json_out: bool)
         }
         BeadsAction::Close { id, reason } => {
             let repo = BeadsRepository::open(workspace)
-                .map_err(|e| format!("failed opening beads repository: {e}"))?;
+                .map_err(|error| format!("failed opening beads repository: {error}"))?;
             let reason_opt = (!reason.trim().is_empty()).then_some(reason.as_str());
             let closed = repo
                 .close(&[id], reason_opt)
-                .map_err(|e| format!("failed closing bead: {e}"))?;
+                .map_err(|error| format!("failed closing bead: {error}"))?;
             if json_out {
                 print_json(&closed)?;
             } else if let Some(issue) = closed.first() {
@@ -1623,23 +1648,24 @@ fn run_beads_cmd_compiled(workspace: &Path, action: BeadsAction, json_out: bool)
                     issue
                         .close_reason
                         .as_deref()
-                        .filter(|r| !r.is_empty())
-                        .map(|r| format!(" ({r})"))
-                        .unwrap_or_default()
+                        .filter(|text| !text.is_empty())
+                        .map_or_default(|text| format!(" ({text})"))
                 );
             }
             Ok(())
         }
         BeadsAction::Dep { child, blocker } => {
             let repo = BeadsRepository::open(workspace)
-                .map_err(|e| format!("failed opening beads repository: {e}"))?;
+                .map_err(|error| format!("failed opening beads repository: {error}"))?;
             let actor = std::env::var("USER")
                 .ok()
-                .filter(|s| !s.trim().is_empty())
+                .filter(|user| !user.trim().is_empty())
                 .unwrap_or_else(|| "cli".to_owned());
             let inserted = repo
                 .dep_add(&child, &blocker, "blocks", &actor)
-                .map_err(|e| format!("failed adding dependency `{child} -> {blocker}`: {e}"))?;
+                .map_err(|error| {
+                    format!("failed adding dependency `{child} -> {blocker}`: {error}")
+                })?;
             if json_out {
                 print_json(&serde_json::json!({
                     "child": child,
@@ -1659,6 +1685,13 @@ fn run_beads_cmd_compiled(workspace: &Path, action: BeadsAction, json_out: bool)
 
 /// Discover live Amazon Bedrock inference profiles and foundation models in `region`
 /// (`oms-next bedrock models [--region <r>] [--profile <p>]`).
+#[cfg_attr(
+    not(feature = "provider-bedrock"),
+    expect(
+        clippy::unused_async,
+        reason = "the function awaits only when this module is compiled in"
+    )
+)]
 pub async fn run_bedrock_models_cmd(
     region: Option<&str>,
     profile: Option<&str>,
@@ -1676,9 +1709,7 @@ pub async fn run_bedrock_models_cmd(
         let resolved_region = resolve_aws_region(region, profile);
         let auth = if let Ok(bearer) = std::env::var("AWS_BEARER_TOKEN_BEDROCK") {
             let trimmed = bearer.trim();
-            if !trimmed.is_empty() {
-                BedrockDiscoveryAuth::BearerToken(trimmed.to_owned())
-            } else {
+            if trimmed.is_empty() {
                 let allow_proc = matches!(
                     std::env::var("OMS_AWS_ALLOW_CREDENTIAL_PROCESS")
                         .ok()
@@ -1692,12 +1723,16 @@ pub async fn run_bedrock_models_cmd(
                         AwsCredentialChainOptions::default()
                             .with_allow_credential_process(allow_proc),
                     )
-                    .map_err(|e| format!("failed initializing AWS credential chain: {e}"))?,
+                    .map_err(|error| {
+                        format!("failed initializing AWS credential chain: {error}")
+                    })?,
                 );
                 BedrockDiscoveryAuth::SigV4 {
                     chain,
                     profile: profile.map(ToOwned::to_owned),
                 }
+            } else {
+                BedrockDiscoveryAuth::BearerToken(trimmed.to_owned())
             }
         } else {
             let allow_proc = matches!(
@@ -1712,7 +1747,7 @@ pub async fn run_bedrock_models_cmd(
                 AwsCredentialChain::new_default(
                     AwsCredentialChainOptions::default().with_allow_credential_process(allow_proc),
                 )
-                .map_err(|e| format!("failed initializing AWS credential chain: {e}"))?,
+                .map_err(|error| format!("failed initializing AWS credential chain: {error}"))?,
             );
             BedrockDiscoveryAuth::SigV4 {
                 chain,
@@ -1721,11 +1756,11 @@ pub async fn run_bedrock_models_cmd(
         };
 
         let client = BedrockDiscoveryClient::new_default(auth)
-            .map_err(|e| format!("failed creating Bedrock discovery client: {e}"))?;
+            .map_err(|error| format!("failed creating Bedrock discovery client: {error}"))?;
         let discovered = client
             .discover_all_detailed(&resolved_region)
             .await
-            .map_err(|e| format!("Bedrock discovery in `{resolved_region}` failed: {e}"))?;
+            .map_err(|error| format!("Bedrock discovery in `{resolved_region}` failed: {error}"))?;
 
         if json_out {
             return print_json(&serde_json::json!({
@@ -1756,25 +1791,25 @@ pub async fn run_bedrock_models_cmd(
             println!("  (none)");
             return Ok(());
         }
-        for m in &discovered.models {
-            let kind_tag = if m.is_inference_profile {
+        for model in &discovered.models {
+            let kind_tag = if model.is_inference_profile {
                 "profile"
             } else {
                 "model  "
             };
-            let cache_tag = if m.capabilities.supports_prompt_caching {
+            let cache_tag = if model.capabilities.supports_prompt_caching {
                 "cache"
             } else {
                 "-"
             };
-            let stream_tag = if m.response_streaming_supported {
+            let stream_tag = if model.response_streaming_supported {
                 "stream"
             } else {
                 "sync"
             };
             println!(
                 "  [{kind_tag}] {:<52} {:<26} reasoning={:?} {cache_tag}/{stream_tag}",
-                m.id, m.name, m.capabilities.reasoning_api
+                model.id, model.name, model.capabilities.reasoning_api
             );
         }
         Ok(())

@@ -178,7 +178,11 @@ fn requested_tool_packs(
 
 /// Assemble compiled static tools matching `preset` plus any explicit and authorized active
 /// OS-confined modules installed in `store_mgr`.
-#[allow(unused_variables, clippy::too_many_arguments)]
+#[allow(
+    unused_variables,
+    clippy::too_many_arguments,
+    reason = "some parameters are used only by feature-gated tool packs; the public signature takes each assembly input separately"
+)]
 pub async fn assemble_tools(
     preset: &ToolPackPreset,
     workspace: &Path,
@@ -202,22 +206,26 @@ pub async fn assemble_tools(
             "files" => {
                 #[cfg(feature = "tool-files")]
                 {
-                    if !expose_workspace_root {
-                        skipped_notices.push(
-                            "Skipped `files` (`read_file`, `list_dir`): launched from `$HOME`, which is protected from exposure as an unrestricted workspace root; launch inside a project directory to enable workspace file tools."
-                                .to_owned(),
-                        );
-                    } else {
+                    if expose_workspace_root {
                         registry
                             .register_static(
                                 Arc::new(oms_tool_files::ReadFileTool) as Arc<dyn oms_sdk::Tool>
                             )
-                            .map_err(|e| format!("failed registering read_file tool: {e}"))?;
+                            .map_err(|error| {
+                                format!("failed registering read_file tool: {error}")
+                            })?;
                         registry
                             .register_static(
                                 Arc::new(oms_tool_files::ListDirTool) as Arc<dyn oms_sdk::Tool>
                             )
-                            .map_err(|e| format!("failed registering list_dir tool: {e}"))?;
+                            .map_err(|error| {
+                                format!("failed registering list_dir tool: {error}")
+                            })?;
+                    } else {
+                        skipped_notices.push(
+                            "Skipped `files` (`read_file`, `list_dir`): launched from `$HOME`, which is protected from exposure as an unrestricted workspace root; launch inside a project directory to enable workspace file tools."
+                                .to_owned(),
+                        );
                     }
                 }
                 #[cfg(not(feature = "tool-files"))]
@@ -234,23 +242,24 @@ pub async fn assemble_tools(
                     let beads_tool = oms_tool_board::BeadsToolExecutor::new(workspace);
                     registry
                         .register_static(Arc::new(beads_tool) as Arc<dyn oms_sdk::Tool>)
-                        .map_err(|e| format!("failed registering beads tool: {e}"))?;
+                        .map_err(|error| format!("failed registering beads tool: {error}"))?;
 
                     let mut board_cfg =
                         oms_tool_board::BoardStoreConfig::new(data_dir.join("board.sqlite"));
                     if expose_workspace_root {
                         board_cfg = board_cfg.with_workspace_root(workspace);
                     }
-                    let board_store = oms_tool_board::BoardStore::open(board_cfg).map_err(|e| {
-                        format!(
-                            "failed opening board store `{}`: {e}",
-                            data_dir.join("board.sqlite").display()
-                        )
-                    })?;
+                    let board_store =
+                        oms_tool_board::BoardStore::open(board_cfg).map_err(|error| {
+                            format!(
+                                "failed opening board store `{}`: {error}",
+                                data_dir.join("board.sqlite").display()
+                            )
+                        })?;
                     let board_tool = oms_tool_board::BoardToolExecutor::new(board_store);
                     registry
                         .register_static(Arc::new(board_tool) as Arc<dyn oms_sdk::Tool>)
-                        .map_err(|e| format!("failed registering board tool: {e}"))?;
+                        .map_err(|error| format!("failed registering board tool: {error}"))?;
                 }
                 #[cfg(not(feature = "tool-board"))]
                 {
@@ -263,18 +272,18 @@ pub async fn assemble_tools(
             "shell" => {
                 #[cfg(feature = "tool-shell")]
                 {
-                    if !expose_workspace_root {
-                        skipped_notices.push(
-                            "Skipped `shell`: launched from `$HOME`, which is protected from workspace shell execution; launch inside a project directory to enable `shell`."
-                                .to_owned(),
-                        );
-                    } else {
+                    if expose_workspace_root {
                         let shell_tool = oms_tool_shell::ShellTool::new(
                             oms_tool_shell::ShellToolConfig::new(workspace),
                         );
                         registry
                             .register_static(Arc::new(shell_tool) as Arc<dyn oms_sdk::Tool>)
-                            .map_err(|e| format!("failed registering shell tool: {e}"))?;
+                            .map_err(|error| format!("failed registering shell tool: {error}"))?;
+                    } else {
+                        skipped_notices.push(
+                            "Skipped `shell`: launched from `$HOME`, which is protected from workspace shell execution; launch inside a project directory to enable `shell`."
+                                .to_owned(),
+                        );
                     }
                 }
                 #[cfg(not(feature = "tool-shell"))]
@@ -288,16 +297,16 @@ pub async fn assemble_tools(
             "lsp" => {
                 #[cfg(feature = "tool-lsp")]
                 {
-                    if !expose_workspace_root {
-                        skipped_notices.push(
-                            "Skipped `lsp`: disabled while launched from `$HOME`.".to_owned(),
-                        );
-                    } else {
+                    if expose_workspace_root {
                         let lsp_tool =
                             oms_tool_lsp::LspTool::new(oms_tool_lsp::LspToolConfig::new(workspace));
                         registry
                             .register_static(Arc::new(lsp_tool) as Arc<dyn oms_sdk::Tool>)
-                            .map_err(|e| format!("failed registering lsp tool: {e}"))?;
+                            .map_err(|error| format!("failed registering lsp tool: {error}"))?;
+                    } else {
+                        skipped_notices.push(
+                            "Skipped `lsp`: disabled while launched from `$HOME`.".to_owned(),
+                        );
                     }
                 }
                 #[cfg(not(feature = "tool-lsp"))]
@@ -311,16 +320,16 @@ pub async fn assemble_tools(
             "dap" => {
                 #[cfg(feature = "tool-dap")]
                 {
-                    if !expose_workspace_root {
-                        skipped_notices.push(
-                            "Skipped `dap`: disabled while launched from `$HOME`.".to_owned(),
-                        );
-                    } else {
+                    if expose_workspace_root {
                         let dap_tool =
                             oms_tool_dap::DapTool::new(oms_tool_dap::DapToolConfig::new(workspace));
                         registry
                             .register_static(Arc::new(dap_tool) as Arc<dyn oms_sdk::Tool>)
-                            .map_err(|e| format!("failed registering dap tool: {e}"))?;
+                            .map_err(|error| format!("failed registering dap tool: {error}"))?;
+                    } else {
+                        skipped_notices.push(
+                            "Skipped `dap`: disabled while launched from `$HOME`.".to_owned(),
+                        );
                     }
                 }
                 #[cfg(not(feature = "tool-dap"))]
@@ -334,17 +343,17 @@ pub async fn assemble_tools(
             "re-disasm" => {
                 #[cfg(feature = "tool-re-disasm")]
                 {
-                    if !expose_workspace_root {
-                        skipped_notices.push(
-                            "Skipped `re-disasm`: disabled while launched from `$HOME`.".to_owned(),
-                        );
-                    } else {
+                    if expose_workspace_root {
                         let disasm_tool = oms_tool_re_disasm::DisasmTool::new(
                             oms_tool_re_disasm::DisasmToolConfig::new(workspace),
                         );
                         registry
                             .register_static(Arc::new(disasm_tool) as Arc<dyn oms_sdk::Tool>)
-                            .map_err(|e| format!("failed registering disasm tool: {e}"))?;
+                            .map_err(|error| format!("failed registering disasm tool: {error}"))?;
+                    } else {
+                        skipped_notices.push(
+                            "Skipped `re-disasm`: disabled while launched from `$HOME`.".to_owned(),
+                        );
                     }
                 }
                 #[cfg(not(feature = "tool-re-disasm"))]
@@ -362,7 +371,7 @@ pub async fn assemble_tools(
                         oms_tool_ssh::SshTool::new(oms_tool_ssh::SshToolConfig::new(workspace));
                     registry
                         .register_static(Arc::new(ssh_tool) as Arc<dyn oms_sdk::Tool>)
-                        .map_err(|e| format!("failed registering ssh tool: {e}"))?;
+                        .map_err(|error| format!("failed registering ssh tool: {error}"))?;
                 }
                 #[cfg(not(feature = "tool-ssh"))]
                 {
@@ -377,15 +386,15 @@ pub async fn assemble_tools(
                 {
                     let cdp_url = std::env::var("OMS_BROWSER_CDP_URL")
                         .ok()
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty());
+                        .map(|value| value.trim().to_owned())
+                        .filter(|value| !value.is_empty());
                     if let Some(url) = cdp_url {
                         let browser_tool = oms_tool_browser::BrowserTool::new(
                             oms_tool_browser::BrowserToolConfig::new(url),
                         );
                         registry
                             .register_static(Arc::new(browser_tool) as Arc<dyn oms_sdk::Tool>)
-                            .map_err(|e| format!("failed registering browser tool: {e}"))?;
+                            .map_err(|error| format!("failed registering browser tool: {error}"))?;
                     } else {
                         skipped_notices.push(
                             "Skipped `browser` tool: set `OMS_BROWSER_CDP_URL` (e.g. `ws://127.0.0.1:9222/devtools/browser`) to attach a CDP browser."
@@ -414,10 +423,12 @@ pub async fn assemble_tools(
                     let desktop_tool = oms_tool_desktop::DesktopTool::from_supervisor(supervisor);
                     registry
                         .register_static(Arc::new(observe_tool) as Arc<dyn oms_sdk::Tool>)
-                        .map_err(|e| format!("failed registering desktop_observe tool: {e}"))?;
+                        .map_err(|error| {
+                            format!("failed registering desktop_observe tool: {error}")
+                        })?;
                     registry
                         .register_static(Arc::new(desktop_tool) as Arc<dyn oms_sdk::Tool>)
-                        .map_err(|e| format!("failed registering desktop tool: {e}"))?;
+                        .map_err(|error| format!("failed registering desktop tool: {error}"))?;
                 }
                 #[cfg(not(feature = "tool-desktop"))]
                 {
@@ -474,7 +485,9 @@ pub async fn assemble_tools(
             let mut msg =
                 format!("failed to load verified confined store module `{trimmed}`: {err}");
             if let Some(se) = shutdown_err {
-                msg.push_str(&format!(" (cleanup error: {se})"));
+                msg.push_str(" (cleanup error: ");
+                msg.push_str(&se.to_string());
+                msg.push(')');
             }
             return Err(msg);
         }
@@ -509,7 +522,7 @@ pub async fn assemble_tools(
     let active_tool_ids: Vec<String> = registry
         .descriptors()
         .into_iter()
-        .map(|d| d.tool_id)
+        .map(|descriptor| descriptor.tool_id)
         .collect();
 
     Ok(AssembledTools {
@@ -606,7 +619,7 @@ pub fn build_authority_layers(
                             needs_any_resource = true;
                         }
                     }
-                    Some("lsp") | Some("dap") | Some("re-disasm") => {
+                    Some("lsp" | "dap" | "re-disasm") => {
                         only_files = false;
                         if expose_workspace_root {
                             flags.fs_read = true;
@@ -624,7 +637,7 @@ pub fn build_authority_layers(
                         needs_any_resource = true;
                         needs_secret_scope = true;
                     }
-                    Some("browser") | Some("mcp") => {
+                    Some("browser" | "mcp") => {
                         only_files = false;
                         flags.process_spawn = true;
                         flags.network_connect = true;
@@ -679,9 +692,9 @@ mod tests {
     fn all_tool_infos_lists_ten_packs() {
         let infos = all_tool_infos();
         assert_eq!(infos.len(), 10);
-        assert!(infos.iter().any(|t| t.short_name == "files"));
-        assert!(infos.iter().any(|t| t.short_name == "board"));
-        assert!(infos.iter().any(|t| t.short_name == "desktop"));
+        assert!(infos.iter().any(|info| info.short_name == "files"));
+        assert!(infos.iter().any(|info| info.short_name == "board"));
+        assert!(infos.iter().any(|info| info.short_name == "desktop"));
     }
 
     #[test]

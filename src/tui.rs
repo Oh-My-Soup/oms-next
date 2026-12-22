@@ -124,6 +124,10 @@ struct TuiWorkerState {
 /// is compiled or configured yet, guiding the operator via inline `SETUP` notices and
 /// live slash commands (`/provider`, `/model`, `/mode`, `/goal`, `/compact`, `/btw`,
 /// `/tools`, `/memory`, `/beads`, `/board`, `/doctor`, `/theme`, `/shape`, `/quit`).
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "startup notices and the shutdown signal are best-effort; a closed receiver means there is nobody left to tell"
+)]
 pub async fn run_interactive_tui(
     cfg: OmsNextConfig,
     config_path: Option<PathBuf>,
@@ -136,8 +140,7 @@ pub async fn run_interactive_tui(
         .as_deref()
         .and_then(OmsTheme::builtin)
         .or_else(|| OmsTheme::builtin(&cfg.theme))
-        .map(|t| t.name)
-        .unwrap_or_else(|| "dark".to_owned());
+        .map_or_else(|| "dark".to_owned(), |theme| theme.name);
 
     let resolved_shape = shape_override
         .as_deref()
@@ -296,7 +299,7 @@ pub async fn run_interactive_tui(
         loop {
             tokio::select! {
                 biased;
-                _ = wait_for_shutdown(&mut shutdown_rx) => {
+                () = wait_for_shutdown(&mut shutdown_rx) => {
                     break;
                 }
                 maybe_req = req_rx.recv() => {
@@ -339,9 +342,13 @@ pub async fn run_interactive_tui(
         abort_handle.abort();
     }
 
-    run_res.map_err(|e| format!("interactive TUI session error: {e}"))
+    run_res.map_err(|error| format!("interactive TUI session error: {error}"))
 }
 
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "telemetry is advisory; a full or closed UI channel may drop a sample"
+)]
 async fn launch_live_stack(
     cfg: &OmsNextConfig,
     opts: &RuntimeLaunchOptions,
@@ -381,6 +388,10 @@ async fn launch_live_stack(
                                 .saturating_add(delta.len() as u64);
                             let elapsed = turn_started_at.elapsed().as_secs_f64();
                             if elapsed >= 0.1 {
+                                #[expect(
+                                    clippy::cast_precision_loss,
+                                    reason = "approximate token rate for display"
+                                )]
                                 let est_toks = (total_chars as f64) / 4.0;
                                 let _ = update_tx_events.try_send(
                                     InteractiveRuntimeUpdate::Telemetry {
@@ -398,6 +409,10 @@ async fn launch_live_stack(
                                 .saturating_add(delta.len() as u64);
                             let elapsed = turn_started_at.elapsed().as_secs_f64();
                             if elapsed >= 0.1 {
+                                #[expect(
+                                    clippy::cast_precision_loss,
+                                    reason = "approximate token rate for display"
+                                )]
                                 let est_toks = (total_chars as f64) / 4.0;
                                 let _ = update_tx_events.try_send(
                                     InteractiveRuntimeUpdate::Telemetry {
@@ -431,7 +446,6 @@ async fn launch_live_stack(
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     metrics_for_events.lagged.store(true, Ordering::Release);
                     metrics_for_events.terminal_notify.notify_waiters();
-                    continue;
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
@@ -497,6 +511,10 @@ async fn wait_for_forwarder_terminal(metrics: &TurnForwardMetrics, expected_run_
 }
 
 /// Returns `true` if shutdown was signaled while processing the prompt.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "a closed UI or cancel receiver means the session is shutting down"
+)]
 async fn handle_user_prompt(
     state: &mut TuiWorkerState,
     prompt: String,
@@ -620,6 +638,10 @@ async fn handle_user_prompt(
                 .saturating_add(3)
                 / 4;
             let out_tokens = summary.usage.output_tokens.max(est_from_chars);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "approximate token rate for display"
+            )]
             let tps = (out_tokens > 0).then(|| (out_tokens as f64) / elapsed);
             let _ = state
                 .update_tx
@@ -669,7 +691,7 @@ async fn handle_runtime_command(
 
     let mut parts = trimmed.splitn(2, char::is_whitespace);
     let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
-    let arg = parts.next().map(str::trim).unwrap_or("");
+    let arg = parts.next().map_or("", str::trim);
 
     match cmd.as_str() {
         "/model" => handle_model_command(state, arg, shutdown_rx).await,
@@ -798,6 +820,10 @@ async fn handle_preference_sync(state: &mut TuiWorkerState, pref_rest: &str) {
     }
 }
 
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "a closed UI receiver means the session is shutting down"
+)]
 async fn handle_model_command(
     state: &mut TuiWorkerState,
     arg: &str,
@@ -807,8 +833,8 @@ async fn handle_model_command(
         let statuses = discover_provider_statuses(state.opts.oms_agent_dir.as_deref());
         let ready: Vec<String> = statuses
             .iter()
-            .filter(|s| s.compiled && s.configured)
-            .map(|s| format!("{} ({})", s.kind.as_str(), s.default_model))
+            .filter(|status| status.compiled && status.configured)
+            .map(|status| format!("{} ({})", status.kind.as_str(), status.default_model))
             .collect();
         let active_summary = match &state.active {
             Some(live) => format!(
@@ -856,7 +882,7 @@ async fn handle_model_command(
     // AND hot-rebuilds the live runtime stack so the new effort is genuinely sent on the wire.
     if let Some(effort) = ThinkingEffort::parse(arg) {
         let mut next_cfg = state.cfg.clone();
-        next_cfg.thinking_effort = effort.as_str().to_owned();
+        effort.as_str().clone_into(&mut next_cfg.thinking_effort);
         let mut next_opts = state.opts.clone();
         next_opts.thinking_effort_override = Some(effort.as_str().to_owned());
 
@@ -915,7 +941,7 @@ async fn handle_model_command(
     let prev_kind = state
         .active
         .as_ref()
-        .map(|l| l.stack.provider_spec.kind)
+        .map(|live| live.stack.provider_spec.kind)
         .or_else(|| {
             state
                 .opts
@@ -954,9 +980,7 @@ async fn handle_model_command(
         next_opts.provider_override = Some(kind.as_str().to_owned());
     }
     let resolved_model_arg = if model_id.is_empty() {
-        parsed_kind
-            .map(|k| k.default_model().to_owned())
-            .unwrap_or_else(|| arg.to_owned())
+        parsed_kind.map_or_else(|| arg.to_owned(), |kind| kind.default_model().to_owned())
     } else {
         model_id
     };
@@ -964,7 +988,7 @@ async fn handle_model_command(
 
     let explicit_effort = parsed_effort.as_deref().and_then(ThinkingEffort::parse);
     if let Some(eff) = explicit_effort {
-        next_cfg.thinking_effort = eff.as_str().to_owned();
+        eff.as_str().clone_into(&mut next_cfg.thinking_effort);
         next_opts.thinking_effort_override = Some(eff.as_str().to_owned());
     }
 
@@ -989,13 +1013,12 @@ async fn handle_provider_command(
         let active_id = state
             .active
             .as_ref()
-            .map(|l| l.stack.provider_spec.provider_id.as_str())
-            .unwrap_or("none");
+            .map_or("none", |live| live.stack.provider_spec.provider_id.as_str());
 
-        let compiled_count = statuses.iter().filter(|s| s.compiled).count();
+        let compiled_count = statuses.iter().filter(|status| status.compiled).count();
         let ready_count = statuses
             .iter()
-            .filter(|s| s.compiled && s.configured)
+            .filter(|status| status.compiled && status.configured)
             .count();
 
         send_notice(
@@ -1016,11 +1039,7 @@ async fn handle_provider_command(
                     let badge = match (st.compiled, st.configured) {
                         (true, true) => "[compiled][ready]".to_owned(),
                         (true, false) => {
-                            let hint = st
-                                .env_hints
-                                .first()
-                                .map(String::as_str)
-                                .unwrap_or("unconfigured");
+                            let hint = st.env_hints.first().map_or("unconfigured", String::as_str);
                             format!("[compiled][set {hint}]")
                         }
                         (false, _) => "[not compiled]".to_owned(),
@@ -1047,7 +1066,7 @@ async fn handle_provider_command(
     let Some(kind) = ProviderKind::parse(arg) else {
         let names = ProviderKind::ALL
             .iter()
-            .map(|k| k.as_str())
+            .map(|kind| kind.as_str())
             .collect::<Vec<_>>()
             .join(", ");
         send_notice(
@@ -1076,7 +1095,7 @@ async fn handle_provider_command(
     let prev_kind = state
         .active
         .as_ref()
-        .map(|l| l.stack.provider_spec.kind)
+        .map(|live| live.stack.provider_spec.kind)
         .or_else(|| {
             state
                 .opts
@@ -1119,17 +1138,17 @@ async fn handle_tools_command(state: &TuiWorkerState) {
 
     let tool_entries: Vec<_> = all_module_entries()
         .into_iter()
-        .filter(|e| e.slot == ModuleSlot::Tool)
+        .filter(|entry| entry.slot == ModuleSlot::Tool)
         .collect();
     let compiled: Vec<&str> = tool_entries
         .iter()
-        .filter(|e| e.compiled)
-        .map(|e| e.short_name)
+        .filter(|entry| entry.compiled)
+        .map(|entry| entry.short_name)
         .collect();
     let dynamic_only: Vec<&str> = tool_entries
         .iter()
-        .filter(|e| !e.compiled)
-        .filter_map(|e| e.store_module_id)
+        .filter(|entry| !entry.compiled)
+        .filter_map(|entry| entry.store_module_id)
         .collect();
 
     send_notice(
@@ -1178,19 +1197,17 @@ async fn handle_tools_command(state: &TuiWorkerState) {
 async fn handle_memory_command(state: &TuiWorkerState, arg: &str) {
     let mem_choice = state.opts.memory_override.unwrap_or(state.cfg.memory);
     let query = (!arg.is_empty()).then_some(arg);
-    let scope = state
-        .active
-        .as_ref()
-        .map(|l| l.stack.coordinator.context_scope().clone())
-        .unwrap_or_else(|| {
+    let scope = state.active.as_ref().map_or_else(
+        || {
             resolve_workspace_policy(
                 &state.opts.workspace,
                 &state.opts.data_dir,
                 state.opts.explicit_data_dir,
             )
-            .map(|(s, _)| s)
-            .unwrap_or(ExecutionContextScope::UserGlobal)
-        });
+            .map_or(ExecutionContextScope::UserGlobal, |(scope, _)| scope)
+        },
+        |live| live.stack.coordinator.context_scope().clone(),
+    );
 
     match query_memory_status_and_recall(&state.opts.data_dir, mem_choice, &scope, query, 5) {
         Ok(report) => {
@@ -1283,6 +1300,10 @@ async fn handle_mode_command(
     switch_mode(state, next_mode, shutdown_rx).await
 }
 
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "a closed UI receiver means the session is shutting down"
+)]
 async fn switch_mode(
     state: &mut TuiWorkerState,
     next_mode: ExecutionModeChoice,
@@ -1346,7 +1367,7 @@ async fn handle_goal_command(
 
     let mut next_opts = state.opts.clone();
     next_opts.goal_override = next_goal.clone();
-    state.current_goal = next_goal.clone();
+    state.current_goal.clone_from(&next_goal);
 
     if state.active.is_some() {
         let shutdown = hot_swap_stack(
@@ -1462,7 +1483,7 @@ async fn handle_btw_command(
 
     let res = tokio::select! {
         biased;
-        _ = wait_for_shutdown(shutdown_rx) => return true,
+        () = wait_for_shutdown(shutdown_rx) => return true,
         ans = live.stack.coordinator.run_side_question(arg) => ans,
     };
 
@@ -1495,7 +1516,7 @@ async fn handle_doctor_command(state: &TuiWorkerState) {
     let statuses = discover_provider_statuses(state.opts.oms_agent_dir.as_deref());
     let ready_providers = statuses
         .iter()
-        .filter(|s| s.compiled && s.configured)
+        .filter(|status| status.compiled && status.configured)
         .count();
 
     let linked_kernels = 4usize
@@ -1586,8 +1607,7 @@ async fn handle_status_command(state: &TuiWorkerState) {
     let goal_part = state
         .current_goal
         .as_deref()
-        .map(|g| format!(" · goal={g}"))
-        .unwrap_or_default();
+        .map_or_default(|goal| format!(" · goal={goal}"));
 
     let summary = match &state.active {
         Some(live) => format!(
@@ -1627,6 +1647,10 @@ async fn handle_status_command(state: &TuiWorkerState) {
 /// `ActiveRuntimeStack` with updated options, update top powerline chrome LIVE, and post a
 /// confirmation notice (`H26`, `L5`).
 /// Returns `true` if shutdown was signaled while rebuilding.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "a closed UI receiver means the session is shutting down"
+)]
 async fn hot_swap_stack(
     state: &mut TuiWorkerState,
     next_cfg: OmsNextConfig,
@@ -1653,13 +1677,13 @@ async fn hot_swap_stack(
     // 2. Build the new live runtime stack (interruptible on shutdown).
     let build_res = tokio::select! {
         biased;
-        _ = wait_for_shutdown(shutdown_rx) => return true,
-        res = launch_live_stack(
+        () = wait_for_shutdown(shutdown_rx) => return true,
+        res = Box::pin(launch_live_stack(
             &next_cfg,
             &next_opts,
             Arc::clone(&state.approval_impl),
             state.update_tx.clone(),
-        ) => res,
+        )) => res,
     };
 
     match build_res {
@@ -1728,13 +1752,13 @@ async fn hot_swap_stack(
             if had_previous {
                 let restore_res = tokio::select! {
                     biased;
-                    _ = wait_for_shutdown(shutdown_rx) => return true,
-                    res = launch_live_stack(
+                    () = wait_for_shutdown(shutdown_rx) => return true,
+                    res = Box::pin(launch_live_stack(
                         &prev_cfg,
                         &prev_opts,
                         Arc::clone(&state.approval_impl),
                         state.update_tx.clone(),
-                    ) => res,
+                    )) => res,
                 };
                 if let Ok(restored) = restore_res {
                     let display_name = restored.stack.provider_spec.display_name.clone();
@@ -1782,21 +1806,24 @@ async fn hot_swap_stack(
 }
 
 fn active_mode(state: &TuiWorkerState) -> ExecutionModeChoice {
-    state
-        .active
-        .as_ref()
-        .map(|l| l.stack.mode)
-        .unwrap_or_else(|| state.opts.mode_override.unwrap_or(state.cfg.mode))
+    state.active.as_ref().map_or_else(
+        || state.opts.mode_override.unwrap_or(state.cfg.mode),
+        |live| live.stack.mode,
+    )
 }
 
 fn collapse_single_line(raw: &str) -> String {
     raw.lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty())
+        .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join(" | ")
 }
 
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "a closed UI receiver means the session is shutting down"
+)]
 async fn send_notice(
     tx: &mpsc::Sender<InteractiveRuntimeUpdate>,
     level: NoticeLevel,
@@ -1812,6 +1839,10 @@ async fn send_notice(
         .await;
 }
 
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "a closed UI receiver means the session is shutting down"
+)]
 async fn send_multiline_notice(
     tx: &mpsc::Sender<InteractiveRuntimeUpdate>,
     level: NoticeLevel,
@@ -1819,7 +1850,11 @@ async fn send_multiline_notice(
     message: &str,
 ) {
     let mut sent_any = false;
-    for line in message.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for line in message
+        .lines()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
         sent_any = true;
         let _ = tx
             .send(InteractiveRuntimeUpdate::Notice {
@@ -1849,16 +1884,21 @@ fn format_memory_report(report: &MemoryInspectionReport, query: Option<&str>) ->
         report.backend, report.scope_label, report.entry_count
     );
     if report.notes_count > 0 {
-        header.push_str(&format!(" · notes={}", report.notes_count));
+        header.push_str(" · notes=");
+        header.push_str(&report.notes_count.to_string());
     }
     if report.fts_total_count > 0 {
-        header.push_str(&format!(" · fts_total={}", report.fts_total_count));
+        header.push_str(" · fts_total=");
+        header.push_str(&report.fts_total_count.to_string());
     }
     if let Some(path) = &report.db_path {
-        header.push_str(&format!(" · db={path}"));
+        header.push_str(" · db=");
+        header.push_str(path);
     }
-    if let Some(q) = query {
-        header.push_str(&format!(" · query=\"{q}\""));
+    if let Some(text) = query {
+        header.push_str(" · query=\"");
+        header.push_str(text);
+        header.push('"');
     }
     lines.push(header);
 
@@ -1877,8 +1917,7 @@ fn format_memory_report(report: &MemoryInspectionReport, query: Option<&str>) ->
                 .or_else(|| item.get("summary"))
                 .or_else(|| item.get("text"))
                 .and_then(Value::as_str)
-                .map(collapse_single_line)
-                .unwrap_or_else(|| item.to_string());
+                .map_or_else(|| item.to_string(), collapse_single_line);
             let preview: String = text.chars().take(120).collect();
             if let Some(key) = item.get("key").and_then(Value::as_str) {
                 lines.push(format!("[{}] {key}: {preview}", idx + 1));
@@ -1894,13 +1933,10 @@ fn format_memory_report(report: &MemoryInspectionReport, query: Option<&str>) ->
 fn format_beads_report(report: &BeadsSummaryReport) -> Vec<String> {
     let mut lines = Vec::new();
     if !report.initialized {
-        lines.push(
-            report
-                .hint
-                .as_deref()
-                .map(collapse_single_line)
-                .unwrap_or_else(|| "Beads DAG not initialized in workspace yet.".to_owned()),
-        );
+        lines.push(report.hint.as_deref().map_or_else(
+            || "Beads DAG not initialized in workspace yet.".to_owned(),
+            collapse_single_line,
+        ));
         return lines;
     }
 
@@ -1915,8 +1951,8 @@ fn format_beads_report(report: &BeadsSummaryReport) -> Vec<String> {
     ));
 
     for item in report.ready_preview.iter().take(5) {
-        if let Some(s) = item.as_str() {
-            lines.push(format!("• {s}"));
+        if let Some(summary) = item.as_str() {
+            lines.push(format!("• {summary}"));
         } else {
             let id = item.get("id").and_then(Value::as_str).unwrap_or("bead");
             let title = item.get("title").and_then(Value::as_str).unwrap_or("");
@@ -1933,15 +1969,10 @@ fn format_beads_report(report: &BeadsSummaryReport) -> Vec<String> {
 
 fn format_board_report(report: &BoardSummaryReport) -> Vec<String> {
     if !report.initialized {
-        return vec![
-            report
-                .hint
-                .as_deref()
-                .map(collapse_single_line)
-                .unwrap_or_else(|| {
-                    format!("Governed Board not initialized yet ({}).", report.db_path)
-                }),
-        ];
+        return vec![report.hint.as_deref().map_or_else(
+            || format!("Governed Board not initialized yet ({}).", report.db_path),
+            collapse_single_line,
+        )];
     }
 
     vec![format!(
