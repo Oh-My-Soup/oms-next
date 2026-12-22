@@ -1,0 +1,48 @@
+# First steps of every Rust job of the OMS repos: checkout, sibling repos, toolchain and cache.
+name: Set up an OMS repo
+description: Checks out the calling repo and its sibling repos, and installs Rust with a cache
+
+inputs:
+  siblings:
+    description: Repos to clone next to the calling repo, separated by spaces
+    default: ""
+  cache:
+    description: Restore and save the Cargo cache
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        path: ${{ github.event.repository.name }}
+        persist-credentials: false
+
+    - name: Clone sibling repos
+      if: inputs.siblings != ''
+      shell: bash
+      env:
+        BRANCH: ${{ github.head_ref || github.ref_name }}
+        OWNER: ${{ github.repository_owner }}
+        SIBLINGS: ${{ inputs.siblings }}
+      run: |
+        # A sibling branch or tag with the same name wins, so a change across repos is tested together.
+        for sibling in $SIBLINGS; do
+          url="https://github.com/$OWNER/$sibling"
+          git clone --quiet --depth 1 --branch "$BRANCH" "$url" 2>/dev/null ||
+            git clone --quiet --depth 1 "$url"
+        done
+
+    - name: Install Rust
+      shell: bash
+      working-directory: ${{ github.event.repository.name }}
+      run: |
+        rustup toolchain install
+        # Libraries do not commit a lock file.
+        if [ -f Cargo.lock ]; then echo "LOCKED=--locked" >> "$GITHUB_ENV"; fi
+
+    - if: inputs.cache == 'true'
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        workspaces: ${{ github.event.repository.name }}
+        save-if: ${{ github.ref == 'refs/heads/main' }}

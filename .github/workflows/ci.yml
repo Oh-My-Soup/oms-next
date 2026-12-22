@@ -19,7 +19,7 @@ concurrency:
 jobs:
   rust:
     name: Rust
-    uses: ./.github/workflows/rust.yml
+    uses: $/.github/workflows/rust.yml
     with:
       each-feature: true
       siblings: >-
@@ -31,3 +31,19 @@ jobs:
         oms-provider-xai
         oms-tool-board oms-tool-browser oms-tool-dap oms-tool-desktop oms-tool-files oms-tool-lsp
         oms-tool-mcp-bridge oms-tool-re-disasm oms-tool-shell oms-tool-ssh
+
+  workflows:
+    name: Workflows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: zizmor@1.33.1
+
+      - name: Check the workflows
+        run: zizmor --offline .github

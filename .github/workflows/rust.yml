@@ -8,10 +8,6 @@ on:
         description: Repos to clone next to the calling repo, separated by spaces
         type: string
         default: ""
-      systems:
-        description: Runner images, as a JSON list
-        type: string
-        default: '["ubuntu-24.04", "macos-15", "windows-2025"]'
       each-feature:
         description: Also lint every Cargo feature on its own
         type: boolean
@@ -25,73 +21,75 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check:
-    name: ${{ matrix.system }}
-    runs-on: ${{ matrix.system }}
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        system: ${{ fromJSON(inputs.systems) }}
-    defaults:
-      run:
-        shell: bash
-        working-directory: ${{ github.event.repository.name }}
-    env:
-      REPO: ${{ github.event.repository.name }}
+  format:
+    name: Format
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: ${{ env.REPO }}
           persist-credentials: false
 
-      - name: Clone sibling repos
-        if: inputs.siblings != ''
-        working-directory: .
-        env:
-          BRANCH: ${{ github.head_ref || github.ref_name }}
-          OWNER: ${{ github.repository_owner }}
-          SIBLINGS: ${{ inputs.siblings }}
-        run: |
-          # A sibling branch with the same name wins, so a change across repos is tested together.
-          for sibling in $SIBLINGS; do
-            url="https://github.com/$OWNER/$sibling"
-            git clone --quiet --depth 1 --branch "$BRANCH" "$url" 2>/dev/null ||
-              git clone --quiet --depth 1 "$url"
-          done
-
-      - name: Install Rust
-        run: |
-          rustup toolchain install
-          # Libraries do not commit a lock file.
-          if [ -f Cargo.lock ]; then echo "LOCKED=--locked" >> "$GITHUB_ENV"; fi
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
-          workspaces: ${{ env.REPO }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Install format and feature tools
-        if: runner.os == 'Linux'
-        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
-        with:
-          tool: taplo@0.10.0,cargo-hack
+          tool: taplo@0.10.0
 
       - name: Check formatting
-        if: runner.os == 'Linux'
         run: |
           rustup toolchain install nightly-2026-11-22 --profile minimal --component rustfmt
           cargo +nightly-2026-11-22 fmt --check
           taplo fmt --check
+
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x64, runner: ubuntu-24.04 }
+          - { name: Linux ARM64, runner: ubuntu-24.04-arm }
+          - { name: macOS x64, runner: macos-15-intel }
+          - { name: macOS ARM64, runner: macos-15 }
+          - { name: Windows x64, runner: windows-2025 }
+          - { name: Windows ARM64, runner: windows-11-arm }
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ github.event.repository.name }}
+    steps:
+      - uses: $/.github/actions/setup
+        with:
+          siblings: ${{ inputs.siblings }}
 
       - name: Lint
         run: |
           cargo clippy $LOCKED --workspace --all-targets -- --deny warnings
           cargo clippy $LOCKED --workspace --all-targets --all-features -- --deny warnings
 
-      - name: Lint each feature
-        if: inputs.each-feature && runner.os == 'Linux'
-        run: cargo hack clippy $LOCKED --package "$REPO" --each-feature --all-targets -- --deny warnings
-
       - name: Test
         run: cargo test $LOCKED --workspace --all-features --no-fail-fast
+
+  features:
+    name: Each feature
+    if: inputs.each-feature
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ github.event.repository.name }}
+    steps:
+      - uses: $/.github/actions/setup
+        with:
+          siblings: ${{ inputs.siblings }}
+
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-hack
+
+      - name: Lint each feature
+        env:
+          PACKAGE: ${{ github.event.repository.name }}
+        run: cargo hack clippy $LOCKED --package "$PACKAGE" --each-feature --all-targets -- --deny warnings

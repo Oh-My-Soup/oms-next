@@ -4,7 +4,7 @@ OMS is a terminal coding agent written in Rust. This repo builds the `oms-next` 
 
 ## Supported systems
 
-OMS runs on Linux, macOS and Windows. Linux is used most. Support for macOS and Windows is new.
+OMS runs on Linux, macOS and Windows, on x64 and ARM64. Linux is used most. Support for macOS and Windows is new.
 
 | | Linux | macOS | Windows |
 | --- | --- | --- | --- |

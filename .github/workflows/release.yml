@@ -1,0 +1,106 @@
+# Builds `oms-next` with every feature for each supported system. A version tag also creates a draft
+# release with the programs. Started by hand, it only attaches them to the run.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        # Programs built on the older Ubuntu also run on systems with an older glibc.
+        include:
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-22.04-arm }
+          - { target: x86_64-apple-darwin, runner: macos-15-intel }
+          - { target: aarch64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-pc-windows-msvc, runner: windows-2025 }
+          - { target: aarch64-pc-windows-msvc, runner: windows-11-arm }
+    defaults:
+      run:
+        shell: bash
+        working-directory: oms-next
+    env:
+      PACKAGE: oms-next-${{ matrix.target }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: $/.github/actions/setup
+        with:
+          cache: "false"
+          siblings: >-
+            oms-contracts oms-engine oms-platform oms-store-dev
+            oms-frontend-acp oms-frontend-tui
+            oms-memory-mnemopi oms-middleware-core oms-observer-observational
+            oms-provider-anthropic oms-provider-azure oms-provider-bedrock oms-provider-google
+            oms-provider-ollama oms-provider-openai oms-provider-openrouter oms-provider-vertex
+            oms-provider-xai
+            oms-tool-board oms-tool-browser oms-tool-dap oms-tool-desktop oms-tool-files oms-tool-lsp
+            oms-tool-mcp-bridge oms-tool-re-disasm oms-tool-shell oms-tool-ssh
+
+      - name: Build
+        run: |
+          rustup target add "$TARGET"
+          # Programs for Windows then need no separate Visual C++ runtime.
+          if [[ "$RUNNER_OS" == Windows ]]; then export RUSTFLAGS="-C target-feature=+crt-static"; fi
+          cargo build --locked --release --features full --target "$TARGET"
+
+      - name: Pack
+        run: |
+          mkdir "$PACKAGE"
+          cp LICENSE README.md "$PACKAGE"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp "target/$TARGET/release/oms-next.exe" "$PACKAGE"
+            archive="$PACKAGE.zip"
+            7z a "$archive" "$PACKAGE"
+          else
+            cp "target/$TARGET/release/oms-next" "$PACKAGE"
+            archive="$PACKAGE.tar.gz"
+            tar -czf "$archive" "$PACKAGE"
+          fi
+          "$PACKAGE/oms-next" --version
+          openssl dgst -sha256 -r "$archive" > "$archive.sha256"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.PACKAGE }}
+          path: |
+            oms-next/${{ env.PACKAGE }}.tar.gz*
+            oms-next/${{ env.PACKAGE }}.zip*
+          if-no-files-found: error
+
+  draft:
+    name: Draft release
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          merge-multiple: true
+
+      - name: Create a draft release
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" --draft --verify-tag --generate-notes --title "$TAG" oms-next-*
