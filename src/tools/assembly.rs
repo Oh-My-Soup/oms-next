@@ -473,27 +473,34 @@ pub async fn assemble_tools(
     }
 
     // Auto-load any authorized active modules installed in the local store for `context_scope`.
-    if let Ok(profile) = store_mgr.show_profile(context_scope) {
-        for active in profile.active_modules {
-            let mid = active.identity.module_id.as_str().to_owned();
-            if active.grant_check.is_authorized() && loaded_store_ids.insert(mid.clone()) {
-                if let Err(err) = host
-                    .load_active_from_store_any(
-                        store_mgr,
-                        &mid,
-                        context_scope,
-                        policy_epoch,
-                        auth_domain,
-                        Arc::clone(&fs_broker),
-                        WasmComponentConfig::default(),
-                        &mut registry,
-                    )
-                    .await
-                {
-                    skipped_notices.push(format!(
-                        "Skipped auto-loading active store module `{mid}`: {err}"
-                    ));
-                }
+    let active_modules = match store_mgr.show_profile(context_scope) {
+        Ok(profile) => profile.active_modules,
+        Err(error) => {
+            skipped_notices.push(format!(
+                "Skipped every active store module: the installed profile cannot be read: {error}"
+            ));
+            Vec::new()
+        }
+    };
+    for active in active_modules {
+        let mid = active.identity.module_id.as_str().to_owned();
+        if active.grant_check.is_authorized() && loaded_store_ids.insert(mid.clone()) {
+            if let Err(err) = host
+                .load_active_from_store_any(
+                    store_mgr,
+                    &mid,
+                    context_scope,
+                    policy_epoch,
+                    auth_domain,
+                    Arc::clone(&fs_broker),
+                    WasmComponentConfig::default(),
+                    &mut registry,
+                )
+                .await
+            {
+                skipped_notices.push(format!(
+                    "Skipped auto-loading active store module `{mid}`: {err}"
+                ));
             }
         }
     }
@@ -511,4 +518,54 @@ pub async fn assemble_tools(
         active_tool_ids,
         skipped_notices,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use oms_security_runtime::LiveEpochFence;
+    use oms_store::HostGrantStore;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn store_modules_are_not_left_out_without_a_notice() {
+        let dir = std::env::temp_dir().join(format!("oms-next-profile-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = StoreManager::new(
+            dir.clone(),
+            HostGrantStore::open_for_data_dir(&dir).unwrap(),
+        );
+        let scope = ExecutionContextScope::UserGlobal;
+        let notices = async || {
+            assemble_tools(
+                &ToolPackPreset::None,
+                &dir,
+                false,
+                &dir,
+                &store,
+                &scope,
+                PolicyEpoch::initial(),
+                &AuthorizationDomain::new("test").unwrap(),
+                Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
+                &[],
+                &OmsNextConfig::default(),
+                false,
+            )
+            .await
+            .unwrap()
+            .skipped_notices
+        };
+        assert_eq!(notices().await, [] as [String; 0]);
+
+        let pointer = store.active_pointer_path("oms/tool-files", &scope);
+        fs::create_dir_all(pointer.parent().unwrap()).unwrap();
+        fs::write(pointer, "not json").unwrap();
+        let notices = notices().await;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("cannot be read"), "{notices:?}");
+        drop(store);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
