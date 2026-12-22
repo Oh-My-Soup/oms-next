@@ -400,6 +400,39 @@ mod run {
         );
     }
 
+    /// `head` does this once it has enough.
+    #[test]
+    fn a_reader_that_closes_the_pipe_does_not_crash_the_run() {
+        let dir = TempDir::new();
+        let workspace = dir.path("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let (endpoint, server) = serve_one_completion(&["first\n", "second\n"]);
+        let mut child = set_home(
+            &mut Command::new(env!("CARGO_BIN_EXE_oms-next")),
+            &dir.path("home"),
+        )
+        .env("OPENAI_API_KEY", "sk-test-ops-cli-0123456789")
+        .args(["run", "hello", "--workspace"])
+        .arg(&workspace)
+        .arg("--data-dir")
+        .arg(dir.path("data"))
+        .args(["--provider", "openai", "--model", "mock-model"])
+        .args(["--endpoint", &endpoint, "--tools", "none"])
+        .args(["--memory", "off", "--observer", "off"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+        drop(child.stdout.take());
+        let output = child.wait_with_output().unwrap();
+        server.join().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("failed to write the answer"), "{stderr}");
+        assert!(!stderr.contains("panicked"), "{stderr}");
+    }
+
     #[test]
     fn skipped_notices_are_printed_to_stderr_without_control_sequences() {
         for json_output in [false, true] {
