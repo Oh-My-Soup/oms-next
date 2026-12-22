@@ -41,6 +41,7 @@ use super::ThinkingDeltaHook;
     feature = "provider-xai",
 ))]
 use super::discovery::non_empty_env;
+use super::endpoints::hide_url_secrets;
 use crate::config::OmsResult;
 
 pub(super) fn build_redactor_for_secrets(
@@ -101,10 +102,18 @@ pub(super) fn provider_capabilities(
     target_url: &str,
     secret_handle: Option<&SecretHandleId>,
 ) -> OmsResult<Vec<CapabilitySpec>> {
-    let parsed = Url::parse(target_url)
-        .map_err(|error| format!("invalid provider endpoint URL `{target_url}`: {error}"))?;
-    let origin = canonical_origin(&parsed)
-        .map_err(|error| format!("invalid provider endpoint origin `{target_url}`: {error}"))?;
+    let parsed = Url::parse(target_url).map_err(|error| {
+        format!(
+            "invalid provider endpoint URL `{}`: {error}",
+            hide_url_secrets(target_url)
+        )
+    })?;
+    let origin = canonical_origin(&parsed).map_err(|error| {
+        format!(
+            "invalid provider endpoint origin `{}`: {error}",
+            hide_url_secrets(target_url)
+        )
+    })?;
     let secret_use = secret_handle.map(|handle| CapabilitySpec::SecretUse {
         secret_handle: handle.clone(),
         destination_origin: origin.clone(),
@@ -153,10 +162,18 @@ pub(super) fn build_http_broker(
         account,
     }) = secret
     {
-        let parsed = Url::parse(target_url)
-            .map_err(|error| format!("invalid provider endpoint URL `{target_url}`: {error}"))?;
-        let origin = canonical_origin(&parsed)
-            .map_err(|error| format!("invalid provider endpoint origin `{target_url}`: {error}"))?;
+        let parsed = Url::parse(target_url).map_err(|error| {
+            format!(
+                "invalid provider endpoint URL `{}`: {error}",
+                hide_url_secrets(target_url)
+            )
+        })?;
+        let origin = canonical_origin(&parsed).map_err(|error| {
+            format!(
+                "invalid provider endpoint origin `{}`: {error}",
+                hide_url_secrets(target_url)
+            )
+        })?;
         let expires_at = jwt_expiry_unix_ms(&value);
         if expires_at.is_some_and(|expires_at| SystemClock.now_unix_ms() >= expires_at) {
             return Err(format!(
@@ -242,34 +259,14 @@ fn decode_base64url(text: &str) -> Option<Vec<u8>> {
     feature = "provider-xai",
 ))]
 pub(super) fn require_first_env(
-    vars: &[&str],
+    vars: &[&'static str],
     provider_label: &str,
 ) -> OmsResult<(&'static str, String)> {
-    // Preserve static names via lookup across provided slice.
-    for &name in vars {
-        if let Some(val) = non_empty_env(name) {
-            return Ok((
-                match name {
-                    "OPENAI_API_KEY" => "OPENAI_API_KEY",
-                    "ANTHROPIC_API_KEY" => "ANTHROPIC_API_KEY",
-                    "ANTHROPIC_OAUTH_TOKEN" => "ANTHROPIC_OAUTH_TOKEN",
-                    "GEMINI_API_KEY" => "GEMINI_API_KEY",
-                    "GOOGLE_API_KEY" => "GOOGLE_API_KEY",
-                    "GOOGLE_OAUTH_ACCESS_TOKEN" => "GOOGLE_OAUTH_ACCESS_TOKEN",
-                    "AWS_BEARER_TOKEN_BEDROCK" => "AWS_BEARER_TOKEN_BEDROCK",
-                    "AWS_ACCESS_KEY_ID" => "AWS_ACCESS_KEY_ID",
-                    "AWS_SECRET_ACCESS_KEY" => "AWS_SECRET_ACCESS_KEY",
-                    "AZURE_OPENAI_API_KEY" => "AZURE_OPENAI_API_KEY",
-                    "AZURE_OPENAI_ENTRA_TOKEN" => "AZURE_OPENAI_ENTRA_TOKEN",
-                    "GOOGLE_CLOUD_PROJECT" => "GOOGLE_CLOUD_PROJECT",
-                    "VERTEX_ACCESS_TOKEN" => "VERTEX_ACCESS_TOKEN",
-                    "OPENROUTER_API_KEY" => "OPENROUTER_API_KEY",
-                    "XAI_API_KEY" => "XAI_API_KEY",
-                    _ => "PROVIDER_SECRET",
-                },
-                val,
-            ));
-        }
+    if let Some(found) = vars
+        .iter()
+        .find_map(|&name| Some((name, non_empty_env(name)?)))
+    {
+        return Ok(found);
     }
     Err(format!(
         "missing credentials for `{provider_label}` provider: set {}",
@@ -407,6 +404,13 @@ mod tests {
         assert_eq!(
             redactor.redact_bytes(format!("deploy src/localxx with {secret}").as_bytes()),
             b"deploy src/localxx with [REDACTED]"
+        );
+
+        let jwt_sized = format!("sk-{}", "x".repeat(DEFAULT_MAX_PATTERN_BYTES));
+        let redactor = build_redactor_for_secrets(&[("api_key", &jwt_sized)]).unwrap();
+        assert_eq!(
+            redactor.redact_bytes(format!("err: {jwt_sized} leaked").as_bytes()),
+            b"err: [REDACTED] leaked"
         );
     }
 }

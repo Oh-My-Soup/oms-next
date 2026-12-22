@@ -63,7 +63,7 @@ pub(super) fn build_vertex_provider(
     )
     .with_redirect_policy(RedirectPolicy::DenyAll);
 
-    // `M16`: Use the single endpoint already resolved with strict
+    // Use the single endpoint already resolved with strict
     // `cli_endpoint -> cfg.endpoint_override -> env VERTEX_ENDPOINT -> default` precedence
     // (never re-reading env first and cleanly handling both base URLs and full `:streamGenerateContent` URLs).
     let normalized_spec_base = normalize_vertex_base_url(&spec.endpoint_url);

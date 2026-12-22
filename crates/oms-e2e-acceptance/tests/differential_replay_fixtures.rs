@@ -1,5 +1,5 @@
 //! RFC-0001 v5 Phase 2 Cross-Provider Differential Replay & Cache-Identity Conformance Fixtures
-//! (§4.4 Slot 1, §6.2, Astra 6.3 R9–R11 & R25).
+//! (§4.4 Slot 1, §6.2, R9–R11 & R25).
 //!
 //! Exercises the real `oms-provider-anthropic`, `oms-provider-openai`, `oms-provider-google`,
 //! and `oms-kernel` implementations side-by-side across 6 conformance fixtures:

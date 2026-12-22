@@ -62,7 +62,7 @@ oms-middleware-core = { path = "../../../oms-middleware-core" }
 oms-frontend-tui = { path = "../../../oms-frontend-tui" }
 oms-frontend-acp = { path = "../../../oms-frontend-acp" }
 
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 crossterm = "0.28"
 futures-util = "0.3"
 hex = "0.4"

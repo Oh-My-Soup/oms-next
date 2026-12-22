@@ -18,7 +18,7 @@ use super::{
         HttpSecret, build_account_affinity, build_http_broker, build_key_affinity,
         build_redactor_for_secrets, provider_capabilities, require_first_env,
     },
-    endpoints::normalize_anthropic_endpoint,
+    endpoints::{hide_url_secrets, normalize_anthropic_endpoint},
     replay::session_replay_store,
 };
 use crate::config::OmsResult;
@@ -42,8 +42,12 @@ pub(super) fn build_anthropic_provider(
     let secret_handle = SecretHandleId::new("anthropic-api-key")
         .map_err(|error| format!("invalid secret handle: {error}"))?;
     let endpoint = normalize_anthropic_endpoint(&spec.endpoint_url);
-    let parsed = Url::parse(&endpoint)
-        .map_err(|error| format!("invalid Anthropic endpoint URL `{endpoint}`: {error}"))?;
+    let parsed = Url::parse(&endpoint).map_err(|error| {
+        format!(
+            "invalid Anthropic endpoint URL `{}`: {error}",
+            hide_url_secrets(&endpoint)
+        )
+    })?;
     let allowed_paths = if parsed.path().starts_with('/') && !parsed.path().is_empty() {
         vec![parsed.path().to_owned()]
     } else {

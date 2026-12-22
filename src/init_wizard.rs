@@ -117,36 +117,8 @@ fn parse_csv_modules(raw: &str) -> OmsResult<Vec<String>> {
 }
 
 /// Interactive or scripted zero-bloat setup wizard (`oms-next init`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "public signature mirrors the `init` command line flags"
-)]
-pub fn run_init_wizard(
-    cfg: &mut OmsNextConfig,
-    non_interactive: bool,
-    apply: bool,
-    release: bool,
-    modules_arg: Option<&str>,
-    provider_arg: Option<&str>,
-    model_arg: Option<&str>,
-    theme_arg: Option<&str>,
-    shape_arg: Option<&str>,
-) -> OmsResult<()> {
-    run_init_wizard_with_path(
-        cfg,
-        None,
-        non_interactive,
-        apply,
-        release,
-        modules_arg,
-        provider_arg,
-        model_arg,
-        theme_arg,
-        shape_arg,
-    )
-}
-
-/// Internal variant supporting explicit `--config <path>` targeting without touching `~/.config`.
+///
+/// Saves to `config_path`, or to the default path if it is `None`.
 #[expect(
     clippy::too_many_arguments,
     reason = "public signature mirrors the `init` command line flags"

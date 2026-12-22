@@ -92,7 +92,7 @@ pub(super) async fn launch_live_stack(
     let (coord_event_tx, mut coord_event_rx) =
         broadcast::channel::<EngineEvent>(DEFAULT_EVENT_CHANNEL_CAPACITY);
 
-    // `M7`: Do NOT wire an out-of-band `AtomicU64` turn-ID thinking callback.
+    // Do NOT wire an out-of-band `AtomicU64` turn-ID thinking callback.
     // All providers emit `ProviderEvent::ReasoningDelta`, which `SessionCoordinator`
     // redacts and emits as canonical `EngineEvent::AssistantReasoningDelta` bound to
     // the exact `(run_id, turn_id)`.
@@ -243,7 +243,11 @@ pub(super) async fn wait_for_forwarder_terminal(
 
 /// Tear down the active observer + confined tool host + coordinator cleanly, rebuild
 /// `ActiveRuntimeStack` with updated options, update top powerline chrome LIVE, and post a
-/// confirmation notice (`H26`, `L5`).
+/// confirmation notice.
+///
+/// `state` changes only if the new stack runs. Otherwise the previous one comes back, or at least
+/// its session is kept for the next switch.
+///
 /// Returns `true` if shutdown was signaled while rebuilding.
 #[expect(
     clippy::let_underscore_must_use,
@@ -360,7 +364,20 @@ pub(super) async fn hot_swap_stack(
                         state.update_tx.clone(),
                     )) => res,
                 };
-                if let Ok(restored) = restore_res {
+                let restored = match restore_res {
+                    Ok(restored) => Some(restored),
+                    Err(restore_error) => {
+                        send_notice(
+                            &state.update_tx,
+                            NoticeLevel::Error,
+                            notice_code,
+                            &format!("The previous runtime did not start again: {restore_error}"),
+                        )
+                        .await;
+                        None
+                    }
+                };
+                if let Some(restored) = restored {
                     let display_name = restored.stack.provider_spec.display_name.clone();
                     let ctx_win = restored.stack.provider_spec.context_window_tokens.max(1);
                     let mode = restored.stack.mode;
@@ -385,6 +402,7 @@ pub(super) async fn hot_swap_stack(
                 }
             }
 
+            state.opts = prev_opts;
             state.offline_reason = Some(err);
             let fallback_lbl = if state.offline {
                 OFFLINE_MODEL_LABEL
@@ -402,5 +420,123 @@ pub(super) async fn hot_swap_stack(
                 .await;
             false
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "provider-ollama")]
+mod tests {
+    use std::{fs, path::Path};
+
+    use oms_runtime::AutoApproveTrustedChannel;
+
+    use super::{super::commands::handle_runtime_command, *};
+    use crate::config::{MemoryBackendChoice, ObserverChoice, ToolPackPreset};
+
+    /// A session with the model `first` of Ollama in `dir`, which is also the directory of the
+    /// catalog.
+    async fn running_session(
+        dir: &Path,
+    ) -> (TuiWorkerState, mpsc::Receiver<InteractiveRuntimeUpdate>) {
+        let workspace = dir.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let opts = RuntimeLaunchOptions {
+            workspace,
+            data_dir: dir.join("data"),
+            explicit_data_dir: true,
+            session_id: None,
+            branch_id: None,
+            require_existing_session: false,
+            provider_override: Some("ollama".to_owned()),
+            model_override: Some("first".to_owned()),
+            endpoint_override: Some("http://127.0.0.1:1".to_owned()),
+            thinking_effort_override: None,
+            tools_override: Some(ToolPackPreset::None),
+            memory_override: Some(MemoryBackendChoice::Off),
+            observer_override: Some(ObserverChoice::Off),
+            mode_override: None,
+            goal_override: None,
+            auto_approve: true,
+            yolo: false,
+            explicit_store_modules: Vec::new(),
+            oms_agent_dir: Some(dir.to_path_buf()),
+        };
+        let cfg = OmsNextConfig::default();
+        let approval_impl: Arc<dyn TrustedApprovalChannel> = Arc::new(AutoApproveTrustedChannel);
+        let (update_tx, updates) = mpsc::channel(1024);
+        let live = launch_live_stack(&cfg, &opts, Arc::clone(&approval_impl), update_tx.clone())
+            .await
+            .unwrap();
+        let state = TuiWorkerState {
+            cfg,
+            config_path: None,
+            opts,
+            approval_impl,
+            update_tx,
+            turn_cancel_rx: watch::channel(None).1,
+            active: Some(live),
+            current_effort: ThinkingEffort::High,
+            offline: false,
+            offline_reason: None,
+        };
+        (state, updates)
+    }
+
+    /// `OpenAI` runs on the same module as the catalog, but must not get its prompts.
+    #[cfg(feature = "provider-openai")]
+    #[tokio::test]
+    async fn a_switch_to_the_catalog_does_not_lead_to_another_provider() {
+        let dir = std::env::temp_dir().join(format!("oms-next-tui-catalog-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("models.yml"),
+            "providers:\n  own:\n    baseUrl: http://127.0.0.1:1/v1\n    apiKey: \"sk-own-0123456789\"\n    models:\n      - id: one\n      - id: two\n",
+        )
+        .unwrap();
+        let (mut state, _updates) = running_session(&dir).await;
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        // The last model does not exist, so the one before stays.
+        for (command, model) in [
+            ("/provider oms-catalog", "one"),
+            ("/model two", "two"),
+            ("/model oms-catalog/one", "one"),
+            ("/model typo", "one"),
+        ] {
+            handle_runtime_command(&mut state, command, &mut shutdown_rx).await;
+            let spec = &state.active.as_ref().unwrap().stack.provider_spec;
+            assert!(spec.from_oms_catalog, "{command}");
+            assert_eq!(spec.model_id, model, "{command}");
+        }
+        teardown_live_stack(state.active.take()).await;
+        drop(state);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_switch_keeps_the_session_and_the_goal_in_use() {
+        let dir = std::env::temp_dir().join(format!("oms-next-tui-switch-{}", std::process::id()));
+        let workspace = dir.join("workspace");
+        let (mut state, mut updates) = running_session(&dir).await;
+        let session_id = state.active.as_ref().unwrap().stack.session_id;
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        // Without the workspace neither the new nor the old runtime starts.
+        fs::remove_dir(&workspace).unwrap();
+        handle_runtime_command(&mut state, "/goal win", &mut shutdown_rx).await;
+        assert!(state.active.is_none());
+        assert_eq!(state.opts.goal_override, None);
+        while let Ok(update) = updates.try_recv() {
+            let text = format!("{update:?}");
+            assert!(!text.contains("goal applied"), "{text}");
+        }
+
+        fs::create_dir(&workspace).unwrap();
+        handle_runtime_command(&mut state, "/model second", &mut shutdown_rx).await;
+        let live = state.active.take().unwrap();
+        assert_eq!(live.stack.session_id, session_id);
+        assert_eq!(live.stack.provider_spec.model_id, "second");
+        teardown_live_stack(Some(live)).await;
+        drop(state);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

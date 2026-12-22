@@ -9,6 +9,7 @@ use std::{fmt, fs, path::Path};
 use oms_contracts::SessionId;
 #[cfg(feature = "observer-observational")]
 use oms_observer_observational::ObserverMetricsSnapshot;
+use oms_platform_user::canonicalize;
 #[cfg(feature = "observer-observational")]
 use oms_runtime::ObserverLosses;
 use serde::{Deserialize, Serialize};
@@ -19,7 +20,7 @@ const LOSSES_FILE: &str = "observer-losses.json";
 
 /// Events of one session that never reached the observer's server, by cause.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ObserverLossReport {
+pub(crate) struct ObserverLossReport {
     pub session_id: u64,
     pub recorded_at_unix_ms: u64,
     /// The observer did not take the event in time, or answered with an error.
@@ -67,14 +68,14 @@ impl ObserverLossReport {
     }
 
     /// All lost events.
-    pub fn total(&self) -> u64 {
+    fn total(&self) -> u64 {
         self.causes()
             .iter()
             .fold(0_u64, |sum, (_, count)| sum.saturating_add(*count))
     }
 
     /// Text for the user, or `None` if nothing was lost.
-    pub fn notice(&self) -> Option<String> {
+    pub(crate) fn notice(&self) -> Option<String> {
         (self.total() > 0).then(|| format!("Trajectory observer: {self}."))
     }
 
@@ -83,7 +84,7 @@ impl ObserverLossReport {
         let text = serde_json::to_vec(self)
             .map_err(|error| format!("failed formatting the observer losses: {error}"))?;
         // The file writer refuses to write inside a symlinked directory.
-        let real_dir = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        let real_dir = canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
         write_private_file(&real_dir.join(LOSSES_FILE), &text)
             .map_err(|error| format!("failed saving the observer losses: {error}"))
     }
@@ -109,7 +110,7 @@ impl fmt::Display for ObserverLossReport {
 }
 
 /// The report of the last session in `data_dir` that had an observer with a server.
-pub fn last_observer_losses(data_dir: &Path) -> Option<ObserverLossReport> {
+pub(crate) fn last_observer_losses(data_dir: &Path) -> Option<ObserverLossReport> {
     let text = fs::read(data_dir.join(LOSSES_FILE)).ok()?;
     serde_json::from_slice(&text).ok()
 }

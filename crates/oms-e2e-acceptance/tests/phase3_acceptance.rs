@@ -1525,7 +1525,7 @@ async fn phase3_scenario_04_signed_dev_store_installs_and_runs_confined_phase3_p
         .trim()
         .to_owned();
 
-    // 1. Cryptographically verify `/home/oms/oms-next/oms-store-dev/store-index.json` + `.sig`
+    // 1. Cryptographically verify `store-index.json` + `.sig` of the repository `oms-store-dev`:
     //    covers ALL 9 signed `ConfinedNative` modules (including all 7 Phase 3 packs!).
     let trusted_dev_root = TrustedStoreRoot::new(
         StoreTrustRootId::new("oms-store-dev").unwrap(),
@@ -1947,7 +1947,7 @@ async fn phase3_scenario_05_governed_board_dibs_halt_and_beads_dag_through_confi
     std::fs::create_dir_all(&workspace).unwrap();
     let context_arg = format!("project:{}", workspace.display());
 
-    // 1. Grant & install `oms/tool-board` from `/home/oms/oms-next/oms-store-dev` via CLI.
+    // 1. Grant & install `oms/tool-board` from the repository `oms-store-dev` via CLI.
     let grant_out = run_oms_cmd(
         &oms_bin,
         &[

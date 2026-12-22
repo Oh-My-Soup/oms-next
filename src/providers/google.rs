@@ -19,6 +19,7 @@ use super::{
         HttpSecret, build_account_affinity, build_http_broker, build_key_affinity,
         build_redactor_for_secrets, provider_capabilities, require_first_env,
     },
+    endpoints::hide_url_secrets,
     replay::session_replay_store,
 };
 use crate::config::OmsResult;
@@ -26,8 +27,12 @@ use crate::config::OmsResult;
 /// Path prefix that the key may be sent to: the models below the base URL, or the one method that
 /// a complete endpoint URL names.
 fn key_path(base_url: &str) -> OmsResult<String> {
-    let parsed = Url::parse(base_url)
-        .map_err(|error| format!("invalid Gemini endpoint URL `{base_url}`: {error}"))?;
+    let parsed = Url::parse(base_url).map_err(|error| {
+        format!(
+            "invalid Gemini endpoint URL `{}`: {error}",
+            hide_url_secrets(base_url)
+        )
+    })?;
     let path = parsed.path().trim_end_matches('/');
     Ok(
         if path.contains(":streamGenerateContent") || path.contains(":generateContent") {

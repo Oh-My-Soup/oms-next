@@ -278,7 +278,8 @@ pub(super) async fn handle_doctor_command(state: &TuiWorkerState) {
 
 pub(super) async fn handle_status_command(state: &TuiWorkerState) {
     let goal_part = state
-        .current_goal
+        .opts
+        .goal_override
         .as_deref()
         .map_or_default(|goal| format!(" · goal={goal}"));
 

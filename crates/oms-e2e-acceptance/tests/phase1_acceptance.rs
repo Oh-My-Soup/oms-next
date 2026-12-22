@@ -1961,7 +1961,7 @@ async fn scenario_07_unauthorized_fs_denied_by_both_broker_and_landlock() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(&outside_secret, workspace.join("escape_link")).unwrap();
 
-    // Install REAL signed `oms/tool-files` from `/home/oms/oms-next/oms-store-dev/`!
+    // Install the signed `oms/tool-files` from the repository `oms-store-dev`.
     let store_dev = oms_store_dev_dir();
     let pubkey_hex = std::fs::read_to_string(store_dev.join("keys").join("dev-root.pub"))
         .unwrap()
@@ -2322,7 +2322,7 @@ async fn scenario_09_mid_invocation_host_call_callback_zero_deadlock() {
     )
     .unwrap();
 
-    // Install & load REAL confined `oms/tool-files` from `/home/oms/oms-next/oms-store-dev/`
+    // Install and load the signed, confined `oms/tool-files` from the repository `oms-store-dev`.
     let store_dev = oms_store_dev_dir();
     let pubkey_hex = std::fs::read_to_string(store_dev.join("keys").join("dev-root.pub"))
         .unwrap()

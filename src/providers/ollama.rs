@@ -19,6 +19,7 @@ use super::{
         build_redactor_for_secrets, provider_capabilities, wrap_redacted_thinking_hook,
     },
     discovery::non_empty_env,
+    endpoints::hide_url_secrets,
     replay::session_replay_store,
 };
 use crate::config::OmsResult;
@@ -69,7 +70,7 @@ pub(super) fn build_ollama_provider(
             let parsed = Url::parse(&cfg.endpoint_url).map_err(|error| {
                 format!(
                     "invalid Ollama endpoint URL `{}`: {error}",
-                    cfg.endpoint_url
+                    hide_url_secrets(&cfg.endpoint_url)
                 )
             })?;
             let allowed_paths = if parsed.path().starts_with('/') && !parsed.path().is_empty() {
