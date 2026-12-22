@@ -310,6 +310,12 @@ fn cli_doctor_init_module_toggle_providers_tools_and_memory_json_roundtrip() {
     );
     let doc_json: Value = serde_json::from_slice(&doc_out.stdout).expect("doctor json");
     assert_eq!(doc_json["verus"]["total_proofs"], 1315);
+    assert_eq!(
+        doc_json["paths"]["config_path"].as_str(),
+        cfg_path.to_str(),
+        "doctor must report the --config file"
+    );
+    assert_eq!(doc_json["paths"]["config_exists"], true);
     assert_eq!(doc_json["verus"]["kernels"].as_array().unwrap().len(), 8);
     assert!(
         doc_json["verus"]["integrated_in_runtime_path"]
@@ -493,7 +499,7 @@ fn cli_beads_dag_lifecycle_add_dep_ready_claim_close() {
             "close",
             &id_a,
             "--reason",
-            "verified with 1,312 Verus proofs",
+            "verified with Verus proofs",
         ])
         .output()
         .expect("close A");
@@ -615,6 +621,74 @@ sys.exit(proc.returncode or 0)
     assert!(
         raw.contains("offline"),
         "expected offline indicator in PTY frame"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "frontend-tui")]
+#[test]
+fn cli_tui_restores_the_terminal_and_exits_on_sigterm() {
+    let dir = temp_dir("tui-sigterm");
+    let ws = dir.join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    let py_script = r#"
+import fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time
+
+bin_path, cfg_path, data_dir, ws = sys.argv[1:5]
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
+env = os.environ.copy()
+env["TERM"] = "xterm-256color"
+proc = subprocess.Popen(
+    [bin_path, "--config", cfg_path, "tui", "--offline", "--workspace", ws, "--data-dir", data_dir],
+    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+)
+os.close(slave)
+buf = bytearray()
+sent = False
+deadline = time.time() + 20.0
+while time.time() < deadline:
+    r, _, _ = select.select([master], [], [], 0.1)
+    if r:
+        try:
+            chunk = os.read(master, 8192)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf.extend(chunk)
+    elif proc.poll() is not None:
+        break
+    if not sent and b"offline" in buf:
+        proc.send_signal(signal.SIGTERM)
+        sent = True
+try:
+    code = proc.wait(timeout=5)
+except subprocess.TimeoutExpired:
+    proc.kill()
+    sys.exit("oms-next did not exit")
+os.close(master)
+assert sent, "the UI did not start"
+assert code == 1, f"exit code {code}"
+restored = buf.rfind(b"\x1b[?1049l")
+assert restored >= 0, "the alternate screen was not left"
+assert b"error: interrupted" in buf[restored:], bytes(buf[restored:])
+"#;
+
+    let out = Command::new("python3")
+        .args(["-c", py_script])
+        .arg(oms_next_bin())
+        .arg(dir.join("config.toml"))
+        .arg(dir.join("data"))
+        .arg(&ws)
+        .output()
+        .expect("run pty script");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
 
     let _ = fs::remove_dir_all(&dir);

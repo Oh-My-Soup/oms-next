@@ -58,7 +58,7 @@ provider-vertex = ["dep:oms-provider-vertex"]
 provider-openrouter = ["dep:oms-provider-openrouter"]
 provider-xai = ["dep:oms-provider-xai"]
 
-# Opt-in Static Tools (any tool can ALSO be loaded dynamically from signed stores without compiling it in)
+# Opt-in Static Tools (any tool but the MCP bridge can also be loaded from a signed store without compiling it in)
 all-tools = [
     "tool-board",
     "tool-browser",

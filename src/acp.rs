@@ -42,14 +42,18 @@ use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 
 use crate::{
     config::{OmsNextConfig, OmsResult},
+    ops::print_notices,
     providers::{ProviderKind, parse_model_target_for_provider},
     runtime_stack::{
         ActiveRuntimeStack, RuntimeLaunchOptions, allocate_next_session_id, build_runtime_stack,
         scrub_with_redactor,
     },
+    termination::interrupted,
 };
 
 const SESSION_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Longest wait for cancelled turns and session teardown after a signal.
+const INTERRUPT_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Verus-verified `oms_kernel::SteeringQueue` paired with an external payload map keyed by
 /// `QueueItemId` (`H20`). Guarantees zero-loss ownership preservation and strict FIFO
@@ -373,6 +377,7 @@ impl LiveAcpBackend {
         )
         .await
         .map_err(|err| map_runtime_build_error(launch_opts.session_id, err))?;
+        print_notices(&stack.skipped_notices);
 
         let numeric_id = stack.session_id.as_u64();
         let canonical_id = canonical_session_key(&format!("sess-{numeric_id}"));
@@ -1166,10 +1171,23 @@ pub async fn run_acp_stdio_server(cfg: OmsNextConfig, opts: RuntimeLaunchOptions
     let reader = tokio::io::BufReader::new(tokio::io::stdin());
     let writer = tokio::io::stdout();
 
-    let serve_res = server.serve(reader, writer).await;
-    backend.shutdown_all().await;
+    let message = tokio::select! {
+        biased;
+        message = interrupted() => message,
+        serve_res = async {
+            let serve_res = server.serve(reader, writer).await;
+            backend.shutdown_all().await;
+            serve_res
+        } => return serve_res.map_err(|error| format!("ACP server error: {error}")),
+    };
 
-    serve_res.map_err(|error| format!("ACP server error: {error}"))
+    // Prompt turns run in their own tasks, so they must be cancelled here.
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "the process ends either way, and ending the runtime drops the remaining turns"
+    )]
+    let _ = tokio::time::timeout(INTERRUPT_TEARDOWN_TIMEOUT, backend.shutdown_all()).await;
+    Err(message)
 }
 
 fn make_approval_channel(auto_approve: bool) -> Arc<dyn TrustedApprovalChannel> {

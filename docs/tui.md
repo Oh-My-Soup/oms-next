@@ -78,9 +78,10 @@ Pasting text with several lines inserts it without sending.
 | `S` | Approve once (session approval is not remembered yet) |
 | `N`, `Esc` | Deny |
 | `Up`, `K` and `Down`, `J` | Move the selection |
+| `Page Up`, `Page Down` | Scroll the request text when it does not fit |
 | `Enter` | Confirm the selection |
 
-The prompt shows the tool name and permissions, not the command or arguments. A request that is not answered within five minutes is denied.
+The prompt shows the tool name, permissions and arguments, with known secrets redacted. Long arguments are cut to 4 KiB in total, with a note after each cut one. At most 64 arguments are shown. A request that is not answered within five minutes is denied.
 
 ## Themes
 

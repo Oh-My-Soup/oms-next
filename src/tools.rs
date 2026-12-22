@@ -29,7 +29,8 @@ use crate::config::{OmsResult, ToolPackPreset};
 pub struct ToolPackInfo {
     pub short_name: &'static str,
     pub feature: &'static str,
-    pub store_module_id: &'static str,
+    /// Module ID in a signed store, or `None` when the tool's repo builds no store artifact.
+    pub store_module_id: Option<&'static str>,
     pub compiled: bool,
     pub description: &'static str,
 }
@@ -40,70 +41,70 @@ pub fn all_tool_infos() -> Vec<ToolPackInfo> {
         ToolPackInfo {
             short_name: "files",
             feature: "tool-files",
-            store_module_id: "oms/tool-files",
+            store_module_id: Some("oms/tool-files"),
             compiled: cfg!(feature = "tool-files"),
             description: "Workspace file read/list mediated via ConfinedFsCapBroker",
         },
         ToolPackInfo {
             short_name: "shell",
             feature: "tool-shell",
-            store_module_id: "oms/tool-shell",
+            store_module_id: Some("oms/tool-shell"),
             compiled: cfg!(feature = "tool-shell"),
             description: "Approval-gated workspace POSIX shell execution",
         },
         ToolPackInfo {
             short_name: "board",
             feature: "tool-board",
-            store_module_id: "oms/tool-board",
+            store_module_id: Some("oms/tool-board"),
             compiled: cfg!(feature = "tool-board"),
             description: "Verus-verified Beads task DAG & governed multi-agent blackboard",
         },
         ToolPackInfo {
             short_name: "mcp",
             feature: "tool-mcp-bridge",
-            store_module_id: "oms/tool-mcp-bridge",
+            store_module_id: None,
             compiled: cfg!(feature = "tool-mcp-bridge"),
             description: "Confined Model Context Protocol (MCP) server bridge",
         },
         ToolPackInfo {
             short_name: "lsp",
             feature: "tool-lsp",
-            store_module_id: "oms/tool-lsp",
+            store_module_id: Some("oms/tool-lsp"),
             compiled: cfg!(feature = "tool-lsp"),
             description: "Language Server Protocol (LSP) workspace code intelligence",
         },
         ToolPackInfo {
             short_name: "dap",
             feature: "tool-dap",
-            store_module_id: "oms/tool-dap",
+            store_module_id: Some("oms/tool-dap"),
             compiled: cfg!(feature = "tool-dap"),
             description: "Debug Adapter Protocol (DAP) step debugging",
         },
         ToolPackInfo {
             short_name: "re-disasm",
             feature: "tool-re-disasm",
-            store_module_id: "oms/tool-re-disasm",
+            store_module_id: Some("oms/tool-re-disasm"),
             compiled: cfg!(feature = "tool-re-disasm"),
             description: "Binary disassembly & reverse-engineering SQL analysis tool",
         },
         ToolPackInfo {
             short_name: "ssh",
             feature: "tool-ssh",
-            store_module_id: "oms/tool-ssh",
+            store_module_id: Some("oms/tool-ssh"),
             compiled: cfg!(feature = "tool-ssh"),
             description: "Hardened SSH remote execution with brokered identity handles",
         },
         ToolPackInfo {
             short_name: "browser",
             feature: "tool-browser",
-            store_module_id: "oms/tool-browser",
+            store_module_id: Some("oms/tool-browser"),
             compiled: cfg!(feature = "tool-browser"),
             description: "Origin-gated headless CDP browser automation",
         },
         ToolPackInfo {
             short_name: "desktop",
             feature: "tool-desktop",
-            store_module_id: "oms/tool-desktop",
+            store_module_id: Some("oms/tool-desktop"),
             compiled: cfg!(feature = "tool-desktop"),
             description: "Coordinate-safe desktop observation & gated computer use",
         },
@@ -450,10 +451,8 @@ pub async fn assemble_tools(
                 }
                 #[cfg(not(feature = "tool-mcp-bridge"))]
                 {
-                    skipped_notices.push(crate::modules::format_enable_hint(
-                        "tool-mcp-bridge",
-                        Some("oms/tool-mcp-bridge"),
-                    ));
+                    skipped_notices
+                        .push(crate::modules::format_enable_hint("tool-mcp-bridge", None));
                 }
             }
             _ => {}
@@ -695,6 +694,18 @@ mod tests {
         assert!(infos.iter().any(|info| info.short_name == "files"));
         assert!(infos.iter().any(|info| info.short_name == "board"));
         assert!(infos.iter().any(|info| info.short_name == "desktop"));
+    }
+
+    #[test]
+    fn tool_and_module_catalogs_agree_on_store_ids() {
+        let modules = crate::modules::all_module_entries();
+        for info in all_tool_infos() {
+            let module = modules
+                .iter()
+                .find(|entry| entry.feature == info.feature)
+                .unwrap();
+            assert_eq!(info.store_module_id, module.store_module_id);
+        }
     }
 
     #[test]

@@ -12,6 +12,8 @@
     reason = "command line output"
 )]
 
+mod terminal_text;
+
 use std::{
     fs,
     io::Write,
@@ -38,13 +40,14 @@ use oms_storage_sqlite::{
     execute_two_phase_session_move, recover_two_phase_session_move,
 };
 use oms_store::{
-    HostGrantStore, STORE_INDEX_SIG_FILENAME, StoreConfig, StoreKeypair, StoreManager,
-    TrustedStoreRoot, TufBootstrapRoot, TufRemoteClient, TufRemoteStoreConfig,
+    HostGrantStore, STORE_INDEX_FILENAME, STORE_INDEX_SIG_FILENAME, StoreConfig, StoreKeypair,
+    StoreManager, TrustedStoreRoot, TufBootstrapRoot, TufRemoteClient, TufRemoteStoreConfig,
     current_target_triple, execution_context_key, package_module_tar_gz, project_context_scope,
     sign_local_store, write_packaged_artifact_to_store,
 };
 use serde::Serialize;
 
+use self::terminal_text::{TerminalTextFilter, clean_terminal_text, escape_json_controls};
 use crate::{
     config::{OmsNextConfig, OmsResult, write_file_atomic_mode},
     providers::ThinkingDeltaHook,
@@ -60,7 +63,7 @@ fn now_unix_secs() -> u64 {
 fn print_json<T: Serialize>(value: &T) -> OmsResult<()> {
     let serialized = serde_json::to_string_pretty(value)
         .map_err(|error| format!("failed to serialize JSON output: {error}"))?;
-    println!("{serialized}");
+    println!("{}", escape_json_controls(&serialized));
     Ok(())
 }
 
@@ -144,6 +147,27 @@ struct EventStreamStats {
     ended_with_newline: bool,
 }
 
+/// Print the text that `filter` still holds at the end of a message.
+fn finish_streamed_text(filter: &mut TerminalTextFilter, stats: &mut EventStreamStats) {
+    let rest = filter.finish();
+    if !rest.is_empty() {
+        print!("{rest}");
+        stats.ended_with_newline = rest.ends_with('\n');
+    }
+}
+
+/// Print notices about skipped modules to stderr, so that stdout stays pure JSON or protocol.
+pub(crate) fn print_notices(notices: &[String]) {
+    let mut stderr = std::io::stderr().lock();
+    for notice in notices {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a closed stderr must not end the session"
+        )]
+        let _ = writeln!(stderr, "note: {}", clean_terminal_text(notice));
+    }
+}
+
 /// Execute a single durable turn via `build_runtime_stack`, streaming live text deltas to stdout.
 pub async fn run_single_turn(
     cfg: &OmsNextConfig,
@@ -168,18 +192,22 @@ pub async fn run_single_turn(
         Arc::new(DenyAllApprovalChannel::default())
     };
 
-    let mut stack =
-        build_runtime_stack(cfg, &opts, approval_channel, None, Some(thinking_hook)).await?;
+    let mut stack = build_runtime_stack(cfg, &opts, approval_channel, None, Some(thinking_hook))
+        .await
+        .map_err(|error| clean_terminal_text(&error))?;
+    print_notices(&stack.skipped_notices);
 
     let mut event_rx = stack.coordinator.subscribe_events();
     let stream_human = !json_out;
     let event_task = tokio::spawn(async move {
         let mut stats = EventStreamStats::default();
+        let mut text_filter = TerminalTextFilter::default();
         loop {
             match event_rx.recv().await {
                 Ok(EngineEvent::AssistantTextDelta { delta, .. }) => {
                     if stream_human && !delta.is_empty() {
-                        print!("{delta}");
+                        let clean = text_filter.push(&delta);
+                        print!("{clean}");
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "best-effort flush of live streamed text"
@@ -187,7 +215,9 @@ pub async fn run_single_turn(
                         let _ = std::io::stdout().flush();
                         stats.streamed_bytes = stats.streamed_bytes.saturating_add(delta.len());
                         stats.streamed_text.push_str(&delta);
-                        stats.ended_with_newline = delta.ends_with('\n');
+                        if !clean.is_empty() {
+                            stats.ended_with_newline = clean.ends_with('\n');
+                        }
                     }
                 }
                 Ok(EngineEvent::AssistantReasoningDelta { delta, .. }) => {
@@ -201,11 +231,13 @@ pub async fn run_single_turn(
                     state,
                     ..
                 }) => {
+                    // The message before a tool call is complete.
+                    finish_streamed_text(&mut text_filter, &mut stats);
                     if stream_human {
                         eprintln!(
                             "[tool #{}: {} -> {:?}]",
                             logical_call_id.as_u64(),
-                            tool_name,
+                            clean_terminal_text(&tool_name),
                             state
                         );
                     }
@@ -215,7 +247,7 @@ pub async fn run_single_turn(
                         eprintln!(
                             "[tool #{} progress] {}",
                             upd.logical_call_id.as_u64(),
-                            upd.message
+                            clean_terminal_text(&upd.message)
                         );
                     }
                 }
@@ -224,27 +256,40 @@ pub async fn run_single_turn(
                         eprintln!(
                             "[tool #{} ({}) finished]",
                             result.logical_call_id.as_u64(),
-                            result.tool_name
+                            clean_terminal_text(&result.tool_name)
                         );
                     }
                 }
                 Ok(EngineEvent::TurnFailed { code, message, .. }) => {
+                    finish_streamed_text(&mut text_filter, &mut stats);
                     if stream_human {
                         if stats.streamed_bytes > 0 && !stats.ended_with_newline {
                             println!();
                             stats.ended_with_newline = true;
                         }
-                        eprintln!("[turn_failed:{code}] {message}");
+                        eprintln!(
+                            "[turn_failed:{}] {}",
+                            clean_terminal_text(&code),
+                            clean_terminal_text(&message)
+                        );
                     }
                 }
                 Ok(EngineEvent::Warning { code, message }) => {
                     if stream_human {
-                        eprintln!("[warning:{code}] {message}");
+                        eprintln!(
+                            "[warning:{}] {}",
+                            clean_terminal_text(&code),
+                            clean_terminal_text(&message)
+                        );
                     }
                 }
                 Ok(EngineEvent::Error { code, message }) => {
                     if stream_human {
-                        eprintln!("[error:{code}] {message}");
+                        eprintln!(
+                            "[error:{}] {}",
+                            clean_terminal_text(&code),
+                            clean_terminal_text(&message)
+                        );
                     }
                 }
                 Ok(_) => {}
@@ -260,6 +305,7 @@ pub async fn run_single_turn(
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
+        finish_streamed_text(&mut text_filter, &mut stats);
         if stream_human && stats.streamed_bytes > 0 && !stats.ended_with_newline {
             println!();
         }
@@ -281,12 +327,12 @@ pub async fn run_single_turn(
 
     if let Err(err) = shutdown_res {
         let scrubbed = scrub_with_redactor(&redactor, &err);
-        eprintln!("[warning:shutdown] {scrubbed}");
+        eprintln!("[warning:shutdown] {}", clean_terminal_text(&scrubbed));
     }
 
     let summary = turn_res.map_err(|error| {
         let raw = format!("turn execution failed: {error}");
-        scrub_with_redactor(&redactor, &raw)
+        clean_terminal_text(&scrub_with_redactor(&redactor, &raw))
     })?;
 
     let final_text = scrub_with_redactor(&redactor, &summary.final_text);
@@ -319,7 +365,7 @@ pub async fn run_single_turn(
     } else {
         if stream_stats.streamed_bytes == 0 {
             if !final_text.is_empty() {
-                println!("{final_text}");
+                println!("{}", clean_terminal_text(&final_text));
             }
         } else if stream_stats.lagged
             && !final_text.is_empty()
@@ -331,9 +377,9 @@ pub async fn run_single_turn(
                 stream_stats.streamed_bytes,
                 final_text.len()
             );
-            println!("{final_text}");
+            println!("{}", clean_terminal_text(&final_text));
         }
-        if let Some(ref thought) = thinking_summary {
+        if let Some(thought) = thinking_summary.as_deref().map(clean_terminal_text) {
             let preview: String = thought.chars().take(400).collect();
             let suffix = if thought.chars().count() > 400 {
                 "…"
@@ -511,7 +557,11 @@ pub fn run_store_publish_dev(
         )
     })?;
 
-    let mut targets = if store_dir.join(STORE_INDEX_SIG_FILENAME).exists() {
+    // Keep the verified targets of an existing index. When only one of the two files is left,
+    // verification fails here, so the index is not replaced by an empty one.
+    let mut targets = if store_dir.join(STORE_INDEX_FILENAME).exists()
+        || store_dir.join(STORE_INDEX_SIG_FILENAME).exists()
+    {
         let existing_root = TrustedStoreRoot::new(
             trust_root_id.clone(),
             keypair.public_key_hex(),

@@ -289,13 +289,13 @@ BANNER
   fi
 
   printf '\n4) Middleware:\n' >&2
-  if prompt_yn '   Enable `middleware-core` (plan/explore mode gates, ShakeCompaction, TTSR rules)?' 'n'; then
+  if prompt_yn '   Enable `middleware-core` (plan/explore mode gates)?' 'n'; then
     picked+=("middleware-core")
   fi
 
   printf '\n5) Static Tools (comma-separated, `none`, or `all-tools`):\n' >&2
   printf '   files, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, desktop\n' >&2
-  printf '   (Tip: ANY tool can also be installed dynamically from signed stores without compiling it in.)\n' >&2
+  printf '   (Tip: all but mcp can also be installed dynamically from signed stores without compiling them in.)\n' >&2
   tool_choice="$(prompt_line '   Select static tools' 'none')"
   if [ "$tool_choice" != "none" ]; then
     picked+=("$tool_choice")

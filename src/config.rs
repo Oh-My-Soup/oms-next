@@ -14,10 +14,11 @@
 
 use std::{
     fs::{self, OpenOptions},
-    io::Write,
+    io::{self, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    process::Stdio,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use oms_contracts::ExecutionContextScope;
@@ -26,6 +27,9 @@ use serde::{Deserialize, Serialize};
 
 /// Result alias used across `oms-next`.
 pub type OmsResult<T> = Result<T, String>;
+
+/// Longest wait for one git command in [`detect_git_status`].
+const GIT_COMMAND_TIMEOUT: Duration = Duration::from_millis(400);
 
 /// Active memory backend selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -192,7 +196,7 @@ pub struct OmsNextConfig {
     /// Optional preferred model identifier (`provider/model[:effort]` or bare model ID).
     #[serde(default)]
     pub default_model: Option<String>,
-    /// Optional reasoning/thinking effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`).
+    /// Optional reasoning/thinking effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
     #[serde(default = "default_effort")]
     pub thinking_effort: String,
     /// Optional custom endpoint URL override for the default provider.
@@ -206,6 +210,7 @@ pub struct OmsNextConfig {
     #[serde(default = "default_observer_choice")]
     pub observer: ObserverChoice,
     /// Optional Observational WebSocket ingest URL (if unset, runs in local non-blocking outbox mode).
+    /// Must be a `ws://` address; the observer stays off for `wss://`.
     #[serde(default)]
     pub observer_ws_url: Option<String>,
     /// Tool pack preset (`standard`, `safe`, `full`, `none`, or comma-separated names).
@@ -405,7 +410,7 @@ pub fn resolve_workspace_policy(
 /// Atomically write `bytes` to `target` with exact Unix permission `mode`, refusing symlinks.
 #[expect(
     clippy::let_underscore_must_use,
-    reason = "best-effort temp file removal; the write or rename error is the one to report"
+    reason = "best-effort temp file removal; the write error is the one to report"
 )]
 pub fn write_file_atomic_mode(target: &Path, bytes: &[u8], mode: u32) -> OmsResult<()> {
     if let Some(parent) = target.parent() {
@@ -452,48 +457,168 @@ pub fn write_file_atomic_mode(target: &Path, bytes: &[u8], mode: u32) -> OmsResu
     }
     drop(file);
 
-    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode)).map_err(|error| {
+    publish_temp_file(&tmp_path, target, |path| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    })
+}
+
+/// Set permissions on a fully written temp file and rename it to `target`. Removes the temp
+/// file if either step fails.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "best-effort temp file removal; the permission or rename error is the one to report"
+)]
+fn publish_temp_file(
+    tmp_path: &Path,
+    target: &Path,
+    set_permissions: impl FnOnce(&Path) -> io::Result<()>,
+) -> OmsResult<()> {
+    set_permissions(tmp_path).map_err(|error| {
+        let _ = fs::remove_file(tmp_path);
         format!(
             "failed setting permissions on `{}`: {error}",
             tmp_path.display()
         )
     })?;
-    fs::rename(&tmp_path, target).map_err(|error| {
-        let _ = fs::remove_file(&tmp_path);
+    fs::rename(tmp_path, target).map_err(|error| {
+        let _ = fs::remove_file(tmp_path);
         format!(
             "failed renaming `{}` -> `{}`: {error}",
             tmp_path.display(),
             target.display()
         )
-    })?;
-    Ok(())
+    })
 }
 
-/// Detect current git branch and dirty state in `workspace` (best-effort, non-blocking).
-pub async fn detect_git_status(workspace: &Path) -> (Option<String>, bool) {
-    let branch = tokio::process::Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(workspace)
-        .output()
+/// Run git in `workspace` and return its stdout, or `None` if it fails or takes longer than
+/// [`GIT_COMMAND_TIMEOUT`].
+async fn git_stdout(workspace: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    // `-C` rather than `current_dir`: spawning waits for the child to change directory, which
+    // can block on a stalled mount before the timeout starts.
+    let output = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(args)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    tokio::time::timeout(GIT_COMMAND_TIMEOUT, output)
         .await
+        .ok()?
         .ok()
         .filter(|output| output.status.success())
-        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|output| output.stdout)
+}
+
+/// Detect current git branch and dirty state in `workspace` (best-effort).
+///
+/// Each git command is stopped after 400 ms. A slow repository then reports no branch, or a
+/// branch that is not marked dirty.
+pub async fn detect_git_status(workspace: &Path) -> (Option<String>, bool) {
+    let branch = git_stdout(workspace, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .await
+        .and_then(|stdout| String::from_utf8(stdout).ok())
         .map(|name| name.trim().to_owned())
         .filter(|name| !name.is_empty() && name != "HEAD");
 
-    let dirty = if branch.is_some() {
-        tokio::process::Command::new("git")
-            .args(["status", "--porcelain", "--untracked-files=no"])
-            .current_dir(workspace)
-            .output()
-            .await
-            .ok()
-            .filter(|output| output.status.success())
-            .is_some_and(|output| !output.stdout.is_empty())
-    } else {
-        false
-    };
+    let dirty = branch.is_some()
+        && git_stdout(
+            workspace,
+            &["status", "--porcelain", "--untracked-files=no"],
+        )
+        .await
+        .is_some_and(|stdout| !stdout.is_empty());
 
     (branch, dirty)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{process::Command, time::Instant};
+
+    use super::*;
+
+    const GIT_PROBE_ENV: &str = "OMS_NEXT_TEST_HANGING_GIT";
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "oms-next-config-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn failed_permission_change_removes_the_temp_file() {
+        let dir = temp_dir("chmod");
+        let tmp_path = dir.join(".config.toml.tmp");
+        let target = dir.join("config.toml");
+        fs::write(&tmp_path, b"new").unwrap();
+        fs::write(&target, b"old").unwrap();
+
+        let error = publish_temp_file(&tmp_path, &target, |_| {
+            Err(io::Error::other("chmod not supported"))
+        })
+        .unwrap_err();
+
+        assert!(error.contains("failed setting permissions"), "{error}");
+        assert!(error.contains("chmod not supported"), "{error}");
+        assert!(!tmp_path.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Runs itself again in a child process, because `PATH` applies to the whole process.
+    #[test]
+    fn git_status_gives_up_on_a_hanging_git() {
+        if std::env::var_os(GIT_PROBE_ENV).is_some() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let started = Instant::now();
+            let status = runtime.block_on(detect_git_status(&std::env::temp_dir()));
+            let elapsed = started.elapsed();
+            assert_eq!(status, (None, false));
+            assert!(
+                elapsed >= GIT_COMMAND_TIMEOUT,
+                "the fake git did not run: {elapsed:?}"
+            );
+            assert!(elapsed < Duration::from_secs(10), "waited {elapsed:?}");
+            return;
+        }
+
+        let dir = temp_dir("git");
+        let fake_git = dir.join("git");
+        fs::write(&fake_git, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
+        let old_path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::iter::once(dir.clone()).chain(std::env::split_paths(&old_path)),
+        )
+        .unwrap();
+
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "config::tests::git_status_gives_up_on_a_hanging_git",
+                "--nocapture",
+            ])
+            .env(GIT_PROBE_ENV, "1")
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "stdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

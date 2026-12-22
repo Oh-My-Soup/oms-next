@@ -30,7 +30,7 @@ use oms_runtime::{
 use oms_sdk::{SdkError, SessionStore, TrustedApprovalChannel};
 use oms_security_runtime::{
     BrokeredRoot, ConfinedFsCapBroker, DEFAULT_MAX_PATTERN_BYTES, LiveEpochFence, LiveEpochs,
-    ProtectedSecret, StreamingLiteralRedactor,
+    MIN_REDACTED_KEY_BYTES, ProtectedSecret, StreamingLiteralRedactor,
 };
 use oms_storage_sqlite::{SqliteSessionStore, session_blob_scope};
 use oms_store::{HostGrantStore, StoreManager};
@@ -176,6 +176,13 @@ pub fn resolve_observer_ws_url(cfg: &OmsNextConfig) -> Option<String> {
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty())
         })
+}
+
+/// Whether `url` uses the `wss://` scheme, which the observer cannot connect to because it is
+/// built without TLS.
+pub(crate) fn is_wss_url(url: &str) -> bool {
+    url.split_at_checked("wss://".len())
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("wss://"))
 }
 
 /// Typed memory status & recall report shared across CLI, doctor, and TUI (`M12`, `L3`).
@@ -335,9 +342,9 @@ impl ContributionBlobLoader for CompositeContributionBlobLoader {
 
 /// Construct a bounded-literal [`StreamingLiteralRedactor`] protecting `secret` (safely
 /// permitting arbitrarily long JWTs/tokens, and returning an empty redactor when `secret`
-/// is empty).
+/// is shorter than [`MIN_REDACTED_KEY_BYTES`]).
 pub fn build_cli_redactor(secret: &str) -> OmsResult<StreamingLiteralRedactor> {
-    if secret.is_empty() {
+    if secret.len() < MIN_REDACTED_KEY_BYTES {
         return StreamingLiteralRedactor::with_default_limit(Vec::new())
             .map_err(|error| format!("failed to construct empty streaming redactor: {error}"));
     }
@@ -648,41 +655,50 @@ pub async fn build_runtime_stack(
             #[cfg(feature = "observer-observational")]
             {
                 let configured_ws = resolve_observer_ws_url(cfg);
-                let username = std::env::var("USER")
-                    .or_else(|_| std::env::var("LOGNAME"))
-                    .unwrap_or_else(|_| "user".to_owned());
-                let (obs_cfg, label) = match configured_ws {
-                    Some(ws_url) => (
-                        oms_observer_observational::ObserverConfig {
-                            ws_url: ws_url.clone(),
-                            max_outbox_frames: 1_024,
-                            username_to_mask: username,
-                            initial_backoff_ms: 500,
-                            max_backoff_ms: 30_000,
-                        },
-                        format!("observational ({ws_url})"),
-                    ),
-                    None => (
-                        oms_observer_observational::ObserverConfig {
-                            ws_url: "ws://127.0.0.1:0/local-outbox".to_owned(),
-                            max_outbox_frames: 512,
-                            username_to_mask: username,
-                            initial_backoff_ms: 60_000,
-                            max_backoff_ms: 300_000,
-                        },
-                        "observational (local-outbox)".to_owned(),
-                    ),
-                };
-                let observer = Arc::new(
-                    oms_observer_observational::ObservationalObserver::start_with_options(
-                        obs_cfg,
-                        oms_observer_observational::OverflowPolicy::DropOldest,
-                        format!("oms-next-session-{}", session_id.as_u64()),
-                    ),
-                );
-                observer_handle = Some(Arc::clone(&observer));
-                builder = builder.with_observer(observer as Arc<dyn oms_sdk::TrajectoryObserver>);
-                label
+                if configured_ws.as_deref().is_some_and(is_wss_url) {
+                    assembled.skipped_notices.push(
+                        "Trajectory observer is off: its address uses `wss://`, which is not supported. Use a `ws://` address in `observer_ws_url` or `OMS_OBSERVER_WS_URL`."
+                            .to_owned(),
+                    );
+                    "off (wss:// not supported)".to_owned()
+                } else {
+                    let username = std::env::var("USER")
+                        .or_else(|_| std::env::var("LOGNAME"))
+                        .unwrap_or_else(|_| "user".to_owned());
+                    let (obs_cfg, label) = match configured_ws {
+                        Some(ws_url) => (
+                            oms_observer_observational::ObserverConfig {
+                                ws_url: ws_url.clone(),
+                                max_outbox_frames: 1_024,
+                                username_to_mask: username,
+                                initial_backoff_ms: 500,
+                                max_backoff_ms: 30_000,
+                            },
+                            format!("observational ({ws_url})"),
+                        ),
+                        None => (
+                            oms_observer_observational::ObserverConfig {
+                                ws_url: "ws://127.0.0.1:0/local-outbox".to_owned(),
+                                max_outbox_frames: 512,
+                                username_to_mask: username,
+                                initial_backoff_ms: 60_000,
+                                max_backoff_ms: 300_000,
+                            },
+                            "observational (local-outbox)".to_owned(),
+                        ),
+                    };
+                    let observer = Arc::new(
+                        oms_observer_observational::ObservationalObserver::start_with_options(
+                            obs_cfg,
+                            oms_observer_observational::OverflowPolicy::DropOldest,
+                            format!("oms-next-session-{}", session_id.as_u64()),
+                        ),
+                    );
+                    observer_handle = Some(Arc::clone(&observer));
+                    builder =
+                        builder.with_observer(observer as Arc<dyn oms_sdk::TrajectoryObserver>);
+                    label
+                }
             }
             #[cfg(not(feature = "observer-observational"))]
             {
@@ -1158,11 +1174,72 @@ mod tests {
     fn cli_redactor_handles_long_secrets_and_empty_secret() {
         let empty = build_cli_redactor("").expect("empty secret redactor");
         assert_eq!(scrub_with_redactor(&empty, "plain text"), "plain text");
+        let short = build_cli_redactor("localxx").expect("short secret redactor");
+        assert_eq!(scrub_with_redactor(&short, "src/localxx"), "src/localxx");
 
         let long_secret = format!("sk-{}", "x".repeat(320));
         let redactor = build_cli_redactor(&long_secret).expect("long secret redactor");
         let scrubbed = scrub_with_redactor(&redactor, &format!("err: {long_secret} leaked"));
         assert_eq!(scrubbed, "err: [REDACTED] leaked");
         assert!(!scrubbed.contains(&long_secret));
+    }
+
+    #[test]
+    fn wss_scheme_is_detected_in_any_letter_case() {
+        assert!(is_wss_url("wss://example.com"));
+        assert!(is_wss_url("WsS://example.com"));
+        assert!(!is_wss_url("ws://example.com/wss://"));
+        assert!(!is_wss_url("wss"));
+    }
+
+    #[cfg(all(feature = "observer-observational", feature = "provider-ollama"))]
+    #[tokio::test]
+    async fn wss_observer_address_leaves_the_observer_off_with_a_notice() {
+        let dir = std::env::temp_dir().join(format!("oms-next-wss-{}", std::process::id()));
+        let workspace = dir.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let cfg = OmsNextConfig {
+            observer_ws_url: Some("wss://127.0.0.1:1".to_owned()),
+            ..OmsNextConfig::default()
+        };
+        let opts = RuntimeLaunchOptions {
+            workspace,
+            data_dir: dir.join("data"),
+            explicit_data_dir: true,
+            session_id: None,
+            branch_id: None,
+            require_existing_session: false,
+            provider_override: Some("ollama".to_owned()),
+            model_override: Some("test-model".to_owned()),
+            endpoint_override: Some("http://127.0.0.1:1".to_owned()),
+            thinking_effort_override: None,
+            tools_override: Some(ToolPackPreset::None),
+            memory_override: Some(MemoryBackendChoice::Off),
+            observer_override: Some(ObserverChoice::Observational),
+            mode_override: None,
+            goal_override: None,
+            auto_approve: false,
+            yolo: false,
+            explicit_store_modules: Vec::new(),
+            oms_agent_dir: None,
+        };
+
+        let mut stack =
+            build_runtime_stack(&cfg, &opts, Arc::new(AutoApproveTrustedChannel), None, None)
+                .await
+                .unwrap();
+
+        assert_eq!(stack.observer_label, "off (wss:// not supported)");
+        assert!(stack.observer_handle.is_none());
+        assert!(
+            stack
+                .skipped_notices
+                .iter()
+                .any(|notice| notice.contains("`wss://`") && notice.contains("`ws://`")),
+            "{:?}",
+            stack.skipped_notices
+        );
+        stack.shutdown_gracefully().await.unwrap();
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

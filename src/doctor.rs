@@ -29,7 +29,7 @@ use crate::{
     },
     providers::{ProviderStatus, discover_provider_statuses},
     runtime_stack::{
-        MemoryInspectionReport, query_memory_status_and_recall, resolve_observer_ws_url,
+        MemoryInspectionReport, is_wss_url, query_memory_status_and_recall, resolve_observer_ws_url,
     },
     tools::{ToolPackInfo, all_tool_infos},
 };
@@ -37,7 +37,7 @@ use crate::{
 /// Total formally verified Verus kernels in the `Oh-My-Soup` v2 architecture.
 const TOTAL_VERUS_KERNELS: usize = 8;
 /// Total machine-checked Verus proofs across all 8 kernels.
-const TOTAL_VERUS_PROOFS: usize = 1_315;
+pub(crate) const TOTAL_VERUS_PROOFS: usize = 1_315;
 
 /// Built-in themes supported by `oms-frontend-tui`.
 const BUILTIN_THEMES: &[&str] = &["dark", "light", "alabaster", "amethyst"];
@@ -128,6 +128,8 @@ struct ObserverSlotReport {
     configured: &'static str,
     observational_compiled: bool,
     ws_url_configured: bool,
+    /// `None` when no address is configured.
+    ws_url_supported: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -257,8 +259,8 @@ fn verus_kernel_statuses() -> VerusSummary {
             linked: true,
             integrated: true,
             required_feature: None,
-            runtime_consumer: "oms-runtime (compaction), oms-middleware-core (ShakeCompaction), oms-tool-desktop (coords)",
-            role: "ShakeCompaction minimal stages, safe transcript cuts & coordinate scaling",
+            runtime_consumer: "oms-runtime (compaction), oms-tool-desktop (coords)",
+            role: "minimal compaction stages, safe transcript cuts & coordinate scaling",
         },
         VerusKernelStatus {
             name: "oms-beads-kernel",
@@ -352,14 +354,17 @@ fn format_provider_line(status: &ProviderStatus) -> String {
 
 fn format_tool_line(info: &ToolPackInfo) -> String {
     let mark = if info.compiled { "✓" } else { "○" };
-    let state = if info.compiled {
-        "compiled"
-    } else {
-        "store-installable"
+    let state = match (info.compiled, info.store_module_id) {
+        (true, _) => "compiled",
+        (false, Some(_)) => "store-installable",
+        (false, None) => "not compiled",
     };
     format!(
         "  {mark} {:<12} {:<18} store={:<18} {}",
-        info.short_name, state, info.store_module_id, info.description
+        info.short_name,
+        state,
+        info.store_module_id.unwrap_or("none"),
+        info.description
     )
 }
 
@@ -374,8 +379,11 @@ fn save_config_to_target(cfg: &OmsNextConfig, config_path: Option<&Path>) -> Oms
 }
 
 /// Run the structured `oms-next doctor` system & module health dashboard.
+///
+/// `config_path` is the file `cfg` was loaded from, or `None` for the default path.
 pub fn run_doctor(
     cfg: &OmsNextConfig,
+    config_path: Option<&Path>,
     data_dir: &Path,
     workspace: &Path,
     json_out: bool,
@@ -436,10 +444,12 @@ pub fn run_doctor(
         local_available: true,
     };
 
+    let observer_ws_url = resolve_observer_ws_url(cfg);
     let observer = ObserverSlotReport {
         configured: cfg.observer.as_str(),
         observational_compiled: cfg!(feature = "observer-observational"),
-        ws_url_configured: resolve_observer_ws_url(cfg).is_some(),
+        ws_url_configured: observer_ws_url.is_some(),
+        ws_url_supported: observer_ws_url.as_deref().map(|url| !is_wss_url(url)),
     };
 
     let middleware = MiddlewareSlotReport {
@@ -452,7 +462,7 @@ pub fn run_doctor(
         acp_compiled: cfg!(feature = "frontend-acp"),
     };
 
-    let config_path = default_config_path();
+    let config_path = config_path.map_or_else(default_config_path, |path| Some(path.to_path_buf()));
     let config_exists = config_path.as_ref().is_some_and(|path| path.is_file());
     let models_yml_path = detect_oms_models_yml(cfg);
     let models_yml_exists = models_yml_path.as_ref().is_some_and(|path| path.is_file());
@@ -563,7 +573,7 @@ pub fn run_doctor(
     }
 
     println!(
-        "\n◆ Tools ({} total; any tool can also be loaded from signed stores):",
+        "\n◆ Tools ({} total; all but `mcp` can also be loaded from signed stores):",
         report.tools.len()
     );
     for tool in &report.tools {
@@ -591,10 +601,10 @@ pub fn run_doctor(
         },
         report.observer.configured,
         report.observer.observational_compiled,
-        if report.observer.ws_url_configured {
-            "configured"
-        } else {
-            "local-outbox"
+        match report.observer.ws_url_supported {
+            Some(true) => "configured",
+            Some(false) => "off (wss:// not supported, use ws://)",
+            None => "local-outbox",
         }
     );
     println!(
@@ -890,7 +900,7 @@ pub fn run_init_wizard_with_path(
 
         println!("\n4) Middleware:");
         let enable_middleware = prompt_stdin_yn(
-            "   Enable `middleware-core` (plan/explore mode gates, ShakeCompaction, TTSR)?",
+            "   Enable `middleware-core` (plan/explore mode gates)?",
             current_set.contains("middleware-core"),
         )?;
         if enable_middleware {
@@ -910,7 +920,7 @@ pub fn run_init_wizard_with_path(
         println!("\n5) Static Tools (comma-separated, `none`, or `all-tools`):");
         println!("   files, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, desktop");
         println!(
-            "   (Any tool can also be installed dynamically from signed stores without compiling it in.)"
+            "   (All but `mcp` can also be installed dynamically from signed stores without compiling them in.)"
         );
         let tools_answer = prompt_stdin_line("   Select static tools", &tools_default)?;
         picked.extend(parse_csv_modules(&tools_answer)?);
@@ -1415,7 +1425,9 @@ pub fn run_tools_cmd(json_out: bool) -> OmsResult<()> {
         return print_json(&out);
     }
 
-    println!("oms-next Tools (10 opt-in repositories; also loadable from signed stores):");
+    println!(
+        "oms-next Tools (10 opt-in repositories; all but `mcp` also loadable from signed stores):"
+    );
     println!();
     for tool in &out.tools {
         println!("{}", format_tool_line(tool));

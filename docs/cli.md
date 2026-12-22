@@ -79,7 +79,7 @@ oms-next acp --workspace . --tools standard
 | `--auto-approve` | all | Approve every tool request that would prompt |
 | `--oms-agent-dir <dir>` | all | Use this model catalog instead of `~/.oms/agent` |
 | `--session-id <n>` | `tui`, `run` | Resume this session, or create it |
-| `--effort <level>` | `tui`, `run` | `off`, `minimal`, `low`, `medium`, `high` or `xhigh` |
+| `--effort <level>` | `tui`, `run` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` |
 | `--endpoint <url>` | `tui`, `run` | Provider endpoint |
 | `--observer <name>` | `tui`, `run` | `observational` or `off` |
 | `--mode <mode>` | `tui`, `run` | `normal`, `plan` or `explore` |
@@ -91,6 +91,12 @@ oms-next acp --workspace . --tools standard
 `standard` is files, board and shell. `safe` allows only file reads, so the board tools are loaded but refused. `full` is every tool. Only tools that are compiled in are loaded.
 
 `run` and `acp` cannot ask for approval, so they deny any request that needs it unless you pass `--auto-approve` (or `--yolo` with `run`).
+
+SIGINT, SIGTERM and SIGHUP end `tui`, `run` and `acp`, cancel the active turn and kill its running shell commands. A signal that was already ignored at startup, for example SIGHUP under `nohup`, stays ignored.
+
+`run` and `acp` print notices about modules that were not loaded to stderr, also with `--json`.
+
+`run` removes terminal control sequences from model and tool text before printing it. With `--json` the answer keeps them, escaped.
 
 ## Inspect
 
@@ -137,7 +143,7 @@ oms-next beads close bd-1 --reason "Done"
 
 ## Module stores
 
-Install tools from a signed store without rebuilding. Grant a module its permissions first, then install it.
+Install tools from a signed store without rebuilding. The `mcp` module has no store version. Grant a module its permissions first, then install it.
 
 ```bash
 oms-next store grant --store-root <dir> --pubkey <hex> --trust-root <id> --module oms/tool-files --context "project:$PWD"
@@ -168,6 +174,8 @@ oms-next store init-dev --store-dir <dir> --key-out <file> --pubkey-out <file> -
 oms-next store publish-dev --store-dir <dir> --key-file <file> --trust-root <id> \
   --manifest oms-module.toml --binary <file>
 ```
+
+`publish-dev` checks the signature of the existing index first. It fails if the store has only one of `store-index.json` and `store-index.sig`.
 
 ## Sessions
 

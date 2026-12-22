@@ -54,8 +54,8 @@ use oms_sdk::Provider;
     feature = "provider-xai",
 ))]
 use oms_security_runtime::{
-    BrokerSecretEntry, DEFAULT_MAX_PATTERN_BYTES, ProtectedSecret, ScopedHttpCredentialBroker,
-    canonical_origin,
+    BrokerSecretEntry, DEFAULT_MAX_PATTERN_BYTES, MIN_REDACTED_KEY_BYTES, ProtectedSecret,
+    ScopedHttpCredentialBroker, canonical_origin,
 };
 use oms_security_runtime::{LiveEpochFence, StreamingLiteralRedactor};
 use oms_storage_sqlite::SqliteSessionStore;
@@ -1376,7 +1376,7 @@ fn build_redactor_for_secrets(secrets: &[(&str, &str)]) -> OmsResult<StreamingLi
     let mut protected = Vec::new();
     let mut max_len = DEFAULT_MAX_PATTERN_BYTES;
     for &(id, val) in secrets {
-        if !val.is_empty() {
+        if val.len() >= MIN_REDACTED_KEY_BYTES {
             max_len = max_len.max(val.len());
             protected.push(ProtectedSecret::new(
                 id,
@@ -1534,12 +1534,14 @@ fn wrap_redacted_thinking_hook(
 fn resolve_sqlite_receipt(
     store: &SqliteSessionStore,
     session_id: SessionId,
+    redactor: &StreamingLiteralRedactor,
     receipt: &InjectionReceipt,
 ) -> Option<String> {
     let bytes = store
         .load_receipt_content(&receipt.injection_id, session_id)
         .ok()?;
-    String::from_utf8(bytes).ok()
+    // Older versions stored contributions without redacting them.
+    String::from_utf8(redactor.redact_bytes(&bytes)).ok()
 }
 
 // ============================================================================
@@ -1581,18 +1583,17 @@ fn build_openai_provider(
     struct OpenAiContribAdapter {
         store: SqliteSessionStore,
         session_id: SessionId,
+        redactor: StreamingLiteralRedactor,
     }
     impl ContributionResolver for OpenAiContribAdapter {
         fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String> {
-            resolve_sqlite_receipt(&self.store, self.session_id, receipt)
+            resolve_sqlite_receipt(&self.store, self.session_id, &self.redactor, receipt)
         }
     }
 
     let epoch_adapter: Arc<dyn EpochProvider> = Arc::new(OpenAiEpochAdapter {
         fence: epochs.clone(),
     });
-    let contrib_adapter: Arc<dyn ContributionResolver> =
-        Arc::new(OpenAiContribAdapter { store, session_id });
 
     if spec.from_oms_catalog {
         let dir = oms_agent_dir
@@ -1659,6 +1660,11 @@ fn build_openai_provider(
 
         let broker: Arc<dyn HttpCredentialBroker> = Arc::clone(&loaded.http_broker) as _;
         let redactor = loaded.redactor.clone();
+        let contrib_adapter: Arc<dyn ContributionResolver> = Arc::new(OpenAiContribAdapter {
+            store,
+            session_id,
+            redactor: redactor.clone(),
+        });
         let any_provider = match loaded.profile.api_kind {
             OpenAiApiKind::ChatCompletions => {
                 let mut cfg = loaded
@@ -1710,6 +1716,11 @@ fn build_openai_provider(
     // Direct `OPENAI_API_KEY` mode (Responses API or Chat Completions when endpoint ends with `/chat/completions`).
     let (_, api_key) = require_first_env(&["OPENAI_API_KEY"], "openai")?;
     let redactor = build_redactor_for_secrets(&[("openai_api_key", &api_key)])?;
+    let contrib_adapter: Arc<dyn ContributionResolver> = Arc::new(OpenAiContribAdapter {
+        store,
+        session_id,
+        redactor: redactor.clone(),
+    });
     let secret_handle = SecretHandleId::new("openai-api-key")
         .map_err(|error| format!("invalid secret handle: {error}"))?;
     let use_chat = spec
@@ -1827,10 +1838,11 @@ fn build_anthropic_provider(
     struct AnthropicContribAdapter {
         store: SqliteSessionStore,
         session_id: SessionId,
+        redactor: StreamingLiteralRedactor,
     }
     impl ContributionResolver for AnthropicContribAdapter {
         fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String> {
-            resolve_sqlite_receipt(&self.store, self.session_id, receipt)
+            resolve_sqlite_receipt(&self.store, self.session_id, &self.redactor, receipt)
         }
     }
 
@@ -1887,7 +1899,11 @@ fn build_anthropic_provider(
     let provider = AnthropicMessagesProvider::new(cfg, broker)
         .map_err(|error| format!("failed to construct AnthropicMessagesProvider: {error}"))?
         .with_epoch_provider(Arc::new(AnthropicEpochAdapter { fence: epochs }))
-        .with_contribution_resolver(Arc::new(AnthropicContribAdapter { store, session_id }));
+        .with_contribution_resolver(Arc::new(AnthropicContribAdapter {
+            store,
+            session_id,
+            redactor: redactor.clone(),
+        }));
 
     Ok(BuiltProvider {
         spec: spec.clone(),
@@ -1926,10 +1942,11 @@ fn build_google_provider(
     struct GoogleContribAdapter {
         store: SqliteSessionStore,
         session_id: SessionId,
+        redactor: StreamingLiteralRedactor,
     }
     impl ContributionResolver for GoogleContribAdapter {
         fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String> {
-            resolve_sqlite_receipt(&self.store, self.session_id, receipt)
+            resolve_sqlite_receipt(&self.store, self.session_id, &self.redactor, receipt)
         }
     }
 
@@ -1980,7 +1997,11 @@ fn build_google_provider(
     let provider = GoogleGeminiProvider::new(cfg, broker)
         .map_err(|error| format!("failed to construct GoogleGeminiProvider: {error}"))?
         .with_epoch_provider(Arc::new(GoogleEpochAdapter { fence: epochs }))
-        .with_contribution_resolver(Arc::new(GoogleContribAdapter { store, session_id }));
+        .with_contribution_resolver(Arc::new(GoogleContribAdapter {
+            store,
+            session_id,
+            redactor: redactor.clone(),
+        }));
 
     Ok(BuiltProvider {
         spec: spec.clone(),
@@ -2023,10 +2044,11 @@ fn build_bedrock_provider(
     struct BedrockContribAdapter {
         store: SqliteSessionStore,
         session_id: SessionId,
+        redactor: StreamingLiteralRedactor,
     }
     impl ContributionResolver for BedrockContribAdapter {
         fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String> {
-            resolve_sqlite_receipt(&self.store, self.session_id, receipt)
+            resolve_sqlite_receipt(&self.store, self.session_id, &self.redactor, receipt)
         }
     }
 
@@ -2109,10 +2131,14 @@ fn build_bedrock_provider(
     let epoch_adapter: Arc<dyn EpochProvider> = Arc::new(BedrockEpochAdapter {
         fence: epochs.clone(),
     });
-    let contrib_adapter: Arc<dyn ContributionResolver> = Arc::new(BedrockContribAdapter {
-        store: store.clone(),
-        session_id,
-    });
+    let contrib_store = store.clone();
+    let contrib_adapter = |redactor: &StreamingLiteralRedactor| -> Arc<dyn ContributionResolver> {
+        Arc::new(BedrockContribAdapter {
+            store: contrib_store,
+            session_id,
+            redactor: redactor.clone(),
+        })
+    };
     let image_adapter: Arc<dyn ImageBlobResolver> =
         Arc::new(BedrockImageBlobAdapter { store, session_id });
 
@@ -2165,7 +2191,7 @@ fn build_bedrock_provider(
                 format!("failed to construct BedrockConverseProvider (bearer): {error}")
             })?
             .with_epoch_provider(epoch_adapter)
-            .with_contribution_resolver(contrib_adapter)
+            .with_contribution_resolver(contrib_adapter(&redactor))
             .with_image_resolver(image_adapter);
         let mut resolved_spec = spec.clone();
         resolved_spec.endpoint_url = resolved_url;
@@ -2241,7 +2267,7 @@ fn build_bedrock_provider(
     let provider = BedrockConverseProvider::new_with_sigv4(cfg, Arc::new(aws_broker))
         .map_err(|error| format!("failed to construct BedrockConverseProvider (SigV4): {error}"))?
         .with_epoch_provider(epoch_adapter)
-        .with_contribution_resolver(contrib_adapter)
+        .with_contribution_resolver(contrib_adapter(&redactor))
         .with_image_resolver(image_adapter);
 
     let mut resolved_spec = spec.clone();
@@ -2286,10 +2312,11 @@ fn build_ollama_provider(
     struct OllamaContribAdapter {
         store: SqliteSessionStore,
         session_id: SessionId,
+        redactor: StreamingLiteralRedactor,
     }
     impl ContributionResolver for OllamaContribAdapter {
         fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String> {
-            resolve_sqlite_receipt(&self.store, self.session_id, receipt)
+            resolve_sqlite_receipt(&self.store, self.session_id, &self.redactor, receipt)
         }
     }
 
@@ -2352,7 +2379,11 @@ fn build_ollama_provider(
     let mut provider = OllamaChatProvider::new(cfg, broker)
         .map_err(|error| format!("failed to construct OllamaChatProvider: {error}"))?
         .with_epoch_provider(Arc::new(OllamaEpochAdapter { fence: epochs }))
-        .with_contribution_resolver(Arc::new(OllamaContribAdapter { store, session_id }));
+        .with_contribution_resolver(Arc::new(OllamaContribAdapter {
+            store,
+            session_id,
+            redactor: redactor.clone(),
+        }));
 
     if let Some(cb) = wrap_redacted_thinking_hook(thinking_hook, redactor.clone()) {
         provider = provider.with_thinking_callback(cb);
@@ -2395,10 +2426,11 @@ fn build_azure_provider(
     struct AzureContribAdapter {
         store: SqliteSessionStore,
         session_id: SessionId,
+        redactor: StreamingLiteralRedactor,
     }
     impl ContributionResolver for AzureContribAdapter {
         fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String> {
-            resolve_sqlite_receipt(&self.store, self.session_id, receipt)
+            resolve_sqlite_receipt(&self.store, self.session_id, &self.redactor, receipt)
         }
     }
 
@@ -2494,7 +2526,11 @@ fn build_azure_provider(
     let provider = AzureOpenAiResponsesProvider::new(cfg, broker)
         .map_err(|error| format!("failed to construct AzureOpenAiResponsesProvider: {error}"))?
         .with_epoch_provider(Arc::new(AzureEpochAdapter { fence: epochs }))
-        .with_contribution_resolver(Arc::new(AzureContribAdapter { store, session_id }));
+        .with_contribution_resolver(Arc::new(AzureContribAdapter {
+            store,
+            session_id,
+            redactor: redactor.clone(),
+        }));
 
     Ok(BuiltProvider {
         spec: spec.clone(),
@@ -2533,10 +2569,11 @@ fn build_vertex_provider(
     struct VertexContribAdapter {
         store: SqliteSessionStore,
         session_id: SessionId,
+        redactor: StreamingLiteralRedactor,
     }
     impl ContributionResolver for VertexContribAdapter {
         fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String> {
-            resolve_sqlite_receipt(&self.store, self.session_id, receipt)
+            resolve_sqlite_receipt(&self.store, self.session_id, &self.redactor, receipt)
         }
     }
 
@@ -2612,7 +2649,11 @@ fn build_vertex_provider(
     let provider = VertexGeminiProvider::new(cfg, broker)
         .map_err(|error| format!("failed to construct VertexGeminiProvider: {error}"))?
         .with_epoch_provider(Arc::new(VertexEpochAdapter { fence: epochs }))
-        .with_contribution_resolver(Arc::new(VertexContribAdapter { store, session_id }));
+        .with_contribution_resolver(Arc::new(VertexContribAdapter {
+            store,
+            session_id,
+            redactor: redactor.clone(),
+        }));
 
     Ok(BuiltProvider {
         spec: spec.clone(),
@@ -2651,10 +2692,11 @@ fn build_openrouter_provider(
     struct OpenRouterContribAdapter {
         store: SqliteSessionStore,
         session_id: SessionId,
+        redactor: StreamingLiteralRedactor,
     }
     impl ContributionResolver for OpenRouterContribAdapter {
         fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String> {
-            resolve_sqlite_receipt(&self.store, self.session_id, receipt)
+            resolve_sqlite_receipt(&self.store, self.session_id, &self.redactor, receipt)
         }
     }
 
@@ -2691,7 +2733,11 @@ fn build_openrouter_provider(
     let mut provider = OpenRouterProvider::new(cfg, broker)
         .map_err(|error| format!("failed to construct OpenRouterProvider: {error}"))?
         .with_epoch_provider(Arc::new(OpenRouterEpochAdapter { fence: epochs }))
-        .with_contribution_resolver(Arc::new(OpenRouterContribAdapter { store, session_id }));
+        .with_contribution_resolver(Arc::new(OpenRouterContribAdapter {
+            store,
+            session_id,
+            redactor: redactor.clone(),
+        }));
 
     if let Some(cb) = wrap_redacted_thinking_hook(thinking_hook, redactor.clone()) {
         provider = provider.with_thinking_callback(cb);
@@ -2704,6 +2750,24 @@ fn build_openrouter_provider(
     })
 }
 
+/// Map a resolved xAI base URL to its region. `XAI_REGION` is not read here: it only picks the
+/// default endpoint in [`default_endpoint_for_provider`], so an explicit endpoint always wins.
+#[cfg(feature = "provider-xai")]
+fn xai_region_for_base_url(base_url: &str) -> oms_provider_xai::XaiRegion {
+    use oms_provider_xai::{
+        XAI_DEFAULT_BASE_URL, XAI_EU_WEST_1_BASE_URL, XAI_US_EAST_1_BASE_URL, XaiRegion,
+    };
+
+    match base_url {
+        "" | XAI_DEFAULT_BASE_URL => XaiRegion::Default,
+        XAI_US_EAST_1_BASE_URL => XaiRegion::UsEast1,
+        XAI_EU_WEST_1_BASE_URL => XaiRegion::EuWest1,
+        custom => XaiRegion::Custom {
+            base_url: custom.to_owned(),
+        },
+    }
+}
+
 #[cfg(feature = "provider-xai")]
 fn build_xai_provider(
     spec: &ResolvedProviderSpec,
@@ -2714,9 +2778,8 @@ fn build_xai_provider(
     thinking_hook: Option<ThinkingDeltaHook>,
 ) -> OmsResult<BuiltProvider> {
     use oms_provider_xai::{
-        ContributionResolver, EpochProvider, EpochSnapshot, XAI_DEFAULT_BASE_URL,
-        XAI_EU_WEST_1_BASE_URL, XAI_US_EAST_1_BASE_URL, XaiApiDialect, XaiConfig, XaiProvider,
-        XaiReasoningEffort, XaiRegion,
+        ContributionResolver, EpochProvider, EpochSnapshot, XaiApiDialect, XaiConfig, XaiProvider,
+        XaiReasoningEffort,
     };
 
     struct XaiEpochAdapter {
@@ -2736,10 +2799,11 @@ fn build_xai_provider(
     struct XaiContribAdapter {
         store: SqliteSessionStore,
         session_id: SessionId,
+        redactor: StreamingLiteralRedactor,
     }
     impl ContributionResolver for XaiContribAdapter {
         fn resolve_contribution(&self, receipt: &InjectionReceipt) -> Option<String> {
-            resolve_sqlite_receipt(&self.store, self.session_id, receipt)
+            resolve_sqlite_receipt(&self.store, self.session_id, &self.redactor, receipt)
         }
     }
 
@@ -2760,28 +2824,8 @@ fn build_xai_provider(
         .or_else(|| trimmed_ep.strip_suffix("/responses"))
         .unwrap_or(trimmed_ep);
 
-    let region = if base_candidate.is_empty() || base_candidate == XAI_DEFAULT_BASE_URL {
-        match non_empty_env("XAI_REGION")
-            .as_deref()
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("us-east-1") => XaiRegion::UsEast1,
-            Some("eu-west-1") => XaiRegion::EuWest1,
-            _ => XaiRegion::Default,
-        }
-    } else if base_candidate == XAI_US_EAST_1_BASE_URL {
-        XaiRegion::UsEast1
-    } else if base_candidate == XAI_EU_WEST_1_BASE_URL {
-        XaiRegion::EuWest1
-    } else {
-        XaiRegion::Custom {
-            base_url: base_candidate.to_owned(),
-        }
-    };
-
     let mut cfg = XaiConfig::new(
-        region,
+        xai_region_for_base_url(base_candidate),
         spec.model_id.clone(),
         affinity,
         secret_handle.clone(),
@@ -2820,7 +2864,11 @@ fn build_xai_provider(
     let mut provider = XaiProvider::new(cfg, broker)
         .map_err(|error| format!("failed to construct XaiProvider: {error}"))?
         .with_epoch_provider(Arc::new(XaiEpochAdapter { fence: epochs }))
-        .with_contribution_resolver(Arc::new(XaiContribAdapter { store, session_id }));
+        .with_contribution_resolver(Arc::new(XaiContribAdapter {
+            store,
+            session_id,
+            redactor: redactor.clone(),
+        }));
 
     if let Some(cb) = wrap_redacted_thinking_hook(thinking_hook, redactor.clone()) {
         provider = provider.with_thinking_callback(cb);
@@ -3047,6 +3095,87 @@ mod tests {
         );
     }
 
+    #[cfg(any(
+        feature = "provider-openai",
+        feature = "provider-anthropic",
+        feature = "provider-google",
+        feature = "provider-bedrock",
+        feature = "provider-ollama",
+        feature = "provider-azure",
+        feature = "provider-vertex",
+        feature = "provider-openrouter",
+        feature = "provider-xai",
+    ))]
+    #[test]
+    fn stored_contribution_is_redacted_and_short_keys_are_not_rules() {
+        use oms_contracts::{
+            ArtifactDigest, BlobRef, BranchId, ContentDigest, DeliveryState, EngineId,
+            ExecutionContextScope, LeaseEpoch, PromptRegion, SessionHeader, StorageFence,
+        };
+
+        let secret = "sk-old-contribution-4242";
+        let redactor =
+            build_redactor_for_secrets(&[("placeholder", "localxx"), ("api_key", secret)]).unwrap();
+
+        let session_id = SessionId::new(77);
+        let branch_id = BranchId::new(1);
+        let scope = ExecutionContextScope::Session {
+            session_id,
+            branch_id,
+        };
+        let store = SqliteSessionStore::open_in_memory().unwrap();
+        let header = store
+            .create_session(
+                SessionHeader {
+                    session_id,
+                    active_branch_id: branch_id,
+                    revision: 0,
+                    lease_holder: EngineId::new(1),
+                    lease_epoch: LeaseEpoch::initial(),
+                    context_scope: scope.clone(),
+                    schema_version: "0.1.0".parse().unwrap(),
+                    created_at_unix_ms: 1,
+                    updated_at_unix_ms: 1,
+                },
+                EngineId::new(1),
+                LeaseEpoch::initial(),
+            )
+            .unwrap();
+        let content = format!("deploy src/localxx with {secret}");
+        let digest = ContentDigest::sha256_of(content.as_bytes());
+        let receipt = InjectionReceipt {
+            injection_id: "inj:old".to_owned(),
+            module_digest: ArtifactDigest::sha256_of(b"module"),
+            config_digest: ContentDigest::sha256_of(b"config"),
+            renderer_version: "0.1.0".parse().unwrap(),
+            placement: PromptRegion::SessionStartMemory,
+            ordering_key: "02:old".to_owned(),
+            rendered_content_ref: BlobRef::new(format!("blob:sha256:{}", digest.as_hex())).unwrap(),
+            rendered_content_digest: digest,
+            visibility_scope: scope,
+            delivery_state: DeliveryState::Frozen,
+            delivered_at_unix_ms: None,
+        };
+        store
+            .store_frozen_receipt(
+                &StorageFence {
+                    session_id,
+                    branch_id,
+                    writer_id: EngineId::new(1),
+                    expected_rev: header.revision,
+                    expected_lease_epoch: header.lease_epoch,
+                },
+                &receipt,
+                content.as_bytes(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            resolve_sqlite_receipt(&store, session_id, &redactor, &receipt).as_deref(),
+            Some("deploy src/localxx with [REDACTED]")
+        );
+    }
+
     #[test]
     fn provider_kind_parse_accepts_all_aliases() {
         assert_eq!(ProviderKind::parse("openai"), Some(ProviderKind::OpenAi));
@@ -3113,6 +3242,58 @@ mod tests {
         assert_eq!(
             normalize_vertex_base_url("https://psc.example.com/v1?key=secret"),
             "https://psc.example.com/v1?key=secret"
+        );
+    }
+
+    /// Runs itself again in a child process, because environment variables are process-wide.
+    #[cfg(feature = "provider-xai")]
+    #[test]
+    fn xai_region_env_only_applies_without_an_explicit_endpoint() {
+        use oms_provider_xai::XaiRegion;
+
+        const PROBE_ENV: &str = "OMS_NEXT_TEST_XAI_REGION";
+
+        if std::env::var_os(PROBE_ENV).is_some() {
+            assert_eq!(
+                xai_region_for_base_url("https://api.x.ai/v1"),
+                XaiRegion::Default
+            );
+            assert_eq!(
+                resolve_endpoint_for_spec(
+                    ProviderKind::Xai,
+                    "grok-4",
+                    Some("https://api.x.ai/v1"),
+                    None
+                ),
+                "https://api.x.ai/v1/chat/completions"
+            );
+            assert_eq!(
+                resolve_endpoint_for_spec(ProviderKind::Xai, "grok-4", None, None),
+                "https://eu-west-1.api.x.ai/v1/chat/completions"
+            );
+            assert_eq!(
+                xai_region_for_base_url("https://eu-west-1.api.x.ai/v1"),
+                XaiRegion::EuWest1
+            );
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "providers::tests::xai_region_env_only_applies_without_an_explicit_endpoint",
+                "--nocapture",
+            ])
+            .env(PROBE_ENV, "1")
+            .env("XAI_REGION", "eu-west-1")
+            .env_remove("XAI_BASE_URL")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "stdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

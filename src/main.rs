@@ -5,8 +5,10 @@
 #![expect(clippy::print_stderr, reason = "command line output")]
 
 use std::{
+    io::{self, Write},
     path::{Path, PathBuf},
     process::ExitCode,
+    time::Duration,
 };
 
 use clap::{Args, Parser, Subcommand};
@@ -28,7 +30,12 @@ use oms_next::{
         run_store_init_dev, run_store_install, run_store_publish_dev, run_store_verify,
     },
     runtime_stack::RuntimeLaunchOptions,
+    termination::interrupted,
 };
+
+/// Longest wait for tasks and blocked calls after a command ended. Dropped tool tasks kill their
+/// child processes in this time.
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -125,7 +132,7 @@ struct TuiArgs {
     /// Model selector override (`provider/model[:effort]` or bare model ID).
     #[arg(long)]
     model: Option<String>,
-    /// Thinking/reasoning effort override (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`).
+    /// Thinking/reasoning effort override (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
     #[arg(long)]
     effort: Option<String>,
     /// Custom provider endpoint URL override.
@@ -259,7 +266,7 @@ struct RunArgs {
     /// Model selector override.
     #[arg(long)]
     model: Option<String>,
-    /// Thinking/reasoning effort override (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`).
+    /// Thinking/reasoning effort override (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
     #[arg(long)]
     effort: Option<String>,
     /// Custom provider endpoint URL override.
@@ -673,12 +680,12 @@ fn parse_optional_effort(raw: Option<&str>) -> OmsResult<Option<String>> {
             let norm = value.to_ascii_lowercase();
             if matches!(
                 norm.as_str(),
-                "off" | "minimal" | "low" | "medium" | "high" | "xhigh"
+                "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
             ) {
                 Ok(Some(norm))
             } else {
                 Err(format!(
-                    "invalid --effort `{value}` (expected `off`, `minimal`, `low`, `medium`, `high`, or `xhigh`)"
+                    "invalid --effort `{value}` (expected `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`)"
                 ))
             }
         }
@@ -813,17 +820,25 @@ fn main() -> ExitCode {
     };
 
     let json_out = cli.json;
-    match rt.block_on(dispatch(cli)) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(msg) => {
-            if json_out {
-                eprintln!("{}", serde_json::json!({ "error": msg }));
-            } else {
-                eprintln!("error: {msg}");
-            }
-            ExitCode::FAILURE
-        }
-    }
+    let result = rt.block_on(dispatch(cli));
+    // Dropping the runtime instead would wait without limit for a blocked call, such as a DNS
+    // lookup or a read from stdin.
+    rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+
+    let Err(msg) = result else {
+        return ExitCode::SUCCESS;
+    };
+    let report = if json_out {
+        serde_json::json!({ "error": msg }).to_string()
+    } else {
+        format!("error: {msg}")
+    };
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "the terminal may be closed, and the exit code still reports the failure"
+    )]
+    let _ = writeln!(io::stderr(), "{report}");
+    ExitCode::FAILURE
 }
 
 async fn dispatch(cli: Cli) -> OmsResult<()> {
@@ -880,11 +895,22 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
         Some(Commands::Doctor(args)) => {
             let workspace = args.workspace.unwrap_or_else(default_workspace);
             let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
-            run_doctor(&cfg, &data_dir, &workspace, json_out)
+            run_doctor(
+                &cfg,
+                config_override.as_deref(),
+                &data_dir,
+                &workspace,
+                json_out,
+            )
         }
         Some(Commands::Run(args)) => {
             let opts = build_launch_options_from_run(&args)?;
-            run_single_turn(&cfg, opts, &args.prompt, json_out).await
+            // Dropping the turn kills the shell commands that it runs.
+            tokio::select! {
+                biased;
+                message = interrupted() => Err(message),
+                result = run_single_turn(&cfg, opts, &args.prompt, json_out) => result,
+            }
         }
         Some(Commands::Providers) => run_providers_cmd(&cfg, json_out),
         Some(Commands::Bedrock { command }) => match command {
@@ -1228,5 +1254,20 @@ async fn dispatch_acp(cfg: OmsNextConfig, args: AcpArgs) -> OmsResult<()> {
     {
         let _ = (cfg, args);
         Err(oms_next::modules::format_enable_hint("frontend-acp", None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effort_flag_accepts_max_and_rejects_unknown_levels() {
+        assert_eq!(
+            parse_optional_effort(Some("max")),
+            Ok(Some("max".to_owned()))
+        );
+        let error = parse_optional_effort(Some("maximum")).unwrap_err();
+        assert!(error.contains("`max`"), "{error}");
     }
 }

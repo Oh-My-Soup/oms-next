@@ -37,6 +37,7 @@ use crate::{
         ExecutionModeChoice, OmsNextConfig, OmsResult, default_config_path, detect_git_status,
         resolve_workspace_policy,
     },
+    doctor::TOTAL_VERUS_PROOFS,
     modules::{ModuleSlot, all_module_entries, compiled_module_features, format_enable_hint},
     providers::{
         ProviderKind, discover_provider_statuses, parse_model_target_for_provider,
@@ -47,6 +48,7 @@ use crate::{
         RuntimeLaunchOptions, build_runtime_stack, inspect_beads_summary, inspect_board_summary,
         query_memory_status_and_recall, scrub_with_redactor,
     },
+    termination::interrupted,
 };
 
 const LEAN_CORE_MODEL_LABEL: &str = "lean core (run /provider or oms-next init)";
@@ -328,7 +330,15 @@ pub async fn run_interactive_tui(
             .with_worker_request_tx(req_tx);
     tui_session.state.dock.status_label = initial_status_label;
 
-    let run_res = tui_session.run_terminal().await;
+    // Dropping `run_terminal` restores the terminal. Ctrl-C is a key press here, so SIGINT only
+    // comes from another process.
+    let run_res = tokio::select! {
+        biased;
+        message = interrupted() => Err(message),
+        res = tui_session.run_terminal() => {
+            res.map_err(|error| format!("interactive TUI session error: {error}"))
+        }
+    };
 
     // Closing `tui_session` drops `req_tx` and signals `shutdown_tx` so any in-flight
     // turn cancels cooperatively and runs graceful observer + confined tool teardown.
@@ -342,7 +352,7 @@ pub async fn run_interactive_tui(
         abort_handle.abort();
     }
 
-    run_res.map_err(|error| format!("interactive TUI session error: {error}"))
+    run_res
 }
 
 #[expect(
@@ -1510,6 +1520,16 @@ async fn handle_btw_command(
     false
 }
 
+fn format_kernel_summary(
+    linked_kernels: usize,
+    compiled_modules: usize,
+    total_modules: usize,
+) -> String {
+    format!(
+        "Verus Kernels: 8 ecosystem kernels ({TOTAL_VERUS_PROOFS} proofs; {linked_kernels} linked in this binary) · Modules: {compiled_modules}/{total_modules} compiled"
+    )
+}
+
 async fn handle_doctor_command(state: &TuiWorkerState) {
     let entries = all_module_entries();
     let compiled = compiled_module_features();
@@ -1528,11 +1548,7 @@ async fn handle_doctor_command(state: &TuiWorkerState) {
         &state.update_tx,
         NoticeLevel::Warning,
         "DOCTOR",
-        &format!(
-            "Verus Kernels: 8 ecosystem kernels (1,312 proofs; {linked_kernels} linked in this binary) · Modules: {}/{} compiled",
-            compiled.len(),
-            entries.len()
-        ),
+        &format_kernel_summary(linked_kernels, compiled.len(), entries.len()),
     )
     .await;
 
@@ -1994,5 +2010,20 @@ async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
         if *shutdown_rx.borrow() {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doctor_notice_uses_the_same_proof_total_as_the_doctor_command() {
+        assert_eq!(
+            format_kernel_summary(4, 1, 24),
+            format!(
+                "Verus Kernels: 8 ecosystem kernels ({TOTAL_VERUS_PROOFS} proofs; 4 linked in this binary) · Modules: 1/24 compiled"
+            )
+        );
     }
 }

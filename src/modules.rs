@@ -50,6 +50,7 @@ pub struct ModuleCatalogEntry {
     /// Architectural slot.
     pub slot: ModuleSlot,
     /// Optional dynamic confined store module ID (can be loaded out-of-process without recompiling).
+    /// `None` when the module's repo builds no store artifact.
     pub store_module_id: Option<&'static str>,
     /// Concise description of what this module adds.
     pub description: &'static str,
@@ -142,7 +143,7 @@ pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
             description: "xAI Grok API (regional endpoints, conversation affinity)",
             compiled: cfg!(feature = "provider-xai"),
         },
-        // --- Slot 3: Tools (10 independent repos; also dynamically loadable from stores) ---
+        // --- Slot 3: Tools (10 independent repos; all but `mcp` also dynamically loadable from stores) ---
         ModuleCatalogEntry {
             feature: "tool-files",
             short_name: "files",
@@ -175,7 +176,7 @@ pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
             short_name: "mcp",
             repo: "oms-tool-mcp-bridge",
             slot: ModuleSlot::Tool,
-            store_module_id: Some("oms/tool-mcp-bridge"),
+            store_module_id: None,
             description: "Confined Model Context Protocol (MCP) server bridge",
             compiled: cfg!(feature = "tool-mcp-bridge"),
         },
@@ -259,7 +260,7 @@ pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
             repo: "oms-middleware-core",
             slot: ModuleSlot::Middleware,
             store_module_id: None,
-            description: "Execution mode gates (normal/plan/explore), ShakeCompaction & TTSR rules",
+            description: "Tool gating in plan and explore modes",
             compiled: cfg!(feature = "middleware-core"),
         },
         // --- Slot 6: Frontends ---
@@ -314,7 +315,7 @@ pub fn resolve_module_features(input: &str) -> OmsResult<Vec<&'static str>> {
             .map(|entry| entry.feature)
             .collect()),
         "beads" => Ok(vec!["tool-board"]),
-        "mcp-bridge" => Ok(vec!["tool-mcp-bridge"]),
+        "mcp-bridge" | "oms/tool-mcp-bridge" => Ok(vec!["tool-mcp-bridge"]),
         "gemini" => Ok(vec!["provider-google"]),
         "grok" => Ok(vec!["provider-xai"]),
         "claude" => Ok(vec!["provider-anthropic"]),
@@ -392,4 +393,23 @@ pub fn format_enable_hint(feature: &str, store_module_id: Option<&str>) -> Strin
         ]);
     }
     msg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_is_not_offered_from_a_store_but_its_old_id_still_resolves() {
+        let mcp = all_module_entries()
+            .into_iter()
+            .find(|entry| entry.feature == "tool-mcp-bridge")
+            .unwrap();
+        assert_eq!(mcp.store_module_id, None);
+        assert!(!format_enable_hint(mcp.feature, mcp.store_module_id).contains("store install"));
+        assert_eq!(
+            resolve_module_features("oms/tool-mcp-bridge").unwrap(),
+            vec!["tool-mcp-bridge"]
+        );
+    }
 }

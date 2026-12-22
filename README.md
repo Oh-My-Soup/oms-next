@@ -72,7 +72,7 @@ Use the alias with `oms-next module enable` or `./install.sh --modules`. `oms-ne
 | `browser` | [oms-tool-browser](https://github.com/Oh-My-Soup/oms-tool-browser) | Browser automation, needs `OMS_BROWSER_CDP_URL`, cannot open web pages yet |
 | `desktop` | [oms-tool-desktop](https://github.com/Oh-My-Soup/oms-tool-desktop) | Desktop control against an in-memory simulator |
 | `mnemopi` | [oms-memory-mnemopi](https://github.com/Oh-My-Soup/oms-memory-mnemopi) | Local memory with ranked recall, does not store new memories from sessions yet |
-| `observational` | [oms-observer-observational](https://github.com/Oh-My-Soup/oms-observer-observational) | Session events over WebSocket, set `OMS_OBSERVER_WS_URL` |
+| `observational` | [oms-observer-observational](https://github.com/Oh-My-Soup/oms-observer-observational) | Session events over WebSocket, set `OMS_OBSERVER_WS_URL` to a `ws://` address |
 | `middleware` | [oms-middleware-core](https://github.com/Oh-My-Soup/oms-middleware-core) | Tool gating in plan and explore modes |
 | `tui` | [oms-frontend-tui](https://github.com/Oh-My-Soup/oms-frontend-tui) | Terminal UI, enabled by default |
 | `acp` | [oms-frontend-acp](https://github.com/Oh-My-Soup/oms-frontend-acp) | Agent Client Protocol server for editors |
@@ -81,7 +81,7 @@ Use the alias with `oms-next module enable` or `./install.sh --modules`. `oms-ne
 
 Native tools installed from a signed module store run in separate processes under Landlock and seccomp, with no network and no direct file access. They do not start if the kernel lacks support. Tools compiled into the binary run in the main process, and the commands that `shell`, `lsp`, `dap` and `ssh` start are not sandboxed.
 
-API keys come from environment variables or the `~/.oms/agent` catalog. Bedrock also uses the AWS credential chain. Keys are not written to `config.toml`, and the active provider's key, if read from the environment, is redacted from model and tool output.
+API keys come from environment variables or the `~/.oms/agent` catalog. Bedrock also uses the AWS credential chain. Keys are not written to `config.toml`, and the active provider's key, if read from the environment, is redacted from prompts, model output, tool arguments and tool output. Keys shorter than 8 bytes are not redacted, because a placeholder key such as `local` would garble normal text.
 
 The runtime uses small kernels checked with Verus. See [oms-engine](https://github.com/Oh-My-Soup/oms-engine) for what is proved.
 

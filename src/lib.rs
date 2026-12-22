@@ -15,6 +15,7 @@ pub mod modules;
 pub mod ops;
 pub mod providers;
 pub mod runtime_stack;
+pub mod termination;
 pub mod tools;
 
 #[cfg(feature = "frontend-tui")]
