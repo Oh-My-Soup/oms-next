@@ -1,0 +1,601 @@
+//! Command line of `oms-next`. The doc comments are the help text.
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "oms-next",
+    version,
+    about = "OMS v2 (oms-next) — lean-by-default, formally verified, pick-your-own-modules Rust coding agent"
+)]
+pub(crate) struct Cli {
+    /// Emit machine-readable JSON output on stdout.
+    #[arg(long, global = true)]
+    pub(crate) json: bool,
+
+    /// Path to a custom secret-free `config.toml` (defaults to `~/.config/oms-next/config.toml`).
+    #[arg(long, global = true)]
+    pub(crate) config: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub(crate) command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum Commands {
+    /// Launch the interactive 1:1 `oh-my-soup` graphical TUI (also the default when running bare `oms-next`).
+    Tui(TuiArgs),
+    /// Interactive or scripted zero-bloat setup wizard (`~/.config/oms-next/config.toml`).
+    Init(InitArgs),
+    /// Manage opt-in compile-time modules and rebuild your lean `oms-next` binary.
+    Module {
+        #[command(subcommand)]
+        command: ModuleCommands,
+    },
+    /// Inspect Verus kernels, OS confinement, compiled modules, providers, tools & config paths.
+    Doctor(DoctorArgs),
+    /// Execute a single durable turn against the selected provider & tools.
+    Run(RunArgs),
+    /// List all 9 opt-in LLM providers and their compile/credential status.
+    Providers,
+    /// Amazon Bedrock control-plane utilities (live model & inference profile discovery; requires `provider-bedrock`).
+    Bedrock {
+        #[command(subcommand)]
+        command: BedrockCommands,
+    },
+    /// List all 10 opt-in tool packs (compiled vs dynamically store-installable).
+    Tools,
+    /// Inspect active memory backend status or run a recall query.
+    Memory {
+        #[command(subcommand)]
+        command: MemoryCommands,
+    },
+    /// Manage workspace tasks on the Verus-verified Beads dependency DAG (requires `tool-board`).
+    Beads(BeadsArgs),
+    /// Run the Agent Client Protocol (ACP) JSON-RPC 2.0 IDE server over stdio (requires `frontend-acp`).
+    Acp(AcpArgs),
+    /// Manage local/TUF signed module stores, context-bound host grants & installed profiles.
+    Store {
+        #[command(subcommand)]
+        command: StoreCommands,
+    },
+    /// Inspect, import/export (v3/v4 JSONL), and move durable SQLite WAL sessions via Verus 2PC.
+    Session {
+        #[command(subcommand)]
+        command: SessionCommands,
+    },
+    /// Run or ping the per-user OMS coordination daemon over a `0o600` Unix domain socket.
+    Daemon {
+        #[command(subcommand)]
+        command: DaemonCommands,
+    },
+    /// Assemble (and optionally compile) a deterministic custom static profile binary with TCB attestation.
+    Build(BuildArgs),
+}
+
+#[derive(Debug, Clone, Args, Default)]
+#[cfg_attr(
+    not(feature = "frontend-tui"),
+    allow(
+        dead_code,
+        reason = "the options are read only when the terminal UI is compiled in"
+    )
+)]
+pub(crate) struct TuiArgs {
+    /// Workspace root directory (defaults to current working directory).
+    #[arg(long)]
+    pub(crate) workspace: Option<PathBuf>,
+    /// Local OMS host data directory (defaults to `~/.local/share/oms-next`).
+    #[arg(long)]
+    pub(crate) data_dir: Option<PathBuf>,
+    /// Numeric non-zero session ID (resumes if it already exists).
+    #[arg(long)]
+    pub(crate) session_id: Option<u64>,
+    /// Provider override (`openai`, `anthropic`, `google`, `bedrock`, `ollama`, `azure`, `vertex`, `openrouter`, `xai`).
+    #[arg(long)]
+    pub(crate) provider: Option<String>,
+    /// Model selector override (`provider/model[:effort]` or bare model ID).
+    #[arg(long)]
+    pub(crate) model: Option<String>,
+    /// Thinking/reasoning effort override (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
+    #[arg(long)]
+    pub(crate) effort: Option<String>,
+    /// Custom provider endpoint URL override.
+    #[arg(long)]
+    pub(crate) endpoint: Option<String>,
+    /// Built-in tool pack preset (`standard`, `safe`, `full`, `none`, or comma-separated tool names).
+    #[arg(long)]
+    pub(crate) tools: Option<String>,
+    /// Memory backend override (`mnemopi`, `local`, `off`).
+    #[arg(long)]
+    pub(crate) memory: Option<String>,
+    /// Trajectory observer override (`observational`, `off`).
+    #[arg(long)]
+    pub(crate) observer: Option<String>,
+    /// Execution mode override (`normal`, `plan`, `explore`).
+    #[arg(long)]
+    pub(crate) mode: Option<String>,
+    /// Installed verified confined store module ID(s) to load (repeatable).
+    #[arg(long = "module")]
+    pub(crate) modules: Vec<String>,
+    /// Built-in TUI theme (`dark`, `light`, `alabaster`, `amethyst`).
+    #[arg(long)]
+    pub(crate) theme: Option<String>,
+    /// Built-in composer frame shape (`band`, `box`, `claude`, `pi`, `borderless`, `rule`, `field`, `rail`).
+    #[arg(long)]
+    pub(crate) shape: Option<String>,
+    /// Auto-approve tool capability requests instead of using the R16 approval dock.
+    #[arg(long)]
+    pub(crate) auto_approve: bool,
+    /// Full autonomous approval bypass (`--yolo`).
+    #[arg(long)]
+    pub(crate) yolo: bool,
+    /// Run graphical TUI offline without requiring live provider credentials.
+    #[arg(long)]
+    pub(crate) offline: bool,
+    /// Optional `~/.oms/agent` legacy catalog directory override.
+    #[arg(long)]
+    pub(crate) oms_agent_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct InitArgs {
+    /// Non-interactive mode using CLI flags or lean defaults.
+    #[arg(long, short = 'y', visible_alias = "non-interactive")]
+    pub(crate) yes: bool,
+    /// Immediately rebuild & install `~/.local/bin/oms-next` with the selected modules.
+    #[arg(long)]
+    pub(crate) apply: bool,
+    /// Build optimized release binary when `--apply` is set.
+    #[arg(long)]
+    pub(crate) release: bool,
+    /// Comma-separated modules or Cargo features to enable (e.g. `tui,anthropic,files,mnemopi`).
+    #[arg(long)]
+    pub(crate) modules: Option<String>,
+    /// Default provider ID to save in config.toml.
+    #[arg(long)]
+    pub(crate) provider: Option<String>,
+    /// Default model selector to save in config.toml.
+    #[arg(long)]
+    pub(crate) model: Option<String>,
+    /// Default TUI theme (`dark`, `light`, `alabaster`, `amethyst`).
+    #[arg(long)]
+    pub(crate) theme: Option<String>,
+    /// Default composer shape (`band`, `box`, `claude`, `pi`, `borderless`, `rule`, `field`, `rail`).
+    #[arg(long)]
+    pub(crate) shape: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ModuleCommands {
+    /// List all 24 opt-in modules with compile-time and profile status.
+    List,
+    /// Enable one or more opt-in modules in your profile.
+    Enable {
+        /// Module aliases, Cargo feature flags, or repo names.
+        #[arg(required = true)]
+        mods: Vec<String>,
+        /// Immediately rebuild & install `~/.local/bin/oms-next`.
+        #[arg(long)]
+        apply: bool,
+        /// Build optimized release binary when `--apply` is set.
+        #[arg(long)]
+        release: bool,
+    },
+    /// Disable one or more opt-in modules in your profile.
+    Disable {
+        /// Module aliases, Cargo feature flags, or repo names.
+        #[arg(required = true)]
+        mods: Vec<String>,
+        /// Immediately rebuild & install `~/.local/bin/oms-next`.
+        #[arg(long)]
+        apply: bool,
+        /// Build optimized release binary when `--apply` is set.
+        #[arg(long)]
+        release: bool,
+    },
+    /// Rebuild & install `~/.local/bin/oms-next` with ONLY the modules enabled in config.toml.
+    Apply {
+        /// Build optimized release binary (defaults to fast local debug build).
+        #[arg(long)]
+        release: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct DoctorArgs {
+    /// Workspace directory to inspect (defaults to current working directory).
+    #[arg(long)]
+    pub(crate) workspace: Option<PathBuf>,
+    /// Local OMS host data directory (defaults to `~/.local/share/oms-next`).
+    #[arg(long)]
+    pub(crate) data_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct RunArgs {
+    /// User prompt text to execute.
+    pub(crate) prompt: String,
+    /// Workspace root directory (defaults to current working directory).
+    #[arg(long)]
+    pub(crate) workspace: Option<PathBuf>,
+    /// Local OMS host data directory (defaults to `~/.local/share/oms-next`).
+    #[arg(long)]
+    pub(crate) data_dir: Option<PathBuf>,
+    /// Numeric non-zero session ID (resumes if it already exists).
+    #[arg(long)]
+    pub(crate) session_id: Option<u64>,
+    /// Provider override.
+    #[arg(long)]
+    pub(crate) provider: Option<String>,
+    /// Model selector override.
+    #[arg(long)]
+    pub(crate) model: Option<String>,
+    /// Thinking/reasoning effort override (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
+    #[arg(long)]
+    pub(crate) effort: Option<String>,
+    /// Custom provider endpoint URL override.
+    #[arg(long)]
+    pub(crate) endpoint: Option<String>,
+    /// Tool pack preset (`standard`, `safe`, `full`, `none`, or comma-separated tool names).
+    #[arg(long)]
+    pub(crate) tools: Option<String>,
+    /// Memory backend override (`mnemopi`, `local`, `off`).
+    #[arg(long)]
+    pub(crate) memory: Option<String>,
+    /// Trajectory observer override (`observational`, `off`).
+    #[arg(long)]
+    pub(crate) observer: Option<String>,
+    /// Execution mode override (`normal`, `plan`, `explore`).
+    #[arg(long)]
+    pub(crate) mode: Option<String>,
+    /// Installed verified confined store module ID(s) to load (repeatable).
+    #[arg(long = "module")]
+    pub(crate) modules: Vec<String>,
+    /// Auto-approve tool capability requests.
+    #[arg(long)]
+    pub(crate) auto_approve: bool,
+    /// Full autonomous approval bypass (`--yolo`).
+    #[arg(long)]
+    pub(crate) yolo: bool,
+    /// Optional `~/.oms/agent` legacy catalog directory override.
+    #[arg(long)]
+    pub(crate) oms_agent_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum BedrockCommands {
+    /// Discover live Bedrock inference profiles and foundation models in an AWS region.
+    Models {
+        /// AWS region override (defaults to `AWS_REGION` / `AWS_DEFAULT_REGION` / profile region / `us-east-1`).
+        #[arg(long)]
+        region: Option<String>,
+        /// AWS shared profile name from `~/.aws/{credentials,config}`.
+        #[arg(long)]
+        profile: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum MemoryCommands {
+    /// Show memory backend status & entry count.
+    Status {
+        /// Workspace directory used to resolve project memory scope (defaults to current working directory).
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Local OMS host data directory.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Memory backend override (`mnemopi`, `local`, `off`).
+        #[arg(long)]
+        backend: Option<String>,
+        /// Explicit memory scope override (`user` or `project`).
+        #[arg(long)]
+        scope: Option<String>,
+    },
+    /// Query persistent memory for matching notes / beliefs.
+    Recall {
+        /// Search query string.
+        query: String,
+        /// Maximum entries to return.
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Workspace directory used to resolve project memory scope (defaults to current working directory).
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Local OMS host data directory.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Memory backend override (`mnemopi`, `local`, `off`).
+        #[arg(long)]
+        backend: Option<String>,
+        /// Explicit memory scope override (`user` or `project`).
+        #[arg(long)]
+        scope: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct BeadsArgs {
+    /// Workspace directory containing `.beads/oms-beads.sqlite` (defaults to current working directory).
+    #[arg(long, global = true)]
+    pub(crate) workspace: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub(crate) command: BeadsSubcommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum BeadsSubcommands {
+    /// List all Beads issues in the workspace.
+    List,
+    /// List unblocked ready-frontier issues computed by Verus-verified `oms-beads-kernel`.
+    Ready,
+    /// Create a new Beads issue.
+    Add {
+        /// Issue title.
+        title: String,
+        /// Priority 0 (highest) through 4 (lowest).
+        #[arg(long, default_value_t = 2)]
+        priority: u8,
+        /// Actor creating the issue (defaults to `$USER` or `"cli"`).
+        #[arg(long)]
+        actor: Option<String>,
+    },
+    /// Atomically claim an issue (`status -> in_progress`).
+    Claim {
+        /// Issue ID (e.g. `bd-1`).
+        id: String,
+        /// Actor claiming the issue (defaults to `$USER` or `"cli"`).
+        #[arg(long)]
+        actor: Option<String>,
+    },
+    /// Close an issue with an optional completion reason.
+    Close {
+        /// Issue ID (e.g. `bd-1`).
+        id: String,
+        /// Optional completion reason.
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Add a blocking DAG edge (`child` depends on `blocker`), rejecting cycles fail-closed.
+    Dep {
+        /// Dependent child issue ID.
+        child: String,
+        /// Blocking prerequisite issue ID.
+        blocker: String,
+    },
+}
+
+#[derive(Debug, Args)]
+#[cfg_attr(
+    not(feature = "frontend-acp"),
+    allow(
+        dead_code,
+        reason = "the options are read only when the ACP server is compiled in"
+    )
+)]
+pub(crate) struct AcpArgs {
+    /// Workspace root directory (defaults to current working directory).
+    #[arg(long)]
+    pub(crate) workspace: Option<PathBuf>,
+    /// Local OMS host data directory (defaults to `~/.local/share/oms-next`).
+    #[arg(long)]
+    pub(crate) data_dir: Option<PathBuf>,
+    /// Provider override.
+    #[arg(long)]
+    pub(crate) provider: Option<String>,
+    /// Model selector override.
+    #[arg(long)]
+    pub(crate) model: Option<String>,
+    /// Tool pack preset (`standard`, `safe`, `full`, `none`, or comma-separated tool names).
+    #[arg(long)]
+    pub(crate) tools: Option<String>,
+    /// Memory backend override (`mnemopi`, `local`, `off`).
+    #[arg(long)]
+    pub(crate) memory: Option<String>,
+    /// Auto-approve tool capability requests.
+    #[arg(long)]
+    pub(crate) auto_approve: bool,
+    /// Optional `~/.oms/agent` legacy catalog directory override.
+    #[arg(long)]
+    pub(crate) oms_agent_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum StoreCommands {
+    /// Initialize a local dev store with a fresh Ed25519 keypair and signed empty index.
+    InitDev {
+        #[arg(long)]
+        store_dir: PathBuf,
+        #[arg(long)]
+        key_out: PathBuf,
+        #[arg(long)]
+        pubkey_out: PathBuf,
+        #[arg(long)]
+        trust_root: String,
+    },
+    /// Package a compiled module binary + manifest into a local dev store and re-sign the index.
+    PublishDev {
+        #[arg(long)]
+        store_dir: PathBuf,
+        #[arg(long)]
+        key_file: PathBuf,
+        #[arg(long)]
+        trust_root: String,
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        binary: PathBuf,
+    },
+    /// Authenticate a store target and record an explicit context-bound capability grant locally.
+    Grant {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        store_root: Option<String>,
+        #[arg(long)]
+        pubkey: Option<String>,
+        #[arg(long)]
+        repo_url: Option<String>,
+        #[arg(long)]
+        bootstrap_root: Option<PathBuf>,
+        #[arg(long)]
+        offline: bool,
+        #[arg(long)]
+        trust_root: String,
+        #[arg(long)]
+        module: String,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long, default_value = "user")]
+        context: String,
+    },
+    /// Verify, extract, confined-handshake, and install a module from a local signed store.
+    Install {
+        module_id: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        store_root: String,
+        #[arg(long)]
+        pubkey: String,
+        #[arg(long)]
+        trust_root: String,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long, default_value = "user")]
+        context: String,
+        #[arg(long)]
+        allow_ungranted: bool,
+    },
+    /// Re-hash every file in an installed module generation and verify grant + lockfile integrity.
+    Verify {
+        module_id: String,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long, default_value = "user")]
+        context: String,
+    },
+    /// Show active installed store modules, digests, trust roots, and host grants for a context.
+    Profile {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long, default_value = "user")]
+        context: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum SessionCommands {
+    /// List sessions stored in `sessions.sqlite`.
+    List {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Maximum number of sessions to return.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// Pagination offset into sessions ordered by session_id ASC.
+        #[expect(clippy::doc_markdown, reason = "clap prints this comment as help text")]
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
+    /// Atomically import a legacy `oh-my-soup` JSONL v3 session into SQLite WAL.
+    ImportV3 {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        jsonl: PathBuf,
+        #[arg(long)]
+        session_id: u64,
+    },
+    /// Export an OMS v2 session from SQLite WAL into lossless versioned JSONL v4 format.
+    ExportV4 {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        session_id: u64,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Atomically validate and import an OMS v2 JSONL v4 session into SQLite WAL.
+    ImportV4 {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        jsonl: PathBuf,
+    },
+    /// Atomically move a durable session across databases via Verus-verified 2PC.
+    Move {
+        #[arg(long)]
+        source_db: PathBuf,
+        #[arg(long)]
+        dest_db: PathBuf,
+        #[arg(long)]
+        coordinator_db: PathBuf,
+        #[arg(long)]
+        session_id: u64,
+        #[arg(long)]
+        tx_id: Option<u64>,
+        #[arg(long, default_value_t = 1)]
+        source_node_id: u64,
+        #[arg(long, default_value_t = 2)]
+        dest_node_id: u64,
+        #[arg(long)]
+        new_writer_id: Option<u64>,
+    },
+    /// Reconcile an interrupted 2PC session move (`Commit` roll-forward or conservative `Abort`).
+    RecoverMove {
+        #[arg(long)]
+        source_db: PathBuf,
+        #[arg(long)]
+        dest_db: PathBuf,
+        #[arg(long)]
+        coordinator_db: PathBuf,
+        #[arg(long)]
+        tx_id: u64,
+        #[arg(long)]
+        fallback_writer_id: Option<u64>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum DaemonCommands {
+    /// Bind and serve the per-user OMS coordination daemon over a `0o600` Unix domain socket.
+    Serve {
+        #[arg(long)]
+        socket: PathBuf,
+    },
+    /// Ping a running OMS coordination daemon over its Unix domain socket.
+    Ping {
+        #[arg(long)]
+        socket: PathBuf,
+    },
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct BuildArgs {
+    /// Path to declarative static profile specification (`oms-profile.toml`).
+    #[arg(long)]
+    pub(crate) profile: PathBuf,
+    /// Destination directory for generated Cargo crate and `TCB_BUILD_ATTESTATION.json`.
+    #[arg(long, visible_alias = "output-dir")]
+    pub(crate) output: PathBuf,
+    /// Optional explicit operator TCB approval manifest (`tcb-opt-in.toml`).
+    #[arg(long)]
+    pub(crate) tcb_opt_in: Option<PathBuf>,
+    /// Invoke `cargo build` on the generated profile crate.
+    #[arg(long)]
+    pub(crate) compile: bool,
+    /// Compile with `--release` when `--compile` is enabled.
+    #[arg(long)]
+    pub(crate) release: bool,
+    /// Optional explicit `CARGO_TARGET_DIR` when `--compile` is enabled.
+    #[arg(long)]
+    pub(crate) cargo_target_dir: Option<PathBuf>,
+    /// Optional path to a 32-byte hex Ed25519 secret signing key file to sign the attestation.
+    #[arg(long)]
+    pub(crate) signing_key_file: Option<PathBuf>,
+}

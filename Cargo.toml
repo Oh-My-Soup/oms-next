@@ -1,3 +1,7 @@
+[workspace]
+members = ["crates/oms-e2e-acceptance"]
+resolver = "2"
+
 [package]
 name = "oms-next"
 version = "0.2.0"
@@ -48,7 +52,7 @@ all-providers = [
     "provider-vertex",
     "provider-xai",
 ]
-provider-openai = ["dep:oms-provider-openai"]
+provider-openai = ["dep:oms-model-catalog", "dep:oms-provider-openai"]
 provider-anthropic = ["dep:oms-provider-anthropic"]
 provider-google = ["dep:oms-provider-google"]
 provider-bedrock = ["dep:oms-provider-bedrock"]
@@ -73,7 +77,7 @@ all-tools = [
 ]
 tool-files = ["dep:oms-tool-files"]
 tool-shell = ["dep:oms-tool-shell"]
-tool-board = ["dep:oms-beads-kernel", "dep:oms-board-kernel", "dep:oms-tool-board"]
+tool-board = ["dep:oms-tool-board"]
 tool-mcp-bridge = ["dep:oms-tool-mcp-bridge"]
 tool-lsp = ["dep:oms-tool-lsp"]
 tool-dap = ["dep:oms-tool-dap"]
@@ -93,23 +97,17 @@ frontend-acp = ["dep:oms-frontend-acp"]
 # Minimal verified core engine, contracts, confinement, SQLite WAL, local memory, store & runtime
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
-oms-wire = { path = "../oms-contracts/crates/oms-wire" }
-oms-confinement = { path = "../oms-engine/crates/oms-confinement" }
+oms-confinement = { path = "../oms-platform/crates/oms-confinement" }
 oms-kernel = { path = "../oms-engine/crates/oms-kernel" }
-oms-move-kernel = { path = "../oms-engine/crates/oms-move-kernel" }
 oms-storage-sqlite = { path = "../oms-engine/crates/oms-storage-sqlite" }
 oms-memory-local = { path = "../oms-engine/crates/oms-memory-local" }
 oms-security-runtime = { path = "../oms-engine/crates/oms-security-runtime" }
 oms-store = { path = "../oms-engine/crates/oms-store" }
-oms-daemon = { path = "../oms-engine/crates/oms-daemon" }
-oms-profile-builder = { path = "../oms-engine/crates/oms-profile-builder" }
 oms-runtime = { path = "../oms-engine/crates/oms-runtime" }
-
-# Optional Verus kernels for board/beads
-oms-beads-kernel = { path = "../oms-engine/crates/oms-beads-kernel", optional = true }
-oms-board-kernel = { path = "../oms-engine/crates/oms-board-kernel", optional = true }
+oms-admin = { path = "../oms-engine/crates/oms-admin" }
 
 # Optional Providers (1 independent repo per provider)
+oms-model-catalog = { path = "../oms-engine/crates/oms-model-catalog", optional = true }
 oms-provider-openai = { path = "../oms-provider-openai", optional = true }
 oms-provider-anthropic = { path = "../oms-provider-anthropic", optional = true }
 oms-provider-google = { path = "../oms-provider-google", optional = true }
@@ -141,12 +139,9 @@ oms-frontend-acp = { path = "../oms-frontend-acp", optional = true }
 
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
-ed25519-dalek = "2"
-hex = "0.4"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "2"
 tokio = { version = "1", features = [
     "io-std",
     "io-util",
@@ -162,14 +157,17 @@ tokio = { version = "1", features = [
 toml = "0.8"
 url = "2"
 
-[lints.rust]
+[lints]
+workspace = true
+
+[workspace.lints.rust]
 unreachable_pub = "warn"
 unsafe_code = "warn"
 unsafe_op_in_unsafe_fn = "warn"
 unused_must_use = "warn"
 unused_qualifications = "warn"
 
-[lints.clippy]
+[workspace.lints.clippy]
 allow_attributes_without_reason = "warn"
 dbg_macro = "warn"
 expect_used = "warn"

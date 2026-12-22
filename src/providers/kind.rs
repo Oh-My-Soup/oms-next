@@ -1,0 +1,233 @@
+//! The provider kinds that `oms-next` knows: names, features, defaults and environment hints.
+
+use serde::{Deserialize, Serialize};
+
+use super::ResolvedProviderSpec;
+
+/// Supported opt-in LLM provider modules in `oms-next`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    OpenAi,
+    Anthropic,
+    Google,
+    Bedrock,
+    Ollama,
+    Azure,
+    Vertex,
+    OpenRouter,
+    Xai,
+}
+
+impl ProviderKind {
+    /// Complete ordered list of all 9 opt-in provider kinds.
+    pub const ALL: [Self; 9] = [
+        Self::OpenAi,
+        Self::Anthropic,
+        Self::Google,
+        Self::Bedrock,
+        Self::Ollama,
+        Self::Azure,
+        Self::Vertex,
+        Self::OpenRouter,
+        Self::Xai,
+    ];
+
+    /// Parse a provider identifier or common alias (case-insensitive).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "openai" | "openai-compat" | "openai-responses" | "openai-completions"
+            | "oms-catalog" => Some(Self::OpenAi),
+            "anthropic" | "claude" => Some(Self::Anthropic),
+            "google" | "gemini" | "google-gemini" => Some(Self::Google),
+            "bedrock" | "aws" | "aws-bedrock" => Some(Self::Bedrock),
+            "ollama" => Some(Self::Ollama),
+            "azure" | "azure-openai" => Some(Self::Azure),
+            "vertex" | "google-vertex" => Some(Self::Vertex),
+            "openrouter" => Some(Self::OpenRouter),
+            "xai" | "grok" => Some(Self::Xai),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase provider identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Google => "google",
+            Self::Bedrock => "bedrock",
+            Self::Ollama => "ollama",
+            Self::Azure => "azure",
+            Self::Vertex => "vertex",
+            Self::OpenRouter => "openrouter",
+            Self::Xai => "xai",
+        }
+    }
+
+    /// Cargo feature flag enabling this provider module in `oms-next/Cargo.toml`.
+    pub const fn feature_name(self) -> &'static str {
+        match self {
+            Self::OpenAi => "provider-openai",
+            Self::Anthropic => "provider-anthropic",
+            Self::Google => "provider-google",
+            Self::Bedrock => "provider-bedrock",
+            Self::Ollama => "provider-ollama",
+            Self::Azure => "provider-azure",
+            Self::Vertex => "provider-vertex",
+            Self::OpenRouter => "provider-openrouter",
+            Self::Xai => "provider-xai",
+        }
+    }
+
+    /// Whether this provider crate is compiled into the currently running binary.
+    pub const fn is_compiled(self) -> bool {
+        match self {
+            Self::OpenAi => cfg!(feature = "provider-openai"),
+            Self::Anthropic => cfg!(feature = "provider-anthropic"),
+            Self::Google => cfg!(feature = "provider-google"),
+            Self::Bedrock => cfg!(feature = "provider-bedrock"),
+            Self::Ollama => cfg!(feature = "provider-ollama"),
+            Self::Azure => cfg!(feature = "provider-azure"),
+            Self::Vertex => cfg!(feature = "provider-vertex"),
+            Self::OpenRouter => cfg!(feature = "provider-openrouter"),
+            Self::Xai => cfg!(feature = "provider-xai"),
+        }
+    }
+
+    /// Modern default model identifier for this provider.
+    pub const fn default_model(self) -> &'static str {
+        match self {
+            Self::OpenAi | Self::Azure => "gpt-5.4",
+            Self::Anthropic => "claude-sonnet-4-6",
+            Self::Google | Self::Vertex => "gemini-2.5-pro",
+            Self::Bedrock => "us.anthropic.claude-sonnet-4-20250514-v1:0",
+            Self::Ollama => "qwen3:32b",
+            Self::OpenRouter => "anthropic/claude-sonnet-4",
+            Self::Xai => "grok-4",
+        }
+    }
+
+    /// Default nominal context window in tokens for display telemetry.
+    pub const fn default_context_window(self) -> u64 {
+        match self {
+            Self::OpenAi | Self::Azure | Self::Xai => 256_000,
+            Self::Anthropic | Self::Bedrock | Self::OpenRouter => 200_000,
+            Self::Google | Self::Vertex => 1_000_000,
+            Self::Ollama => 128_000,
+        }
+    }
+
+    /// Environment variable / catalog hints surfaced in diagnostics and error messages.
+    pub const fn env_var_hints(self) -> &'static [&'static str] {
+        match self {
+            Self::OpenAi => &[
+                "OPENAI_API_KEY",
+                "OPENAI_BASE_URL",
+                "~/.oms/agent/models.yml",
+            ],
+            Self::Anthropic => &[
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_OAUTH_TOKEN",
+                "ANTHROPIC_BASE_URL",
+            ],
+            Self::Google => &[
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+                "GOOGLE_OAUTH_ACCESS_TOKEN",
+            ],
+            Self::Bedrock => &[
+                "AWS_BEARER_TOKEN_BEDROCK",
+                "AWS_ACCESS_KEY_ID",
+                "AWS_SECRET_ACCESS_KEY",
+                "AWS_PROFILE",
+                "AWS_REGION",
+                "AWS_WEB_IDENTITY_TOKEN_FILE",
+                "BEDROCK_GUARDRAIL_ID",
+            ],
+            Self::Ollama => &["OLLAMA_HOST", "OLLAMA_BASE_URL", "OLLAMA_API_KEY"],
+            Self::Azure => &[
+                "AZURE_OPENAI_API_KEY",
+                "AZURE_OPENAI_ENTRA_TOKEN",
+                "AZURE_OPENAI_ENDPOINT",
+                "AZURE_OPENAI_RESOURCE_NAME",
+            ],
+            Self::Vertex => &[
+                "GOOGLE_CLOUD_PROJECT",
+                "GOOGLE_CLOUD_LOCATION",
+                "VERTEX_ACCESS_TOKEN",
+                "GOOGLE_OAUTH_ACCESS_TOKEN",
+                "VERTEX_ENDPOINT",
+            ],
+            Self::OpenRouter => &["OPENROUTER_API_KEY"],
+            Self::Xai => &["XAI_API_KEY", "XAI_BASE_URL", "XAI_REGION"],
+        }
+    }
+}
+
+/// Returns `true` if `kind` wires reasoning/thinking effort into its provider request config (`H31`).
+pub const fn provider_supports_thinking_effort(kind: ProviderKind) -> bool {
+    match kind {
+        ProviderKind::OpenAi
+        | ProviderKind::Anthropic
+        | ProviderKind::Google
+        | ProviderKind::Bedrock
+        | ProviderKind::Ollama
+        | ProviderKind::Azure
+        | ProviderKind::Vertex
+        | ProviderKind::OpenRouter
+        | ProviderKind::Xai => true,
+    }
+}
+
+/// Returns `true` if the resolved `spec` actually forwards reasoning/thinking effort on the wire
+/// (accounting for Bedrock models that support Anthropic thinking or OpenAI/Ergo reasoning) (`H31`).
+pub fn spec_supports_thinking_effort(spec: &ResolvedProviderSpec) -> bool {
+    if !provider_supports_thinking_effort(spec.kind) {
+        return false;
+    }
+    match spec.kind {
+        ProviderKind::Bedrock => {
+            #[cfg(feature = "provider-bedrock")]
+            {
+                let caps =
+                    oms_provider_bedrock::BedrockModelCapabilities::for_model(&spec.model_id);
+                !matches!(
+                    caps.reasoning_api,
+                    oms_provider_bedrock::BedrockReasoningApiKind::None
+                        | oms_provider_bedrock::BedrockReasoningApiKind::AmazonNovaTextOnly
+                )
+            }
+            #[cfg(not(feature = "provider-bedrock"))]
+            {
+                let lower = spec.model_id.to_ascii_lowercase();
+                lower.contains("claude")
+                    || lower.contains("fable")
+                    || lower.contains("ergo")
+                    || lower.starts_with("openai.")
+                    || lower.contains("gpt-5")
+                    || lower.contains("gpt-oss")
+            }
+        }
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_kind_parse_accepts_all_aliases() {
+        assert_eq!(ProviderKind::parse("openai"), Some(ProviderKind::OpenAi));
+        assert_eq!(
+            ProviderKind::parse("openai-compat"),
+            Some(ProviderKind::OpenAi)
+        );
+        assert_eq!(ProviderKind::parse("claude"), Some(ProviderKind::Anthropic));
+        assert_eq!(ProviderKind::parse("gemini"), Some(ProviderKind::Google));
+        assert_eq!(ProviderKind::parse("aws"), Some(ProviderKind::Bedrock));
+        assert_eq!(ProviderKind::parse("grok"), Some(ProviderKind::Xai));
+        assert_eq!(ProviderKind::parse("unknown-xyz"), None);
+    }
+}

@@ -98,6 +98,19 @@ Requires Rust 1.100.1. Clone the repos listed under [Install](#install) next to 
 cargo test
 ```
 
+Besides `oms-next`, the workspace has one crate:
+
+| Crate | Purpose |
+| --- | --- |
+| `oms-e2e-acceptance` | End-to-end tests across the engine, both command line tools and the modules |
+
+The end-to-end tests also need [oms-store-dev](https://github.com/Oh-My-Soup/oms-store-dev) next to this repo, and the WebAssembly target:
+
+```bash
+rustup target add wasm32-wasip2
+cargo test --workspace
+```
+
 ## License
 
 [MIT](LICENSE)

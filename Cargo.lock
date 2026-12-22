@@ -1435,6 +1435,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "oms-admin"
+version = "0.2.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "oms-contracts",
+ "oms-daemon",
+ "oms-move-kernel",
+ "oms-profile-builder",
+ "oms-sdk",
+ "oms-storage-sqlite",
+ "oms-store",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "oms-beads-kernel"
 version = "0.1.0"
 dependencies = [
@@ -1491,6 +1509,54 @@ dependencies = [
 ]
 
 [[package]]
+name = "oms-e2e-acceptance"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "crossterm",
+ "ed25519-dalek",
+ "futures-util",
+ "hex",
+ "oms-board-kernel",
+ "oms-compaction-kernel",
+ "oms-confinement",
+ "oms-contracts",
+ "oms-daemon",
+ "oms-frontend-acp",
+ "oms-frontend-tui",
+ "oms-kernel",
+ "oms-memory-local",
+ "oms-memory-mnemopi",
+ "oms-middleware-core",
+ "oms-mnemopi-kernel",
+ "oms-model-catalog",
+ "oms-move-kernel",
+ "oms-observer-observational",
+ "oms-profile-builder",
+ "oms-provider-anthropic",
+ "oms-provider-google",
+ "oms-provider-openai",
+ "oms-redaction-kernel",
+ "oms-runtime",
+ "oms-sdk",
+ "oms-security-runtime",
+ "oms-storage-sqlite",
+ "oms-store",
+ "oms-store-kernel",
+ "oms-tool-board",
+ "oms-tool-desktop",
+ "oms-tool-mcp-bridge",
+ "oms-tool-re-disasm",
+ "oms-tool-shell",
+ "oms-wire",
+ "semver",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "oms-frontend-acp"
 version = "0.1.0"
 dependencies = [
@@ -1541,7 +1607,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "thiserror",
  "tokio",
 ]
 
@@ -1573,11 +1638,9 @@ dependencies = [
  "oms-contracts",
  "oms-sdk",
  "regex",
- "semver",
  "serde",
  "serde_json",
  "thiserror",
- "tokio",
 ]
 
 [[package]]
@@ -1585,6 +1648,19 @@ name = "oms-mnemopi-kernel"
 version = "0.1.0"
 dependencies = [
  "vstd",
+]
+
+[[package]]
+name = "oms-model-catalog"
+version = "0.1.0"
+dependencies = [
+ "oms-contracts",
+ "oms-provider-openai",
+ "oms-sdk",
+ "oms-security-runtime",
+ "serde",
+ "serde_json",
+ "url",
 ]
 
 [[package]]
@@ -1600,22 +1676,17 @@ version = "0.2.0"
 dependencies = [
  "async-trait",
  "clap",
- "ed25519-dalek",
- "hex",
- "oms-beads-kernel",
- "oms-board-kernel",
+ "oms-admin",
  "oms-confinement",
  "oms-contracts",
- "oms-daemon",
  "oms-frontend-acp",
  "oms-frontend-tui",
  "oms-kernel",
  "oms-memory-local",
  "oms-memory-mnemopi",
  "oms-middleware-core",
- "oms-move-kernel",
+ "oms-model-catalog",
  "oms-observer-observational",
- "oms-profile-builder",
  "oms-provider-anthropic",
  "oms-provider-azure",
  "oms-provider-bedrock",
@@ -1640,11 +1711,9 @@ dependencies = [
  "oms-tool-re-disasm",
  "oms-tool-shell",
  "oms-tool-ssh",
- "oms-wire",
  "semver",
  "serde",
  "serde_json",
- "thiserror",
  "tokio",
  "toml",
  "url",
@@ -1682,7 +1751,6 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "oms-contracts",
- "semver",
  "serde",
  "serde_json",
  "sha2",
@@ -1696,6 +1764,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "oms-contracts",
+ "oms-provider-support",
  "oms-sdk",
  "semver",
  "serde",
@@ -1710,6 +1779,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "oms-contracts",
+ "oms-provider-support",
  "oms-sdk",
  "semver",
  "serde",
@@ -1728,6 +1798,7 @@ dependencies = [
  "hex",
  "hmac",
  "oms-contracts",
+ "oms-provider-support",
  "oms-sdk",
  "oms-security-runtime",
  "reqwest",
@@ -1747,6 +1818,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "oms-contracts",
+ "oms-provider-support",
  "oms-sdk",
  "semver",
  "serde",
@@ -1761,6 +1833,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "oms-contracts",
+ "oms-provider-support",
  "oms-sdk",
  "semver",
  "serde",
@@ -1776,14 +1849,13 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "oms-contracts",
+ "oms-provider-support",
  "oms-sdk",
- "oms-security-runtime",
  "semver",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
- "url",
 ]
 
 [[package]]
@@ -1792,6 +1864,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "oms-contracts",
+ "oms-provider-support",
  "oms-sdk",
  "semver",
  "serde",
@@ -1802,11 +1875,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "oms-provider-support"
+version = "0.1.0"
+dependencies = [
+ "oms-contracts",
+ "oms-sdk",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "oms-provider-vertex"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "oms-contracts",
+ "oms-provider-support",
  "oms-sdk",
  "semver",
  "serde",
@@ -1822,6 +1907,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "oms-contracts",
+ "oms-provider-support",
  "oms-sdk",
  "semver",
  "serde",
@@ -1849,7 +1935,6 @@ dependencies = [
  "oms-contracts",
  "oms-kernel",
  "oms-memory-local",
- "oms-platform-fs-safe",
  "oms-sdk",
  "oms-security-runtime",
  "oms-storage-sqlite",
@@ -1857,7 +1942,6 @@ dependencies = [
  "oms-wasm-host",
  "oms-wire",
  "semver",
- "serde",
  "serde_json",
  "sha2",
  "thiserror",
@@ -1872,7 +1956,6 @@ dependencies = [
  "oms-contracts",
  "oms-wire",
  "serde",
- "serde_json",
  "thiserror",
  "tokio",
 ]
@@ -1960,12 +2043,10 @@ dependencies = [
  "oms-wire",
  "rand_core 0.6.4",
  "rusqlite",
- "semver",
  "serde",
  "serde_json",
  "sha2",
  "thiserror",
- "tokio",
 ]
 
 [[package]]
@@ -1996,6 +2077,7 @@ dependencies = [
  "oms-confinement",
  "oms-contracts",
  "oms-kernel",
+ "oms-platform-fs-safe",
  "oms-sdk",
  "oms-wire",
  "serde",
@@ -2020,7 +2102,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
- "tokio",
 ]
 
 [[package]]
@@ -2034,7 +2115,6 @@ dependencies = [
  "oms-wire",
  "serde",
  "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -2045,6 +2125,7 @@ dependencies = [
  "oms-confinement",
  "oms-contracts",
  "oms-kernel",
+ "oms-platform-fs-safe",
  "oms-sdk",
  "oms-wire",
  "serde",
@@ -2062,7 +2143,6 @@ dependencies = [
  "oms-contracts",
  "oms-kernel",
  "oms-sdk",
- "oms-wire",
  "serde",
  "serde_json",
  "thiserror",
@@ -2096,8 +2176,6 @@ dependencies = [
  "oms-wire",
  "serde",
  "serde_json",
- "thiserror",
- "tokio",
 ]
 
 [[package]]
@@ -2115,7 +2193,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
- "tokio",
 ]
 
 [[package]]
@@ -3125,6 +3202,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",

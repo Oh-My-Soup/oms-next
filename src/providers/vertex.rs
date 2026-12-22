@@ -1,0 +1,115 @@
+//! Vertex AI provider behind a scoped credential broker.
+
+use std::sync::Arc;
+
+use oms_contracts::{RedirectPolicy, SecretHandleId, SessionId};
+use oms_provider_vertex::{
+    VertexGeminiConfig, VertexGeminiProvider, VertexLocation, VertexThinkingConfig,
+    VertexThinkingLevel,
+};
+use oms_runtime::SqliteContributionResolver;
+use oms_sdk::HttpCredentialBroker;
+use oms_security_runtime::LiveEpochFence;
+use oms_storage_sqlite::SqliteSessionStore;
+
+use super::{
+    BuiltProvider, ResolvedProviderSpec,
+    credentials::{
+        build_account_affinity, build_http_broker, build_redactor_for_secrets, require_first_env,
+    },
+    discovery::non_empty_env,
+    endpoints::normalize_vertex_base_url,
+};
+use crate::config::OmsResult;
+
+pub(super) fn build_vertex_provider(
+    spec: &ResolvedProviderSpec,
+    epochs: LiveEpochFence,
+    store: SqliteSessionStore,
+    session_id: SessionId,
+    system_instructions: Option<String>,
+) -> OmsResult<BuiltProvider> {
+    let (_, project_id) = require_first_env(&["GOOGLE_CLOUD_PROJECT"], "vertex")?;
+    let (_, access_token) = require_first_env(
+        &["VERTEX_ACCESS_TOKEN", "GOOGLE_OAUTH_ACCESS_TOKEN"],
+        "vertex",
+    )?;
+    let location_raw =
+        non_empty_env("GOOGLE_CLOUD_LOCATION").unwrap_or_else(|| "global".to_owned());
+    let location = VertexLocation::parse(&location_raw)
+        .map_err(|error| format!("invalid GOOGLE_CLOUD_LOCATION `{location_raw}`: {error}"))?;
+
+    let redactor = build_redactor_for_secrets(&[("vertex_access_token", &access_token)])?;
+    let secret_handle = SecretHandleId::new("vertex-oauth-token")
+        .map_err(|error| format!("invalid secret handle: {error}"))?;
+    let affinity = build_account_affinity(&format!("oms-next-vertex-{project_id}"))?;
+
+    let mut cfg = VertexGeminiConfig::new(
+        project_id,
+        location.clone(),
+        spec.model_id.clone(),
+        affinity,
+        secret_handle.clone(),
+    )
+    .with_redirect_policy(RedirectPolicy::DenyAll);
+
+    // `M16`: Use the single endpoint already resolved with strict
+    // `cli_endpoint -> cfg.endpoint_override -> env VERTEX_ENDPOINT -> default` precedence
+    // (never re-reading env first and cleanly handling both base URLs and full `:streamGenerateContent` URLs).
+    let normalized_spec_base = normalize_vertex_base_url(&spec.endpoint_url);
+    let default_vertex_base = location
+        .endpoint_host()
+        .map_or_default(|host| format!("https://{host}/v1"));
+    if !normalized_spec_base.is_empty()
+        && !normalized_spec_base.contains("<project>")
+        && normalized_spec_base != default_vertex_base
+    {
+        cfg = cfg.with_endpoint_override(normalized_spec_base);
+    }
+    if let Some(quota_proj) = non_empty_env("GOOGLE_CLOUD_QUOTA_PROJECT") {
+        cfg = cfg.with_quota_project_id(quota_proj);
+    }
+    if let Some(sys) = system_instructions {
+        cfg = cfg.with_system_instruction_override(sys);
+    }
+
+    let level = match spec.thinking_effort.trim().to_ascii_lowercase().as_str() {
+        "minimal" => Some(VertexThinkingLevel::Minimal),
+        "low" => Some(VertexThinkingLevel::Low),
+        "medium" => Some(VertexThinkingLevel::Medium),
+        "high" | "xhigh" | "max" => Some(VertexThinkingLevel::High),
+        _ => None,
+    };
+    if let Some(lvl) = level {
+        cfg = cfg.with_thinking(VertexThinkingConfig::with_level(lvl));
+    }
+
+    let resolved_url = cfg
+        .endpoint_url_for_model(&spec.model_id)
+        .map_err(|error| format!("invalid Vertex AI endpoint configuration: {error}"))?;
+    let broker: Arc<dyn HttpCredentialBroker> = build_http_broker(
+        epochs.clone(),
+        &redactor,
+        Some((
+            secret_handle,
+            access_token,
+            resolved_url.as_str(),
+            Vec::new(),
+        )),
+    )? as _;
+
+    let provider = VertexGeminiProvider::new(cfg, broker)
+        .map_err(|error| format!("failed to construct VertexGeminiProvider: {error}"))?
+        .with_epoch_provider(Arc::new(epochs))
+        .with_contribution_resolver(Arc::new(SqliteContributionResolver::new(
+            store,
+            session_id,
+            Some(redactor.clone()),
+        )));
+
+    Ok(BuiltProvider {
+        spec: spec.clone(),
+        provider: Arc::new(provider),
+        redactor,
+    })
+}

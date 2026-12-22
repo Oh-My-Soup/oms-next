@@ -13,14 +13,13 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    fs::{self, OpenOptions},
-    io::{self, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    fs,
     path::{Path, PathBuf},
     process::Stdio,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
+pub use oms_admin::private_file::write_file_atomic_mode;
 use oms_contracts::ExecutionContextScope;
 use oms_store::project_context_scope;
 use serde::{Deserialize, Serialize};
@@ -317,7 +316,7 @@ impl OmsNextConfig {
             .map_err(|error| format!("failed serializing oms-next config: {error}"))?;
         let header = "# oms-next configuration (secret-free — API keys are read from environment variables or ~/.oms/agent/)\n\n";
         let full = format!("{header}{rendered}");
-        write_file_atomic_mode(path, full.as_bytes(), 0o600)
+        write_file_atomic_mode(&resolve_config_dir(path), full.as_bytes(), 0o600)
     }
 
     /// Persist to `~/.config/oms-next/config.toml`.
@@ -333,6 +332,19 @@ impl OmsNextConfig {
     pub fn tool_pack(&self) -> ToolPackPreset {
         ToolPackPreset::parse(&self.tools)
     }
+}
+
+/// Replace a symlinked config directory by its target, for example when it is linked into a
+/// dotfiles repo. The file writer refuses to write inside a symlinked directory.
+fn resolve_config_dir(path: &Path) -> PathBuf {
+    if let (Some(dir), Some(file_name)) = (path.parent(), path.file_name()) {
+        if dir.is_symlink() {
+            if let Ok(real_dir) = fs::canonicalize(dir) {
+                return real_dir.join(file_name);
+            }
+        }
+    }
+    path.to_path_buf()
 }
 
 /// Default config file path (`$XDG_CONFIG_HOME/oms-next/config.toml` or `~/.config/oms-next/config.toml`).
@@ -407,89 +419,6 @@ pub fn resolve_workspace_policy(
     Ok((project_context_scope(&canonical_ws), true))
 }
 
-/// Atomically write `bytes` to `target` with exact Unix permission `mode`, refusing symlinks.
-#[expect(
-    clippy::let_underscore_must_use,
-    reason = "best-effort temp file removal; the write error is the one to report"
-)]
-pub fn write_file_atomic_mode(target: &Path, bytes: &[u8], mode: u32) -> OmsResult<()> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
-            format!(
-                "failed creating parent directory `{}`: {error}",
-                parent.display()
-            )
-        })?;
-    }
-    if let Ok(meta) = fs::symlink_metadata(target) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "refusing to write through symlink `{}`",
-                target.display()
-            ));
-        }
-    }
-
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_nanos());
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("oms-next");
-    let tmp_path =
-        target.with_file_name(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
-
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(&tmp_path)
-        .map_err(|error| {
-            format!(
-                "failed creating temp file `{}`: {error}",
-                tmp_path.display()
-            )
-        })?;
-    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("failed writing `{}`: {err}", tmp_path.display()));
-    }
-    drop(file);
-
-    publish_temp_file(&tmp_path, target, |path| {
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))
-    })
-}
-
-/// Set permissions on a fully written temp file and rename it to `target`. Removes the temp
-/// file if either step fails.
-#[expect(
-    clippy::let_underscore_must_use,
-    reason = "best-effort temp file removal; the permission or rename error is the one to report"
-)]
-fn publish_temp_file(
-    tmp_path: &Path,
-    target: &Path,
-    set_permissions: impl FnOnce(&Path) -> io::Result<()>,
-) -> OmsResult<()> {
-    set_permissions(tmp_path).map_err(|error| {
-        let _ = fs::remove_file(tmp_path);
-        format!(
-            "failed setting permissions on `{}`: {error}",
-            tmp_path.display()
-        )
-    })?;
-    fs::rename(tmp_path, target).map_err(|error| {
-        let _ = fs::remove_file(tmp_path);
-        format!(
-            "failed renaming `{}` -> `{}`: {error}",
-            tmp_path.display(),
-            target.display()
-        )
-    })
-}
-
 /// Run git in `workspace` and return its stdout, or `None` if it fails or takes longer than
 /// [`GIT_COMMAND_TIMEOUT`].
 async fn git_stdout(workspace: &Path, args: &[&str]) -> Option<Vec<u8>> {
@@ -534,7 +463,11 @@ pub async fn detect_git_status(workspace: &Path) -> (Option<String>, bool) {
 
 #[cfg(test)]
 mod tests {
-    use std::{process::Command, time::Instant};
+    use std::{
+        os::unix::fs::PermissionsExt,
+        process::Command,
+        time::{Instant, SystemTime, UNIX_EPOCH},
+    };
 
     use super::*;
 
@@ -554,22 +487,21 @@ mod tests {
     }
 
     #[test]
-    fn failed_permission_change_removes_the_temp_file() {
-        let dir = temp_dir("chmod");
-        let tmp_path = dir.join(".config.toml.tmp");
-        let target = dir.join("config.toml");
-        fs::write(&tmp_path, b"new").unwrap();
-        fs::write(&target, b"old").unwrap();
+    fn config_is_saved_through_a_symlinked_config_directory() {
+        let dir = temp_dir("linked");
+        let real_dir = dir.join("dotfiles");
+        let linked_dir = dir.join("oms-next");
+        fs::create_dir(&real_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &linked_dir).unwrap();
 
-        let error = publish_temp_file(&tmp_path, &target, |_| {
-            Err(io::Error::other("chmod not supported"))
-        })
-        .unwrap_err();
+        let config = OmsNextConfig::default();
+        config
+            .save_to_path(&linked_dir.join("config.toml"))
+            .unwrap();
 
-        assert!(error.contains("failed setting permissions"), "{error}");
-        assert!(error.contains("chmod not supported"), "{error}");
-        assert!(!tmp_path.exists());
-        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert!(linked_dir.is_symlink());
+        let saved = OmsNextConfig::load_from_path(&real_dir.join("config.toml")).unwrap();
+        assert_eq!(saved, config);
         fs::remove_dir_all(&dir).unwrap();
     }
 
