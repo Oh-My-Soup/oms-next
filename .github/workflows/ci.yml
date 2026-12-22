@@ -1,0 +1,33 @@
+# `scripts/sync-repos.sh` writes this workflow for the other repos. This one also lints every feature
+# and runs once a week, because a change in another repo can break it.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rust:
+    name: Rust
+    uses: ./.github/workflows/rust.yml
+    with:
+      each-feature: true
+      siblings: >-
+        oms-contracts oms-engine oms-platform oms-store-dev
+        oms-frontend-acp oms-frontend-tui
+        oms-memory-mnemopi oms-middleware-core oms-observer-observational
+        oms-provider-anthropic oms-provider-azure oms-provider-bedrock oms-provider-google
+        oms-provider-ollama oms-provider-openai oms-provider-openrouter oms-provider-vertex
+        oms-provider-xai
+        oms-tool-board oms-tool-browser oms-tool-dap oms-tool-desktop oms-tool-files oms-tool-lsp
+        oms-tool-mcp-bridge oms-tool-re-disasm oms-tool-shell oms-tool-ssh
