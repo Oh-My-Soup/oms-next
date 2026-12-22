@@ -232,6 +232,8 @@ oms-next store profile --context "project:$PWD"
 
 Run these in the project where you will use the tool. The default context, `user`, applies only when you start `oms-next` in your home directory.
 
+An installed module cannot replace a built-in tool. If one of its tools has the name of a built-in tool, `oms-next` skips the whole module and says so, or does not start if you asked for the module with `--module`. To use the module, leave the built-in tool out with `--tools`, or build without it.
+
 | Command | Description |
 | --- | --- |
 | `store grant` | Check a module in a store and grant the permissions it requests |
