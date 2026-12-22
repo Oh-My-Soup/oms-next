@@ -377,14 +377,6 @@ pub(crate) fn detect_source_dir(cfg: &OmsNextConfig) -> Option<PathBuf> {
     if compile_time.join("Cargo.toml").is_file() {
         return Some(compile_time);
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        if cwd.join("Cargo.toml").is_file()
-            && std::fs::read_to_string(cwd.join("Cargo.toml"))
-                .is_ok_and(|manifest| manifest.contains("name = \"oms-next\""))
-        {
-            return Some(cwd);
-        }
-    }
     None
 }
 
