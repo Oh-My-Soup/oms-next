@@ -565,11 +565,17 @@ fn make_approval_channel(auto_approve: bool) -> Arc<dyn TrustedApprovalChannel> 
 fn parse_numeric_session_id(raw: &str) -> Result<u64, AcpError> {
     let canonical = canonical_session_key(raw);
     let num_str = canonical.strip_prefix("sess-").unwrap_or(&canonical);
-    let parsed = num_str.parse::<u64>().map_err(|_| {
-        AcpError::InvalidParams(format!(
-            "invalid session_id `{raw}` (expected `sess-<n>` or numeric session ID)"
-        ))
-    })?;
+    // `parse` alone also accepts a sign. `+1` would then open session 1 under a second key.
+    let is_number = num_str.bytes().all(|byte| byte.is_ascii_digit());
+    let parsed = num_str
+        .parse::<u64>()
+        .ok()
+        .filter(|_| is_number)
+        .ok_or_else(|| {
+            AcpError::InvalidParams(format!(
+                "invalid session_id `{raw}` (expected `sess-<n>` or numeric session ID)"
+            ))
+        })?;
     if parsed == 0 {
         return Err(AcpError::InvalidParams(
             "session_id must be a positive integer".to_owned(),
@@ -809,6 +815,17 @@ mod tests {
         assert_eq!(ids.len(), 5, "{ids:?}");
         backend.shutdown_all().await;
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_session_id_has_no_sign() {
+        for raw in ["7", " sess-7 ", "session:7", "session-07"] {
+            assert_eq!(parse_numeric_session_id(raw).unwrap(), 7, "{raw}");
+        }
+        for raw in ["+7", "sess-+7", "session:+7", "-7", "0", "sess-", ""] {
+            let error = parse_numeric_session_id(raw);
+            assert!(matches!(error, Err(AcpError::InvalidParams(_))), "{raw}");
+        }
     }
 
     #[tokio::test]
