@@ -98,7 +98,7 @@ pub(super) async fn handle_runtime_command(
     }
 }
 
-/// `C4`: Persist ONLY `.theme` and `.composer_shape` back to the exact active config path
+/// Persist ONLY `.theme` and `.composer_shape` back to the exact active config path
 /// (`config_path`, or `default_config_path()` only if `config_path.is_none()`), never
 /// clobbering default config when `--config` was used and never persisting transient session
 /// mode/model overrides.
@@ -229,7 +229,7 @@ async fn handle_model_command(
         return false;
     }
 
-    // `H31`: `/model <effort>` (including routed `Shift+Tab`) updates `thinking_effort_override`
+    // `/model <effort>` (including routed `Shift+Tab`) updates `thinking_effort_override`
     // AND hot-rebuilds the live runtime stack so the new effort is genuinely sent on the wire.
     if let Some(effort) = ThinkingEffort::parse(arg) {
         let mut next_cfg = state.cfg.clone();
@@ -301,7 +301,7 @@ async fn handle_model_command(
                 .and_then(ProviderKind::parse)
         });
 
-    // `M14`: When the active provider is OpenRouter (whose model IDs routinely carry vendor
+    // When the active provider is OpenRouter (whose model IDs routinely carry vendor
     // prefixes like `anthropic/claude-sonnet-4`), preserve distinct vendor prefixes and strip
     // ONLY a matching `openrouter/` outer prefix.
     let explicit_for_parse =
@@ -547,7 +547,7 @@ async fn switch_mode(
     false
 }
 
-/// `L1`: Set or clear the active session goal, hot-rebuilding the live stack so the goal is
+/// Set or clear the active session goal, hot-rebuilding the live stack so the goal is
 /// injected cleanly into `system_instructions`.
 async fn handle_goal_command(
     state: &mut TuiWorkerState,
@@ -555,7 +555,7 @@ async fn handle_goal_command(
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> bool {
     if arg.is_empty() {
-        let msg = match &state.current_goal {
+        let msg = match &state.opts.goal_override {
             Some(goal) => format!("Active session goal: {goal}"),
             None => {
                 "No session goal set. Usage: `/goal <description>` or `/goal clear`.".to_owned()
@@ -569,8 +569,7 @@ async fn handle_goal_command(
     let next_goal = if clearing { None } else { Some(arg.to_owned()) };
 
     let mut next_opts = state.opts.clone();
-    next_opts.goal_override = next_goal.clone();
-    state.current_goal.clone_from(&next_goal);
+    next_opts.goal_override.clone_from(&next_goal);
 
     if state.active.is_some() {
         let shutdown = hot_swap_stack(
@@ -582,8 +581,9 @@ async fn handle_goal_command(
             shutdown_rx,
         )
         .await;
-        if !shutdown {
-            let msg = match &state.current_goal {
+        // After a failed switch the old goal is still in use, and the user has seen the error.
+        if !shutdown && state.active.is_some() && state.opts.goal_override == next_goal {
+            let msg = match &next_goal {
                 Some(goal) => format!("Active session goal applied to runtime context: {goal}"),
                 None => "Cleared active session goal from runtime context.".to_owned(),
             };
@@ -593,7 +593,7 @@ async fn handle_goal_command(
     }
 
     state.opts = next_opts;
-    let msg = match &state.current_goal {
+    let msg = match &next_goal {
         Some(goal) => format!("Session goal set: {goal}"),
         None => "Cleared active session goal.".to_owned(),
     };
@@ -601,7 +601,7 @@ async fn handle_goal_command(
     false
 }
 
-/// `H27`: Run Verus-verified `SessionCoordinator::compact_session` and report exact token/message
+/// Run Verus-verified `SessionCoordinator::compact_session` and report exact token/message
 /// counts, applied Shake stage, and continuation invalidation.
 async fn handle_compact_command(state: &mut TuiWorkerState) {
     let Some(live) = state.active.as_mut() else {
@@ -655,7 +655,7 @@ async fn handle_compact_command(state: &mut TuiWorkerState) {
     }
 }
 
-/// `H32`: Execute a read-only `/btw <question>` side query via
+/// Execute a read-only `/btw <question>` side query via
 /// `SessionCoordinator::run_side_question` without touching transcript, continuation, or retention.
 /// The journal records that a request was sent.
 async fn handle_btw_command(

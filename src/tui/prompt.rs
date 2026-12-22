@@ -112,7 +112,7 @@ pub(super) async fn handle_user_prompt(
             let saw_terminal =
                 metrics.last_terminal_run_id.load(Ordering::Acquire) == summary.run_id.as_u64();
 
-            // `M8`: Reconcile missing or lagged text cleanly against `summary.final_text`.
+            // Reconcile missing or lagged text cleanly against `summary.final_text`.
             let clean_final = scrub_with_redactor(&redactor, &summary.final_text);
             let needs_reconcile = !clean_final.is_empty()
                 && (saw_text_len == 0 || (was_lagged && saw_text_len < clean_final.len()));
@@ -187,7 +187,7 @@ pub(super) async fn handle_user_prompt(
                 .await;
         }
         Err(err) => {
-            // `H7`: `oms-runtime` unconditionally emits `EngineEvent::TurnFailed` on error.
+            // `oms-runtime` unconditionally emits `EngineEvent::TurnFailed` on error.
             // Wait briefly for the forwarder to deliver it; only synthesize a fallback
             // `TurnFailed` if broadcast lag prevented delivery so `Working…` always clears.
             wait_for_forwarder_terminal(&metrics, None).await;
