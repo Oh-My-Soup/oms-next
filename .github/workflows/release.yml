@@ -30,8 +30,7 @@ jobs:
           - { target: x86_64-unknown-linux-gnu, runner: ubuntu-22.04 }
           - { target: aarch64-unknown-linux-gnu, runner: ubuntu-22.04-arm }
           - { target: x86_64-apple-darwin, runner: macos-26-intel }
-          # GitHub has few ARM Macs, and an Intel Mac builds for both.
-          - { target: aarch64-apple-darwin, runner: macos-26-intel }
+          - { target: aarch64-apple-darwin, runner: macos-26 }
           - { target: x86_64-pc-windows-msvc, runner: windows-2025 }
           - { target: aarch64-pc-windows-msvc, runner: windows-11-arm }
     defaults:
@@ -75,7 +74,7 @@ jobs:
             archive="$PACKAGE.tar.gz"
             tar -czf "$archive" "$PACKAGE"
           fi
-          if [[ "$(rustc --print host-tuple)" == "$TARGET" ]]; then "$PACKAGE/oms-next" --version; fi
+          "$PACKAGE/oms-next" --version
           openssl dgst -sha256 -r "$archive" > "$archive.sha256"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
