@@ -1,16 +1,27 @@
 //! Settings of the built-in tools that start programs or reach other machines.
 
-#[cfg(any(feature = "tool-dap", feature = "tool-lsp", feature = "tool-ssh"))]
-use std::{env, path::Path};
 #[cfg(any(feature = "tool-dap", feature = "tool-lsp"))]
-use std::{ffi::OsStr, path::PathBuf};
+mod program_lookup;
+
+#[cfg(any(feature = "tool-dap", feature = "tool-lsp", feature = "tool-ssh"))]
+use std::env;
+#[cfg(any(
+    feature = "tool-dap",
+    feature = "tool-lsp",
+    feature = "tool-shell",
+    feature = "tool-ssh"
+))]
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(feature = "tool-dap", feature = "tool-lsp"))]
+use self::program_lookup::find_configured_program;
 #[cfg(any(
     feature = "tool-browser",
     feature = "tool-dap",
     feature = "tool-lsp",
+    feature = "tool-shell",
     feature = "tool-ssh"
 ))]
 use crate::config::OmsNextConfig;
@@ -82,73 +93,35 @@ fn process_env(confined: bool) -> Option<Vec<(String, String)>> {
         TOOLCHAIN_ENV
             .iter()
             .filter_map(|name| Some(((*name).to_owned(), env::var(name).ok()?)))
+            .chain(oms_confinement::system_variables())
             .collect()
     })
 }
 
+/// Why an unconfined program is left out if nobody is asked before a call runs. The model could
+/// make it run any file of the workspace with all rights of the user.
 #[cfg(any(feature = "tool-dap", feature = "tool-lsp"))]
-fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    path.metadata()
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-}
-
-/// Absolute path of a configured command. A relative path is refused: what it names would depend
-/// on the workspace.
-#[cfg(any(feature = "tool-dap", feature = "tool-lsp"))]
-fn find_program(
-    command: &str,
-    home: Option<&OsStr>,
-    search_path: Option<&OsStr>,
-) -> Result<PathBuf, String> {
-    if let Some(rest) = command.strip_prefix("~/") {
-        let home = home.ok_or_else(|| format!("`{command}`: `HOME` is not set"))?;
-        let path = Path::new(home).join(rest);
-        return if is_executable(&path) {
-            Ok(path)
-        } else {
-            Err(format!("`{}` is not an executable file", path.display()))
-        };
-    }
-    let path = Path::new(command);
-    if path.is_absolute() {
-        return if is_executable(path) {
-            Ok(path.to_owned())
-        } else {
-            Err(format!("`{command}` is not an executable file"))
-        };
-    }
-    if command.is_empty() || command.contains('/') {
-        return Err(format!(
-            "`{command}` must be a program name, or a path that is absolute or starts with `~/`"
-        ));
-    }
-    env::split_paths(search_path.unwrap_or_default())
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(command))
-        .find(|candidate| is_executable(candidate))
-        .ok_or_else(|| format!("`{command}` was not found in `PATH`"))
-}
-
-#[cfg(any(feature = "tool-dap", feature = "tool-lsp"))]
-fn find_configured_program(command: &str) -> Result<PathBuf, String> {
-    find_program(
-        command,
-        env::var_os("HOME").as_deref(),
-        env::var_os("PATH").as_deref(),
-    )
-}
+const UNCONFINED_WITHOUT_APPROVAL: &str = "it has `confined = false`, and with `--auto-approve` or `--yolo` nobody would be asked before it runs code with all your rights";
 
 /// Settings of the `lsp` tool. A server that cannot be found is left out, with a notice.
+///
+/// With `automatic_approval`, unconfined servers are left out too.
 #[cfg(feature = "tool-lsp")]
 pub(crate) fn lsp_config(
     cfg: &OmsNextConfig,
     workspace: &Path,
+    automatic_approval: bool,
     notices: &mut Vec<String>,
 ) -> oms_tool_lsp::LspToolConfig {
     let mut config = oms_tool_lsp::LspToolConfig::new(workspace);
     for server in &cfg.language_servers {
+        if automatic_approval && !server.confined {
+            notices.push(format!(
+                "Skipped the language server `{}`: {UNCONFINED_WITHOUT_APPROVAL}.",
+                server.command
+            ));
+            continue;
+        }
         match find_configured_program(&server.command) {
             Ok(program) => {
                 config = config.with_language_server(oms_tool_lsp::LanguageServer {
@@ -170,14 +143,24 @@ pub(crate) fn lsp_config(
 }
 
 /// Settings of the `debug` tool. An adapter that cannot be found is left out, with a notice.
+///
+/// With `automatic_approval`, unconfined adapters are left out too.
 #[cfg(feature = "tool-dap")]
 pub(crate) fn dap_config(
     cfg: &OmsNextConfig,
     workspace: &Path,
+    automatic_approval: bool,
     notices: &mut Vec<String>,
 ) -> oms_tool_dap::DapToolConfig {
     let mut config = oms_tool_dap::DapToolConfig::new(workspace);
     for adapter in &cfg.debug_adapters {
+        if automatic_approval && !adapter.confined {
+            notices.push(format!(
+                "Skipped the debug adapter `{}`: {UNCONFINED_WITHOUT_APPROVAL}.",
+                adapter.name
+            ));
+            continue;
+        }
         match find_configured_program(&adapter.command) {
             Ok(program) => {
                 config = config.with_adapter(oms_tool_dap::DebugAdapter {
@@ -202,6 +185,30 @@ pub(crate) fn dap_config(
     config
 }
 
+/// Settings of the `shell` tool.
+///
+/// With `automatic_approval` nobody sees which rights a call asks for, so it gets no more.
+#[cfg(feature = "tool-shell")]
+pub(crate) fn shell_config(
+    cfg: &OmsNextConfig,
+    workspace: &Path,
+    automatic_approval: bool,
+) -> oms_tool_shell::ShellToolConfig {
+    use crate::config::ShellSandboxChoice;
+
+    let sandbox = match cfg.shell_sandbox {
+        ShellSandboxChoice::Workspace => oms_tool_shell::ShellSandbox::Workspace,
+        ShellSandboxChoice::Off => oms_tool_shell::ShellSandbox::Off,
+    };
+    let config = oms_tool_shell::ShellToolConfig::new(workspace)
+        .with_sandbox(sandbox)
+        .with_automatic_approval(automatic_approval);
+    match &cfg.shell_program {
+        Some(program) => config.with_shell_program(program),
+        None => config,
+    }
+}
+
 /// Settings of the `ssh` tool: the OpenSSH client with the `known_hosts` and agent of the user.
 ///
 /// With `automatic_approval` nobody sees the host of a call, so only the listed hosts are left.
@@ -213,17 +220,17 @@ pub(crate) fn ssh_config(
     notices: &mut Vec<String>,
 ) -> oms_tool_ssh::SshToolConfig {
     let mut config = oms_tool_ssh::SshToolConfig::new(workspace);
-    match env::var_os("HOME") {
+    match oms_platform_user::home_dir() {
         Some(home) => {
             config = config.with_openssh_client(
-                Path::new(&home).join(".ssh/known_hosts"),
+                home.join(".ssh").join("known_hosts"),
                 env::var("SSH_AUTH_SOCK")
                     .ok()
                     .filter(|sock| !sock.is_empty()),
             );
         }
         None => notices.push(
-            "`ssh` can reach no host: `HOME` is not set, so there is no `known_hosts` file."
+            "`ssh` can reach no host: the home directory is not known, so there is no `known_hosts` file."
                 .to_owned(),
         ),
     }
@@ -320,22 +327,35 @@ mod tests {
         assert!(toml::from_str::<OmsNextConfig>(typo).is_err());
     }
 
-    #[cfg(any(feature = "tool-dap", feature = "tool-lsp"))]
+    #[cfg(all(feature = "tool-dap", feature = "tool-lsp"))]
     #[test]
-    fn commands_are_found_in_path_but_never_relative_to_the_workspace() {
-        use std::path::Path;
-
-        use super::find_program;
-
-        let found = find_program("sh", None, Some("relative:/nonexistent:/bin".as_ref()));
-        assert_eq!(found.as_deref(), Ok(Path::new("/bin/sh")));
-        let home = find_program("~/sh", Some("/bin".as_ref()), None);
-        assert_eq!(home.as_deref(), Ok(Path::new("/bin/sh")));
-        for command in ["./sh", "bin/sh", "", "/bin", "/nonexistent/sh", "~/none"] {
-            assert!(
-                find_program(command, Some("/bin".as_ref()), Some("/bin".as_ref())).is_err(),
-                "{command}"
-            );
+    fn unconfined_programs_are_left_out_if_nobody_is_asked() {
+        let program = std::env::current_exe().unwrap();
+        let program = program.to_str().unwrap();
+        let mut cfg = OmsNextConfig::default();
+        for confined in [false, true] {
+            cfg.language_servers.push(super::LanguageServerConfig {
+                command: program.to_owned(),
+                args: Vec::new(),
+                languages: Vec::new(),
+                confined,
+            });
+            cfg.debug_adapters.push(super::DebugAdapterConfig {
+                name: format!("confined-{confined}"),
+                command: program.to_owned(),
+                args: Vec::new(),
+                languages: Vec::new(),
+                confined,
+            });
+        }
+        for (automatic_approval, left_out) in [(false, 0), (true, 1)] {
+            let mut notices = Vec::new();
+            let workspace = std::env::temp_dir();
+            let lsp = super::lsp_config(&cfg, &workspace, automatic_approval, &mut notices);
+            let dap = super::dap_config(&cfg, &workspace, automatic_approval, &mut notices);
+            assert_eq!(lsp.language_servers.len(), 2 - left_out);
+            assert_eq!(dap.adapters.len(), 2 - left_out);
+            assert_eq!(notices.len(), 2 * left_out, "{notices:?}");
         }
     }
 

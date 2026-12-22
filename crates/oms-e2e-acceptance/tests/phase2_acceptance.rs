@@ -23,7 +23,6 @@ mod binaries;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, LazyLock, Mutex, OnceLock, RwLock},
@@ -78,7 +77,7 @@ use oms_tool_mcp_bridge::{
     McpBridgedTool, McpClientConfig, McpError, McpServerPrincipal, McpTransportClient,
     StdioMcpClient,
 };
-use oms_tool_shell::{ShellRisk, ShellTool, ShellToolConfig, analyze_shell_command};
+use oms_tool_shell::{ShellRisk, ShellSandbox, ShellTool, ShellToolConfig, analyze_shell_command};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -1471,7 +1470,15 @@ async fn phase2_04_mcp_bridge_shell_and_middleware_modes_compaction() {
             .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. }))
     );
 
-    let shell_tool = Arc::new(ShellTool::new(ShellToolConfig::new(&workspace)));
+    // Windows has no sandbox for shell commands.
+    let sandbox = if cfg!(windows) {
+        ShellSandbox::Off
+    } else {
+        ShellSandbox::Workspace
+    };
+    let shell_tool = Arc::new(ShellTool::new(
+        ShellToolConfig::new(&workspace).with_sandbox(sandbox),
+    ));
     assert_eq!(
         shell_tool.descriptor().scheduling_class,
         SchedulingClass::Exec
@@ -1920,8 +1927,13 @@ async fn phase2_05_tui_tsp_acp_daemon_and_jsonl_v3_v4_cli_roundtrip() {
     let daemon_handle = DaemonServer::bind(&sock_path, DaemonServices::new())
         .expect("bind DaemonServer")
         .spawn();
-    let sock_mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(sock_mode, 0o600, "daemon UDS must enforce 0o600");
+    // Windows has no file for the socket, but a pipe that only the user can open.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let sock_mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(sock_mode, 0o600, "daemon UDS must enforce 0o600");
+    }
 
     // Ping via the real `oms daemon ping` CLI subcommand!
     let ping_cli = run_oms_cmd(

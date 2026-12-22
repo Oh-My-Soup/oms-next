@@ -13,7 +13,7 @@ use oms_observer_observational::ObserverMetricsSnapshot;
 use oms_runtime::ObserverLosses;
 use serde::{Deserialize, Serialize};
 
-use crate::config::write_file_atomic_mode;
+use crate::config::write_private_file;
 
 const LOSSES_FILE: &str = "observer-losses.json";
 
@@ -84,7 +84,7 @@ impl ObserverLossReport {
             .map_err(|error| format!("failed formatting the observer losses: {error}"))?;
         // The file writer refuses to write inside a symlinked directory.
         let real_dir = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-        write_file_atomic_mode(&real_dir.join(LOSSES_FILE), &text, 0o600)
+        write_private_file(&real_dir.join(LOSSES_FILE), &text)
             .map_err(|error| format!("failed saving the observer losses: {error}"))
     }
 }

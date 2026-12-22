@@ -6,15 +6,17 @@
     reason = "command line output"
 )]
 
+mod rebuild;
+
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use oms_admin::json_output::print_json;
 use serde::Serialize;
 
+pub use self::rebuild::{apply_module_selection, remove_replaced_programs};
 use crate::{
     config::{MemoryBackendChoice, ObserverChoice, OmsNextConfig, OmsResult},
     modules::{
@@ -177,7 +179,8 @@ pub fn run_module_list(cfg: &OmsNextConfig, json_out: bool) -> OmsResult<()> {
     );
     if out.needs_rebuild {
         println!(
-            "Run `oms-next module apply` to rebuild `~/.local/bin/oms-next` with your exact selection."
+            "Run `oms-next module apply` to rebuild `{}` with your exact selection.",
+            rebuild::INSTALLED_PROGRAM
         );
     }
     Ok(())
@@ -255,6 +258,11 @@ pub fn run_module_enable_with_path(
         print_json(&out)?;
     } else {
         println!("✓ Enabled modules: {}", out.changed.join(", "));
+        if resolved.iter().any(|feature| feature == "tool-shell") {
+            if let Some(notice) = cfg.missing_shell_sandbox_notice() {
+                println!("  ! {notice}");
+            }
+        }
         println!(
             "  Profile modules : {}",
             if out.enabled_modules.is_empty() {
@@ -351,89 +359,5 @@ pub fn run_module_disable_with_path(
             println!("  Rebuild binary  : oms-next module apply");
         }
     }
-    Ok(())
-}
-
-fn find_cargo_binary() -> PathBuf {
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("cargo");
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let fallback = PathBuf::from(home).join(".cargo").join("bin").join("cargo");
-        if fallback.is_file() {
-            return fallback;
-        }
-    }
-    PathBuf::from("cargo")
-}
-
-/// Rebuild & install `~/.local/bin/oms-next` with ONLY `cfg.enabled_modules`.
-pub fn apply_module_selection(cfg: &OmsNextConfig, release: bool) -> OmsResult<()> {
-    let source_dir = detect_source_dir(cfg).ok_or_else(|| {
-        "could not locate `oms-next` Cargo source directory; set `source_dir = \"/path/to/oms-next\"` in ~/.config/oms-next/config.toml".to_owned()
-    })?;
-    let home = std::env::var_os("HOME").ok_or_else(|| {
-        "cannot resolve install prefix: HOME environment variable is unset".to_owned()
-    })?;
-    let install_root = PathBuf::from(home).join(".local");
-
-    let features = normalize_feature_list(&cfg.enabled_modules);
-    let features_csv = features.join(",");
-    let cargo_bin = find_cargo_binary();
-
-    let mut args: Vec<String> = vec![
-        "install".to_owned(),
-        "--path".to_owned(),
-        source_dir.to_string_lossy().into_owned(),
-        "--no-default-features".to_owned(),
-    ];
-    if !features_csv.is_empty() {
-        args.push("--features".to_owned());
-        args.push(features_csv.clone());
-    }
-    args.push("--root".to_owned());
-    args.push(install_root.to_string_lossy().into_owned());
-    args.push("--force".to_owned());
-    if !release {
-        args.push("--debug".to_owned());
-    }
-
-    eprintln!(
-        "==> Rebuilding tailored lean `oms-next` ({})",
-        if release { "release" } else { "fast debug" }
-    );
-    eprintln!(
-        "    modules : {}",
-        if features_csv.is_empty() {
-            "<core-only>".to_owned()
-        } else {
-            features_csv
-        }
-    );
-    eprintln!("    command : {} {}", cargo_bin.display(), args.join(" "));
-
-    let status = Command::new(&cargo_bin)
-        .args(&args)
-        .status()
-        .map_err(|error| format!("failed spawning `{}`: {error}", cargo_bin.display()))?;
-
-    if !status.success() {
-        return Err(format!(
-            "`cargo install` exited with status {}",
-            status
-                .code()
-                .map_or_else(|| "signal".to_owned(), |code| code.to_string())
-        ));
-    }
-
-    eprintln!(
-        "✓ Installed updated binary to {}",
-        install_root.join("bin").join("oms-next").display()
-    );
     Ok(())
 }

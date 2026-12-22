@@ -1,11 +1,9 @@
 //! Turns `denied_tools` and `restricted_paths` of the user config into the approval policy.
 
-use std::{
-    fs,
-    path::{Component, Path, PathBuf},
-};
+use std::path::{Component, Path, PathBuf, is_separator};
 
 use oms_kernel::ApprovalMode;
+use oms_platform_user::{canonicalize, home_dir};
 use oms_runtime::ApprovalPolicyConfig;
 
 use crate::{config::OmsNextConfig, tools::BUILT_IN_TOOL_IDS};
@@ -19,7 +17,7 @@ pub(super) fn approval_policy(
     workspace: &Path,
     yolo: bool,
 ) -> ApprovalPolicyConfig {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = home_dir();
     ApprovalPolicyConfig {
         mode: if yolo {
             ApprovalMode::Yolo
@@ -62,7 +60,7 @@ pub(super) fn unknown_denied_tools(cfg: &OmsNextConfig, loaded_tool_ids: &[Strin
 
 /// `path` without symlinks, or as it is if it cannot be resolved.
 fn real_path(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The spellings of a config entry that a call can use.
@@ -71,8 +69,8 @@ fn real_path(path: &Path) -> PathBuf {
 fn restricted_path_forms(entry: &str, workspace: &Path, home: Option<&Path>) -> Vec<String> {
     let path = match (entry.strip_prefix('~'), home) {
         (Some(""), Some(home)) => home.to_path_buf(),
-        (Some(rest), Some(home)) if rest.starts_with('/') => {
-            home.join(rest.trim_start_matches('/'))
+        (Some(rest), Some(home)) if rest.starts_with(is_separator) => {
+            home.join(rest.trim_start_matches(is_separator))
         }
         _ => PathBuf::from(entry),
     };
@@ -111,13 +109,9 @@ fn push_form(forms: &mut Vec<String>, path: &Path) {
         // The workspace itself.
         ".".to_owned()
     } else {
-        path.to_string_lossy().trim_end_matches('/').to_owned()
-    };
-    // Only the root folder loses all its text.
-    let text = if text.is_empty() {
-        "/".to_owned()
-    } else {
-        text
+        // The components leave out separators at the end, except for a root folder.
+        let clean: PathBuf = path.components().collect();
+        clean.to_string_lossy().into_owned()
     };
     if !forms.contains(&text) {
         forms.push(text);
@@ -139,11 +133,20 @@ mod tests {
         }
     }
 
+    /// A path that is absolute on this system.
+    fn absolute(path: &str) -> String {
+        if cfg!(windows) {
+            format!("C:{}", path.replace('/', "\\"))
+        } else {
+            path.to_owned()
+        }
+    }
+
     #[test]
     fn denied_tools_reach_the_policy_in_every_mode() {
         let cfg = config(&[" shell ", ""], &[]);
         for yolo in [false, true] {
-            let policy = approval_policy(&cfg, Path::new("/no/such/workspace"), yolo);
+            let policy = approval_policy(&cfg, Path::new(&absolute("/no/such/workspace")), yolo);
             assert_eq!(
                 policy.user_denied_tools.into_iter().collect::<Vec<_>>(),
                 ["shell"]
@@ -155,24 +158,18 @@ mod tests {
 
     #[test]
     fn restricted_paths_are_given_relative_to_the_workspace_and_absolute() {
-        let workspace = Path::new("/no/such/workspace");
-        let home = Path::new("/no/such");
-        let forms = |entry| restricted_path_forms(entry, workspace, Some(home));
+        let workspace = absolute("/no/such/workspace");
+        let secrets = absolute("/no/such/workspace/secrets");
+        let home = absolute("/no/such");
+        let forms =
+            |entry: &str| restricted_path_forms(entry, Path::new(&workspace), Some(home.as_ref()));
 
-        assert_eq!(
-            forms("./secrets/"),
-            ["secrets", "/no/such/workspace/secrets"]
-        );
-        assert_eq!(
-            forms("/no/such/workspace/secrets"),
-            ["/no/such/workspace/secrets", "secrets"]
-        );
-        assert_eq!(
-            forms("~/workspace/secrets"),
-            ["/no/such/workspace/secrets", "secrets"]
-        );
-        assert_eq!(forms("~/.ssh"), ["/no/such/.ssh"]);
-        assert_eq!(forms("/no/such/workspace"), ["/no/such/workspace", "."]);
+        assert_eq!(forms("./secrets/"), ["secrets", &secrets]);
+        assert_eq!(forms(&secrets), [&secrets, "secrets"]);
+        assert_eq!(forms("~/workspace/secrets"), [&secrets, "secrets"]);
+        assert_eq!(forms("~/.ssh"), [absolute("/no/such/.ssh")]);
+        assert_eq!(forms(&workspace), [&workspace, "."]);
+        assert_eq!(forms(&absolute("/")), [absolute("/")]);
         assert_eq!(forms("../other"), ["../other"], "restricts every path");
     }
 

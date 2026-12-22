@@ -4,9 +4,14 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::let_underscore_must_use, reason = "test code")]
 
+#[cfg(all(unix, feature = "frontend-tui"))]
+#[path = "support/terminal.rs"]
+mod terminal;
+#[path = "support/user_dirs.rs"]
+mod user_dirs;
+
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::PathBuf,
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
@@ -16,7 +21,7 @@ use std::{
 use oms_next::{
     config::{
         ExecutionModeChoice, MemoryBackendChoice, ObserverChoice, OmsNextConfig, ToolPackPreset,
-        resolve_workspace_policy, write_file_atomic_mode,
+        resolve_workspace_policy,
     },
     modules::{
         all_module_entries, compiled_module_features, format_enable_hint, normalize_feature_list,
@@ -177,19 +182,27 @@ fn config_saves_atomically_0600_refuses_symlinks_and_protects_workspace() {
     };
 
     cfg.save_to_path(&cfg_path).expect("save config");
-    let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    oms_platform_user::private::check_owner_only(&cfg_path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 
     let loaded = OmsNextConfig::load_from_path(&cfg_path).expect("load config");
     assert_eq!(loaded, cfg);
 
-    // Symlink refusal
-    let victim = dir.join("victim.txt");
-    fs::write(&victim, b"untouched").unwrap();
-    let sym = dir.join("symlink.toml");
-    std::os::unix::fs::symlink(&victim, &sym).unwrap();
-    assert!(write_file_atomic_mode(&sym, b"overwrite", 0o600).is_err());
-    assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+    // Symlink refusal. Creating one on Windows needs a privilege that a test runner can lack.
+    #[cfg(unix)]
+    {
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"untouched").unwrap();
+        let sym = dir.join("symlink.toml");
+        std::os::unix::fs::symlink(&victim, &sym).unwrap();
+        assert!(oms_next::config::write_private_file(&sym, b"overwrite").is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+    }
 
     // Explicit data-dir inside workspace fails closed
     let ws = dir.join("proj");
@@ -545,303 +558,130 @@ fn cli_beads_prints_clean_enable_hint_in_lean_build() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[cfg(feature = "frontend-tui")]
-#[test]
-fn cli_tui_offline_renders_oh_my_soup_chrome_in_real_pty_and_exits_cleanly() {
-    let dir = temp_dir("tui-pty");
-    let cfg_path = dir.join("config.toml");
-    let data_dir = dir.join("data");
-    let ws = dir.join("workspace");
-    fs::create_dir_all(&ws).unwrap();
-
-    // Drive a real 120x36 PTY using python3 pty to confirm 1:1 visual chrome + clean Ctrl+C exit
-    let py_script = r#"
-import fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time
-
-bin_path, cfg_path, data_dir, ws = sys.argv[1:5]
-master, slave = pty.openpty()
-fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
-env = os.environ.copy()
-env["TERM"] = "xterm-256color"
-env["COLORTERM"] = "truecolor"
-proc = subprocess.Popen(
-    [bin_path, "--config", cfg_path, "tui", "--offline", "--workspace", ws, "--data-dir", data_dir],
-    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
-)
-os.close(slave)
-buf = bytearray()
-sent_quit = False
-deadline = time.time() + 10.0
-while time.time() < deadline:
-    r, _, _ = select.select([master], [], [], 0.1)
-    if r:
-        try:
-            chunk = os.read(master, 8192)
-            if not chunk:
-                break
-            buf.extend(chunk)
-        except OSError:
-            break
-    if (not sent_quit) and (b"v0.2.0" in buf or b"offline" in buf):
-        time.sleep(0.15)
-        os.write(master, b"\x03")
-        sent_quit = True
-    if proc.poll() is not None:
-        break
-if proc.poll() is None:
-    os.write(master, b"\x03")
-    proc.wait(timeout=5)
-os.close(master)
-sys.stdout.buffer.write(buf)
-sys.exit(proc.returncode or 0)
-"#;
-
-    let out = Command::new("python3")
-        .args([
-            "-c",
-            py_script,
-            oms_next_bin().to_str().unwrap(),
-            cfg_path.to_str().unwrap(),
-            data_dir.to_str().unwrap(),
-            ws.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run pty script");
-    assert!(
-        out.status.success(),
-        "PTY TUI failed (rc={:?}): {}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let raw = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        raw.contains("v0.2.0"),
-        "expected welcome version in PTY frame"
-    );
-    assert!(
-        raw.contains("offline"),
-        "expected offline indicator in PTY frame"
-    );
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[cfg(feature = "frontend-tui")]
-#[test]
-fn cli_tui_restores_the_terminal_and_exits_on_sigterm() {
-    let dir = temp_dir("tui-sigterm");
-    let ws = dir.join("workspace");
-    fs::create_dir_all(&ws).unwrap();
-
-    let py_script = r#"
-import fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time
-
-bin_path, cfg_path, data_dir, ws = sys.argv[1:5]
-master, slave = pty.openpty()
-fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
-env = os.environ.copy()
-env["TERM"] = "xterm-256color"
-proc = subprocess.Popen(
-    [bin_path, "--config", cfg_path, "tui", "--offline", "--workspace", ws, "--data-dir", data_dir],
-    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
-)
-os.close(slave)
-buf = bytearray()
-sent = False
-deadline = time.time() + 20.0
-while time.time() < deadline:
-    r, _, _ = select.select([master], [], [], 0.1)
-    if r:
-        try:
-            chunk = os.read(master, 8192)
-        except OSError:
-            break
-        if not chunk:
-            break
-        buf.extend(chunk)
-    elif proc.poll() is not None:
-        break
-    if not sent and b"offline" in buf:
-        proc.send_signal(signal.SIGTERM)
-        sent = True
-try:
-    code = proc.wait(timeout=5)
-except subprocess.TimeoutExpired:
-    proc.kill()
-    sys.exit("oms-next did not exit")
-os.close(master)
-assert sent, "the UI did not start"
-assert code == 1, f"exit code {code}"
-restored = buf.rfind(b"\x1b[?1049l")
-assert restored >= 0, "the alternate screen was not left"
-assert b"error: interrupted" in buf[restored:], bytes(buf[restored:])
-"#;
-
-    let out = Command::new("python3")
-        .args(["-c", py_script])
-        .arg(oms_next_bin())
-        .arg(dir.join("config.toml"))
-        .arg(dir.join("data"))
-        .arg(&ws)
-        .output()
-        .expect("run pty script");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[cfg(feature = "frontend-tui")]
-#[test]
-fn cli_tui_real_pty_backspace_all_encodings_and_c4_config_isolation() {
-    let dir = temp_dir("tui-bs-c4");
-    let fake_home = dir.join("home");
-    let default_cfg_path = fake_home
-        .join(".config")
-        .join("oms-next")
-        .join("config.toml");
-    let alt_cfg_path = dir.join("alt-config.toml");
-    let data_dir = dir.join("data");
-    let ws = dir.join("workspace");
-    fs::create_dir_all(&ws).unwrap();
-    fs::create_dir_all(&fake_home).unwrap();
-
-    // Seed default config with theme = "light" so we can verify C4 never overwrites it!
-    let default_cfg = OmsNextConfig {
-        theme: "light".to_owned(),
-        composer_shape: "box".to_owned(),
-        ..OmsNextConfig::default()
+/// The terminal UI in a real terminal. Windows has another kind of pseudoterminal, which the test
+/// code does not support.
+#[cfg(all(unix, feature = "frontend-tui"))]
+mod terminal_ui {
+    use std::{
+        path::Path,
+        time::{Duration, Instant},
     };
-    default_cfg.save_to_path(&default_cfg_path).unwrap();
 
-    let alt_cfg = OmsNextConfig {
-        theme: "dark".to_owned(),
-        composer_shape: "band".to_owned(),
-        ..OmsNextConfig::default()
+    use super::{
+        terminal::{TerminalProgram, contains},
+        user_dirs::{config_path, set_home},
+        *,
     };
-    alt_cfg.save_to_path(&alt_cfg_path).unwrap();
 
-    // 1. Test ALL Backspace encodings (`DEL 0x7f`, `BS 0x08`, `CSI 127 u`, `CSI 8 u`) in real PTY
-    //    AND send `/theme amethyst\r` with `--config alt_cfg_path` to verify C4 isolation!
-    let py_script = r#"
-import fcntl, os, pty, re, select, struct, subprocess, sys, termios, time
+    /// The folders of one user, with the UI started without a provider.
+    fn start_offline(dir: &Path, config: &Path) -> TerminalProgram {
+        let workspace = dir.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let mut command = Command::new(oms_next_bin());
+        set_home(&mut command, &dir.join("home"))
+            .arg("--config")
+            .arg(config)
+            .args(["tui", "--offline", "--workspace"])
+            .arg(workspace)
+            .arg("--data-dir")
+            .arg(dir.join("data"));
+        let ui = TerminalProgram::start(command);
+        ui.wait_for("the UI shows its first frame", |output| {
+            contains(output, "offline") && cursor_column(output).is_some()
+        });
+        ui
+    }
 
-bin_path, alt_cfg, data_dir, ws, fake_home = sys.argv[1:6]
+    /// Where the last frame put the visible cursor.
+    fn cursor_column(output: &[u8]) -> Option<u16> {
+        const SHOW_CURSOR: &str = "\x1b[?25h\x1b[";
+        let text = String::from_utf8_lossy(output);
+        let (_, position) = text.rsplit_once(SHOW_CURSOR)?;
+        let (position, _) = position.split_once('H')?;
+        position.split_once(';')?.1.parse().ok()
+    }
 
-def run_bs_case(bs_seq):
-    master, slave = pty.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
-    env = os.environ.copy()
-    env["TERM"] = "xterm-256color"
-    env["COLORTERM"] = "truecolor"
-    env["HOME"] = fake_home
-    env.pop("XDG_CONFIG_HOME", None)
-    proc = subprocess.Popen(
-        [bin_path, "--config", alt_cfg, "tui", "--offline", "--workspace", ws, "--data-dir", data_dir],
-        stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
-    )
-    os.close(slave)
-    def drain(secs):
-        out = bytearray()
-        end = time.time() + secs
-        while time.time() < end:
-            r, _, _ = select.select([master], [], [], 0.05)
-            if r:
-                try:
-                    c = os.read(master, 65536)
-                    if not c: break
-                    out.extend(c)
-                except OSError:
-                    break
-        return bytes(out)
-    drain(0.35)
-    os.write(master, b"abc")
-    d1 = drain(0.2)
-    os.write(master, bs_seq)
-    d2 = drain(0.2)
-    os.write(master, b"\x03")
-    drain(0.25)
-    if proc.poll() is None:
-        proc.kill()
-    os.close(master)
-    c1 = re.findall(rb"\x1b\[\?25h\x1b\[\d+;(\d+)H", d1)
-    c2 = re.findall(rb"\x1b\[\?25h\x1b\[\d+;(\d+)H", d2)
-    assert c1 and c2, f"missing cursor sequences: {c1=} {c2=}"
-    col1, col2 = int(c1[-1]), int(c2[-1])
-    assert col2 == col1 - 1, f"expected backspace to move cursor left by 1: before={col1} after={col2}"
+    #[test]
+    fn it_renders_the_chrome_and_exits_cleanly() {
+        let dir = temp_dir("tui-pty");
+        let mut ui = start_offline(&dir, &dir.join("config.toml"));
+        ui.wait_for("the version is shown", |output| contains(output, "v0.2.0"));
+        ui.send(b"\x03");
+        let (status, output) = ui.finish();
+        assert!(
+            status.success(),
+            "{status}: {}",
+            String::from_utf8_lossy(&output)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 
-for seq in [b"\x7f", b"\x08", b"\x1b[127u", b"\x1b[8u"]:
-    run_bs_case(seq)
+    #[test]
+    fn it_restores_the_terminal_and_exits_on_sigterm() {
+        let dir = temp_dir("tui-sigterm");
+        let ui = start_offline(&dir, &dir.join("config.toml"));
+        ui.terminate();
+        let (status, output) = ui.finish();
+        assert_eq!(status.code(), Some(1));
+        let output = String::from_utf8_lossy(&output);
+        let (_, restored) = output
+            .rsplit_once("\x1b[?1049l")
+            .expect("the alternate screen was not left");
+        assert!(restored.contains("error: interrupted"), "{restored}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
-# Now run `/theme amethyst` with `--config alt_cfg` and verify only alt_cfg is updated
-master, slave = pty.openpty()
-fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
-env = os.environ.copy()
-env["TERM"] = "xterm-256color"
-env["HOME"] = fake_home
-env.pop("XDG_CONFIG_HOME", None)
-proc = subprocess.Popen(
-    [bin_path, "--config", alt_cfg, "tui", "--offline", "--workspace", ws, "--data-dir", data_dir],
-    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
-)
-os.close(slave)
-def drain_master(fd, secs):
-    end = time.time() + secs
-    while time.time() < end:
-        r, _, _ = select.select([fd], [], [], 0.05)
-        if r:
-            try:
-                if not os.read(fd, 65536):
-                    break
-            except OSError:
-                break
-drain_master(master, 0.35)
-os.write(master, b"/theme amethyst\r")
-drain_master(master, 0.35)
-os.write(master, b"\x03")
-drain_master(master, 0.5)
-proc.wait(timeout=5)
-os.close(master)
-sys.exit(proc.returncode or 0)
-"#;
+    #[test]
+    fn every_encoding_of_backspace_deletes_a_character() {
+        let dir = temp_dir("tui-backspace");
+        let config = dir.join("config.toml");
+        for backspace in ["\x7f", "\x08", "\x1b[127u", "\x1b[8u"] {
+            let mut ui = start_offline(&dir, &config);
+            let start = cursor_column(&ui.output()).unwrap();
+            ui.send(b"abc");
+            ui.wait_for("the draft is shown", |output| {
+                cursor_column(output) == Some(start + 3)
+            });
+            ui.send(backspace.as_bytes());
+            ui.wait_for(&format!("{backspace:?} deletes a character"), |output| {
+                cursor_column(output) == Some(start + 2)
+            });
+            ui.send(b"\x03");
+            assert!(ui.finish().0.success());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 
-    let out = Command::new("python3")
-        .args([
-            "-c",
-            py_script,
-            oms_next_bin().to_str().unwrap(),
-            alt_cfg_path.to_str().unwrap(),
-            data_dir.to_str().unwrap(),
-            ws.to_str().unwrap(),
-            fake_home.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run backspace + c4 pty test");
-    assert!(
-        out.status.success(),
-        "PTY backspace/C4 test failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    #[test]
+    fn a_new_theme_is_saved_only_in_the_config_file_in_use() {
+        let dir = temp_dir("tui-config");
+        let default_path = config_path(&dir.join("home"));
+        let default_config = OmsNextConfig {
+            theme: "light".to_owned(),
+            composer_shape: "box".to_owned(),
+            ..OmsNextConfig::default()
+        };
+        default_config.save_to_path(&default_path).unwrap();
+        let used_path = dir.join("used.toml");
+        OmsNextConfig::default().save_to_path(&used_path).unwrap();
 
-    // C4 check: default config MUST remain untouched ("light"/"box"), alt config MUST be "amethyst"
-    let default_after = OmsNextConfig::load_from_path(&default_cfg_path).unwrap();
-    assert_eq!(
-        default_after.theme, "light",
-        "C4 violated: default config overwritten!"
-    );
-    assert_eq!(default_after.composer_shape, "box");
+        let mut ui = start_offline(&dir, &used_path);
+        ui.send(b"/theme amethyst\r");
+        let saved_theme = || OmsNextConfig::load_from_path(&used_path).unwrap().theme;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while saved_theme() != "amethyst" {
+            assert!(Instant::now() < deadline, "the theme was not saved");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        ui.send(b"\x03");
+        assert!(ui.finish().0.success());
 
-    let alt_after = OmsNextConfig::load_from_path(&alt_cfg_path).unwrap();
-    assert_eq!(
-        alt_after.theme, "amethyst",
-        "expected alt config theme updated"
-    );
-
-    let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            OmsNextConfig::load_from_path(&default_path).unwrap(),
+            default_config
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(feature = "frontend-acp")]
@@ -1177,8 +1017,7 @@ async fn cli_run_bedrock_executes_dynamic_aws_profile_sigv4_with_guardrail_again
     let endpoint = format!("http://{addr}");
     let bin = oms_next_bin();
     let out = tokio::task::spawn_blocking(move || {
-        Command::new(bin)
-            .env("HOME", &fake_home)
+        user_dirs::set_home(&mut Command::new(bin), &fake_home)
             .env_remove("AWS_BEARER_TOKEN_BEDROCK")
             .env_remove("AWS_ACCESS_KEY_ID")
             .env_remove("AWS_SECRET_ACCESS_KEY")

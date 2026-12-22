@@ -96,7 +96,14 @@ pub(super) async fn launch_live_stack(
     // All providers emit `ProviderEvent::ReasoningDelta`, which `SessionCoordinator`
     // redacts and emits as canonical `EngineEvent::AssistantReasoningDelta` bound to
     // the exact `(run_id, turn_id)`.
-    let stack = build_runtime_stack(cfg, opts, approval_impl, Some(coord_event_tx), None).await?;
+    let stack = Box::pin(build_runtime_stack(
+        cfg,
+        opts,
+        approval_impl,
+        Some(coord_event_tx),
+        None,
+    ))
+    .await?;
 
     let metrics = Arc::new(TurnForwardMetrics::new());
     let metrics_for_events = Arc::clone(&metrics);

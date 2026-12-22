@@ -14,7 +14,7 @@ use super::{
     wait_for_shutdown,
 };
 use crate::{
-    config::{ExecutionModeChoice, OmsNextConfig, default_config_path},
+    config::{CONFIG_HOME_UNKNOWN, ExecutionModeChoice, OmsNextConfig, default_config_path},
     modules::format_enable_hint,
     providers::{
         ProviderKind, discover_provider_statuses, parse_model_target_for_provider,
@@ -61,7 +61,7 @@ pub(super) async fn handle_runtime_command(
             handle_board_command(state).await;
             false
         }
-        "/mode" => handle_mode_command(state, arg, shutdown_rx).await,
+        "/mode" => Box::pin(handle_mode_command(state, arg, shutdown_rx)).await,
         "/plan" => {
             let current_mode = active_mode(state);
             let next_mode = if current_mode == ExecutionModeChoice::Plan {
@@ -69,9 +69,9 @@ pub(super) async fn handle_runtime_command(
             } else {
                 ExecutionModeChoice::Plan
             };
-            switch_mode(state, next_mode, shutdown_rx).await
+            Box::pin(switch_mode(state, next_mode, shutdown_rx)).await
         }
-        "/goal" => handle_goal_command(state, arg, shutdown_rx).await,
+        "/goal" => Box::pin(handle_goal_command(state, arg, shutdown_rx)).await,
         "/compact" => {
             handle_compact_command(state).await;
             false
@@ -125,7 +125,9 @@ async fn handle_preference_sync(state: &mut TuiWorkerState, pref_rest: &str) {
             &state.update_tx,
             NoticeLevel::Warning,
             "PREFS",
-            "Applied UI theme/shape in memory, but cannot resolve config path (HOME / XDG_CONFIG_HOME unset).",
+            &format!(
+                "Applied UI theme/shape in memory, but cannot resolve config path ({CONFIG_HOME_UNKNOWN})."
+            ),
         )
         .await;
         return;
@@ -498,7 +500,7 @@ async fn handle_mode_command(
         return false;
     };
 
-    switch_mode(state, next_mode, shutdown_rx).await
+    Box::pin(switch_mode(state, next_mode, shutdown_rx)).await
 }
 
 #[expect(

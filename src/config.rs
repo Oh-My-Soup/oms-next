@@ -1,11 +1,12 @@
-//! Persistent, secret-free user profile (`~/.config/oms-next/config.toml`),
-//! workspace/data-dir resolution, and atomic `0o600` file persistence.
+//! Persistent, secret-free user profile (`~/.config/oms-next/config.toml`, on Windows
+//! `%APPDATA%\oms-next\config.toml`), workspace/data-dir resolution, and atomic persistence as a
+//! file that only the user can read.
 //!
 //! # Security Invariants
 //! - Raw API keys and tokens are NEVER stored in `config.toml`; only provider IDs,
 //!   model IDs, endpoint URLs, and environment variable names or `~/.oms/agent/`
 //!   catalog references are persisted.
-//! - Sensitive files (`0o600`) are written atomically via temp file + `O_NOFOLLOW`
+//! - Sensitive files are private from their creation on, and are written atomically via temp file +
 //!   symlink check + rename.
 //! - Launching from `$HOME` automatically protects `$HOME` from being registered as
 //!   an unrestricted filesystem tool root (`expose_workspace_root = false`).
@@ -17,12 +18,23 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub use oms_admin::{git_status::detect_git_status, private_file::write_file_atomic_mode};
+pub use oms_admin::{git_status::detect_git_status, private_file::write_private_file};
 use oms_contracts::ExecutionContextScope;
+use oms_platform_user::{canonicalize, config_home, home_dir};
 use oms_store::project_context_scope;
 use serde::{Deserialize, Serialize};
 
 use crate::tool_config::{DebugAdapterConfig, LanguageServerConfig};
+
+/// Whether shell commands can run in a sandbox on this system.
+pub const SHELL_SANDBOX_AVAILABLE: bool = !cfg!(windows);
+
+/// Why the default config directory can be unknown.
+pub(crate) const CONFIG_HOME_UNKNOWN: &str = if cfg!(windows) {
+    "APPDATA unset"
+} else {
+    "HOME / XDG_CONFIG_HOME unset"
+};
 
 /// Result alias used across `oms-next`.
 pub type OmsResult<T> = Result<T, String>;
@@ -246,6 +258,10 @@ pub struct OmsNextConfig {
     /// Whether shell commands run in a sandbox (`workspace`, `off`).
     #[serde(default)]
     pub shell_sandbox: ShellSandboxChoice,
+    /// Absolute path of the POSIX shell that runs shell commands. Without it, `/bin/sh`, or on
+    /// Windows the `bash.exe` of Git for Windows.
+    #[serde(default)]
+    pub shell_program: Option<String>,
     /// The hosts that the `ssh` tool can reach with `--auto-approve` or `--yolo` (`host` or
     /// `host:port`). Without these options every host can be approved.
     #[serde(default)]
@@ -330,6 +346,7 @@ impl Default for OmsNextConfig {
             denied_tools: Vec::new(),
             restricted_paths: Vec::new(),
             shell_sandbox: ShellSandboxChoice::default(),
+            shell_program: None,
             ssh_hosts: Vec::new(),
             browser_origins: Vec::new(),
             browser_public_subresources: false,
@@ -363,20 +380,19 @@ impl OmsNextConfig {
             .map_err(|error| format!("failed parsing config `{}`: {error}", path.display()))
     }
 
-    /// Atomically persist this configuration to `path` with mode `0o600`.
+    /// Atomically persist this configuration to `path`, as a file that only the user can read.
     pub fn save_to_path(&self, path: &Path) -> OmsResult<()> {
         let rendered = toml::to_string_pretty(self)
             .map_err(|error| format!("failed serializing oms-next config: {error}"))?;
         let header = "# oms-next configuration (secret-free — API keys are read from environment variables or ~/.oms/agent/)\n\n";
         let full = format!("{header}{rendered}");
-        write_file_atomic_mode(&resolve_config_dir(path), full.as_bytes(), 0o600)
+        write_private_file(&resolve_config_dir(path), full.as_bytes())
     }
 
     /// Persist to `~/.config/oms-next/config.toml`.
     pub fn save_default(&self) -> OmsResult<PathBuf> {
-        let path = default_config_path().ok_or_else(|| {
-            "cannot resolve config directory (HOME / XDG_CONFIG_HOME unset)".to_owned()
-        })?;
+        let path = default_config_path()
+            .ok_or_else(|| format!("cannot resolve config directory ({CONFIG_HOME_UNKNOWN})"))?;
         self.save_to_path(&path)?;
         Ok(path)
     }
@@ -384,6 +400,13 @@ impl OmsNextConfig {
     /// Parsed [`ToolPackPreset`] derived from `self.tools`.
     pub fn tool_pack(&self) -> ToolPackPreset {
         ToolPackPreset::parse(&self.tools)
+    }
+
+    /// Tells the user why every shell command is refused, if this system has no sandbox for them.
+    pub fn missing_shell_sandbox_notice(&self) -> Option<&'static str> {
+        (!SHELL_SANDBOX_AVAILABLE && self.shell_sandbox == ShellSandboxChoice::Workspace).then_some(
+            "This system has no sandbox for shell commands. A command runs only if it asks to run without one and you approve that. To run every command with all your rights, set `shell_sandbox = \"off\"` in the config.",
+        )
     }
 }
 
@@ -400,25 +423,16 @@ fn resolve_config_dir(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Default config file path (`$XDG_CONFIG_HOME/oms-next/config.toml` or `~/.config/oms-next/config.toml`).
+/// Default config file path (`$XDG_CONFIG_HOME/oms-next/config.toml` or
+/// `~/.config/oms-next/config.toml`, on Windows `%APPDATA%\oms-next\config.toml`).
 pub fn default_config_path() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed).join("oms-next").join("config.toml"));
-        }
-    }
-    std::env::var_os("HOME").map(|home| {
-        PathBuf::from(home)
-            .join(".config")
-            .join("oms-next")
-            .join("config.toml")
-    })
+    config_home().map(|dir| dir.join("oms-next").join("config.toml"))
 }
 
-/// Default OMS host data directory (`$XDG_DATA_HOME/oms-next` or `~/.local/share/oms-next`).
+/// Default OMS host data directory (`$XDG_DATA_HOME/oms-next` or `~/.local/share/oms-next`, on
+/// Windows `%LOCALAPPDATA%\oms-next`).
 ///
-/// Fails if neither variable is set. A shared temp directory would let another local user supply
+/// Fails if the environment names no such directory. A shared temp directory would let another local user supply
 /// the sessions and grants.
 pub fn default_data_dir() -> OmsResult<PathBuf> {
     oms_store::default_data_dir("oms-next").map_err(|error| error.to_string())
@@ -435,13 +449,12 @@ pub fn resolve_workspace_policy(
     data_dir: &Path,
     explicit_data_dir: bool,
 ) -> OmsResult<(ExecutionContextScope, bool)> {
-    let canonical_ws = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    let canonical_data = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let canonical_ws = canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let canonical_data = canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
     let data_inside_ws = canonical_data.starts_with(&canonical_ws);
 
-    let running_in_home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .is_some_and(|home| fs::canonicalize(&home).unwrap_or(home) == canonical_ws);
+    let running_in_home =
+        home_dir().is_some_and(|home| canonicalize(&home).unwrap_or(home) == canonical_ws);
 
     if explicit_data_dir && data_inside_ws {
         return Err(format!(
@@ -482,6 +495,8 @@ mod tests {
         dir
     }
 
+    /// Creating a symlink on Windows needs a privilege that a test runner can lack.
+    #[cfg(unix)]
     #[test]
     fn config_is_saved_through_a_symlinked_config_directory() {
         let dir = temp_dir("linked");
@@ -514,6 +529,7 @@ mod tests {
         assert_eq!(config.denied_tools, ["ssh"]);
         assert_eq!(config.restricted_paths, ["secrets"]);
         assert_eq!(config.shell_sandbox, ShellSandboxChoice::Off);
+        assert_eq!(config.missing_shell_sandbox_notice(), None);
 
         config.save_to_path(&path).unwrap();
         assert_eq!(OmsNextConfig::load_from_path(&path).unwrap(), config);
@@ -521,6 +537,10 @@ mod tests {
         fs::write(&path, "theme = \"dark\"\n").unwrap();
         let old = OmsNextConfig::load_from_path(&path).unwrap();
         assert_eq!(old.shell_sandbox, ShellSandboxChoice::Workspace);
+        assert_eq!(
+            old.missing_shell_sandbox_notice().is_some(),
+            !SHELL_SANDBOX_AVAILABLE
+        );
 
         fs::write(&path, "shell_sandbox = \"none\"\n").unwrap();
         assert!(OmsNextConfig::load_from_path(&path).is_err());

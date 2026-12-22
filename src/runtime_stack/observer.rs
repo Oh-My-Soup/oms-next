@@ -8,6 +8,8 @@ use std::{sync::Arc, time::Duration};
 use oms_contracts::SessionId;
 #[cfg(feature = "observer-observational")]
 use oms_observer_observational::{ObservationalObserver, ObserverConfig, OverflowPolicy};
+#[cfg(feature = "observer-observational")]
+use oms_platform_user::user_name;
 use oms_runtime::{ObserverLosses, SessionCoordinatorBuilder};
 #[cfg(feature = "observer-observational")]
 use oms_sdk::TrajectoryObserver;
@@ -144,9 +146,7 @@ pub(super) fn connect_observer(
                         ),
                     );
                 }
-                let username = std::env::var("USER")
-                    .or_else(|_| std::env::var("LOGNAME"))
-                    .unwrap_or_else(|_| "user".to_owned());
+                let username = user_name().unwrap_or_else(|| "user".to_owned());
                 let has_server = configured_ws.is_some();
                 let (obs_cfg, label) = match configured_ws {
                     Some(ws_url) => (

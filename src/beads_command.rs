@@ -9,6 +9,8 @@ use std::path::Path;
 
 #[cfg(feature = "tool-board")]
 use oms_admin::json_output::print_json;
+#[cfg(feature = "tool-board")]
+use oms_platform_user::user_name;
 
 use crate::config::OmsResult;
 
@@ -195,10 +197,7 @@ fn run_beads_cmd_compiled(workspace: &Path, action: BeadsAction, json_out: bool)
         BeadsAction::Dep { child, blocker } => {
             let repo = BeadsRepository::open(workspace)
                 .map_err(|error| format!("failed opening beads repository: {error}"))?;
-            let actor = std::env::var("USER")
-                .ok()
-                .filter(|user| !user.trim().is_empty())
-                .unwrap_or_else(|| "cli".to_owned());
+            let actor = user_name().unwrap_or_else(|| "cli".to_owned());
             let inserted = repo
                 .dep_add(&child, &blocker, "blocks", &actor)
                 .map_err(|error| {

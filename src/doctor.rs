@@ -9,11 +9,17 @@ use std::{
 };
 
 use oms_admin::json_output::print_json;
-use oms_confinement::probe_confinement_support;
+use oms_confinement::{
+    ConfinementBackend, Guarantee, GuaranteeStatus, Guarantees, probe_confinement_support,
+};
+use oms_platform_user::home_dir;
 use serde::Serialize;
 
 use crate::{
-    config::{MemoryBackendChoice, OmsNextConfig, OmsResult, default_config_path},
+    config::{
+        CONFIG_HOME_UNKNOWN, MemoryBackendChoice, OmsNextConfig, OmsResult,
+        SHELL_SANDBOX_AVAILABLE, default_config_path,
+    },
     modules::{
         all_module_entries, compiled_module_features, detect_source_dir, normalize_feature_list,
     },
@@ -54,11 +60,83 @@ struct VerusSummary {
 #[derive(Debug, Serialize)]
 struct ConfinementReport {
     supported: bool,
+    /// The next three fields are about Linux. `backend` and `guarantees` say the same for every
+    /// system.
     landlock_abi_version: Option<u32>,
     seccomp_filter_supported: bool,
     close_range_supported: bool,
+    backend: Option<ConfinementBackend>,
+    guarantees: Guarantees,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+}
+
+impl ConfinementReport {
+    fn probe() -> Self {
+        let caps = match probe_confinement_support() {
+            Ok(caps) => caps,
+            Err(err) => {
+                return Self {
+                    supported: false,
+                    landlock_abi_version: None,
+                    seccomp_filter_supported: false,
+                    close_range_supported: false,
+                    backend: None,
+                    guarantees: Guarantees::new(),
+                    error: Some(err.to_string()),
+                };
+            }
+        };
+        let landlock_abi_version = match caps.backend {
+            ConfinementBackend::Landlock { abi_version } => Some(abi_version),
+            _ => None,
+        };
+        let on_linux = |guarantee| {
+            landlock_abi_version.is_some()
+                && caps.guarantees.get(&guarantee) == Some(&GuaranteeStatus::Enforced)
+        };
+        Self {
+            supported: true,
+            landlock_abi_version,
+            seccomp_filter_supported: on_linux(Guarantee::KernelInterfacesReduced),
+            close_range_supported: on_linux(Guarantee::CleanHandles),
+            backend: Some(caps.backend),
+            guarantees: caps.guarantees,
+            error: None,
+        }
+    }
+
+    /// The guarantees with this status, in words.
+    fn guarantees_with(&self, wanted: GuaranteeStatus) -> String {
+        let names: Vec<String> = self
+            .guarantees
+            .iter()
+            .filter(|(_, status)| **status == wanted)
+            .map(|(guarantee, _)| guarantee_label(*guarantee).to_owned())
+            .collect();
+        list_or_none(&names)
+    }
+}
+
+const fn guarantee_label(guarantee: Guarantee) -> &'static str {
+    match guarantee {
+        Guarantee::FileAccess => "file access",
+        Guarantee::NetworkDenied => "no network",
+        Guarantee::SubprocessesDenied => "no other programs",
+        Guarantee::OtherProcessesProtected => "other processes protected",
+        Guarantee::KernelInterfacesReduced => "fewer kernel interfaces",
+        Guarantee::PrivilegeGainDenied => "no new privileges",
+        Guarantee::TreeCleanup => "all processes end together",
+        Guarantee::DiesWithHost => "ends with oms-next",
+        Guarantee::CleanEnvironment => "clean environment",
+        Guarantee::CleanHandles => "no inherited files",
+        Guarantee::MemoryLimit => "memory limit",
+        Guarantee::CpuTimeLimit => "CPU time limit",
+        Guarantee::FileSizeLimit => "file size limit",
+        Guarantee::OpenFilesLimit => "open files limit",
+        Guarantee::ProcessCountLimit => "process count limit",
+        Guarantee::CoreDumpsDisabled => "no core dumps",
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -95,6 +173,11 @@ struct ToolRulesReport {
     denied_tools: Vec<String>,
     restricted_paths: Vec<String>,
     shell_sandbox: &'static str,
+    /// Whether this system has a sandbox for shell commands. Without one, `shell_sandbox =
+    /// "workspace"` refuses them.
+    shell_sandbox_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shell_problem: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -238,12 +321,29 @@ fn detect_oms_models_yml(cfg: &OmsNextConfig) -> Option<PathBuf> {
             return Some(PathBuf::from(trimmed).join("models.yml"));
         }
     }
-    std::env::var_os("HOME").map(|home| {
-        PathBuf::from(home)
-            .join(".oms")
-            .join("agent")
-            .join("models.yml")
-    })
+    home_dir().map(|home| home.join(".oms").join("agent").join("models.yml"))
+}
+
+/// Why the `shell` tool cannot run a command here, if that is known in advance.
+#[cfg_attr(
+    not(feature = "tool-shell"),
+    expect(
+        unused_variables,
+        reason = "only a compiled shell tool can have a problem"
+    )
+)]
+fn shell_problem(cfg: &OmsNextConfig, workspace: &Path) -> Option<String> {
+    #[cfg(feature = "tool-shell")]
+    {
+        crate::tool_config::shell_config(cfg, workspace, false)
+            .check_shell()
+            .err()
+            .or_else(|| cfg.missing_shell_sandbox_notice().map(str::to_owned))
+    }
+    #[cfg(not(feature = "tool-shell"))]
+    {
+        None
+    }
 }
 
 /// Run the structured `oms-next doctor` system & module health dashboard.
@@ -258,22 +358,7 @@ pub fn run_doctor(
 ) -> OmsResult<()> {
     let verus = verus_kernel_statuses();
 
-    let confinement = match probe_confinement_support() {
-        Ok(caps) => ConfinementReport {
-            supported: true,
-            landlock_abi_version: Some(caps.landlock_abi_version),
-            seccomp_filter_supported: caps.seccomp_filter_supported,
-            close_range_supported: caps.close_range_supported,
-            error: None,
-        },
-        Err(err) => ConfinementReport {
-            supported: false,
-            landlock_abi_version: None,
-            seccomp_filter_supported: false,
-            close_range_supported: false,
-            error: Some(err.to_string()),
-        },
-    };
+    let confinement = ConfinementReport::probe();
 
     let catalog = all_module_entries();
     let compiled_features: Vec<String> = compiled_module_features()
@@ -325,6 +410,8 @@ pub fn run_doctor(
         denied_tools: cfg.denied_tools.clone(),
         restricted_paths: cfg.restricted_paths.clone(),
         shell_sandbox: cfg.shell_sandbox.as_str(),
+        shell_sandbox_available: SHELL_SANDBOX_AVAILABLE,
+        shell_problem: shell_problem(cfg, workspace),
     };
 
     let middleware = MiddlewareSlotReport {
@@ -402,13 +489,20 @@ pub fn run_doctor(
         );
     }
 
-    println!("\n◆ OS Confinement (Fail-Closed Landlock + seccomp-BPF):");
-    if report.confinement.supported {
+    println!("\n◆ Sandbox (a program that cannot be confined does not start):");
+    if let Some(backend) = report.confinement.backend {
+        println!("  ✓ {backend}");
         println!(
-            "  ✓ supported  landlock_abi=v{}  seccomp_bpf={}  close_range={}",
-            report.confinement.landlock_abi_version.unwrap_or(0),
-            report.confinement.seccomp_filter_supported,
-            report.confinement.close_range_supported
+            "  enforced      : {}",
+            report
+                .confinement
+                .guarantees_with(GuaranteeStatus::Enforced)
+        );
+        println!(
+            "  not available : {}",
+            report
+                .confinement
+                .guarantees_with(GuaranteeStatus::NotAvailable)
         );
     } else {
         println!(
@@ -458,6 +552,9 @@ pub fn run_doctor(
 
     println!("\n◆ Tool Rules:");
     println!("  shell_sandbox    : {}", report.tool_rules.shell_sandbox);
+    if let Some(problem) = &report.tool_rules.shell_problem {
+        println!("  ! {problem}");
+    }
     println!(
         "  denied_tools     : {}",
         list_or_none(&report.tool_rules.denied_tools)
@@ -542,7 +639,7 @@ pub fn run_doctor(
                 "not created yet — run `oms-next init`"
             }
         ),
-        None => println!("  ○ config.toml : unavailable (HOME unset)"),
+        None => println!("  ○ config.toml : unavailable ({CONFIG_HOME_UNKNOWN})"),
     }
     match &report.paths.models_yml_path {
         Some(path) => println!(

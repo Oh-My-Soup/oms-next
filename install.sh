@@ -4,6 +4,14 @@
 
 set -euo pipefail
 
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    printf 'error: use install.ps1 on Windows:\n' >&2
+    printf '  powershell -ExecutionPolicy Bypass -File install.ps1\n' >&2
+    exit 1
+    ;;
+esac
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="${HOME}/.local"
 RELEASE=0
@@ -127,11 +135,13 @@ normalize_csv_features() {
   local -a tokens=()
   local -a resolved=()
   IFS=',' read -r -a tokens <<< "$csv"
-  local tok line
-  for tok in "${tokens[@]}"; do
+  local tok names line
+  # An empty array counts as unset in the bash of macOS.
+  for tok in ${tokens[@]+"${tokens[@]}"}; do
+    names="$(resolve_module_token "$tok")" || exit 1
     while IFS= read -r line; do
       [ -n "$line" ] && resolved+=("$line")
-    done < <(resolve_module_token "$tok")
+    done <<< "$names"
   done
   if [ "${#resolved[@]}" -eq 0 ]; then
     printf ''
@@ -262,7 +272,7 @@ if [ "$EXPLICIT_SELECTION" -eq 0 ] && [ "$NON_INTERACTIVE" -eq 0 ]; then
 
 ╔══════════════════════════════════════════════════════════════════╗
 ║  oms-next — Zero-Bloat Modular Installer                         ║
-║  Core verified engine + Landlock/seccomp + SQLite WAL always on  ║
+║  Core verified engine + sandbox + SQLite WAL always on            ║
 ║  Pick ONLY the providers, tools, memory & frontends you want.    ║
 ╚══════════════════════════════════════════════════════════════════╝
 
@@ -316,7 +326,8 @@ BANNER
     fi
   fi
 
-  SELECTED_FEATURES="$(IFS=','; printf '%s' "${picked[*]}")"
+  # An empty array counts as unset in the bash of macOS.
+  SELECTED_FEATURES="$(IFS=','; printf '%s' "${picked[*]-}")"
 elif [ "$EXPLICIT_SELECTION" -eq 0 ] && [ "$NON_INTERACTIVE" -eq 1 ]; then
   SELECTED_FEATURES="frontend-tui"
 fi
@@ -324,11 +335,11 @@ fi
 FEATURES="$(normalize_csv_features "$SELECTED_FEATURES")"
 
 # Determine config path & write secret-free ~/.config/oms-next/config.toml (mode 0600)
-if [ -n "${XDG_CONFIG_HOME:-}" ]; then
-  CONFIG_DIR="${XDG_CONFIG_HOME}/oms-next"
-else
-  CONFIG_DIR="${HOME}/.config/oms-next"
-fi
+# Like oms-next, ignore a relative path in XDG_CONFIG_HOME.
+case "${XDG_CONFIG_HOME:-}" in
+  /*) CONFIG_DIR="${XDG_CONFIG_HOME}/oms-next" ;;
+  *) CONFIG_DIR="${HOME}/.config/oms-next" ;;
+esac
 CONFIG_PATH="${CONFIG_DIR}/config.toml"
 
 MEMORY_SETTING="local"
@@ -388,7 +399,7 @@ kept_tool_rules() {
       kept = /^[ \t]*\[\[[ \t]*(language_servers|debug_adapters)[ \t]*\]\]/
     }
     {
-      if (depth == 0 && !in_table) kept = /^[ \t]*(denied_tools|restricted_paths|shell_sandbox|ssh_hosts|browser_origins|browser_public_subresources)[ \t]*=/
+      if (depth == 0 && !in_table) kept = /^[ \t]*(denied_tools|restricted_paths|shell_sandbox|shell_program|ssh_hosts|browser_origins|browser_public_subresources)[ \t]*=/
       if (kept) print
       depth = depth_after($0, depth)
     }

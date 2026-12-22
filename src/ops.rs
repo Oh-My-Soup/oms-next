@@ -47,15 +47,12 @@ use crate::{
     config::{OmsNextConfig, OmsResult},
     providers::ThinkingDeltaHook,
     runtime_stack::{
-        RuntimeLaunchOptions, SESSION_FLUSH_LIMIT, ShutdownReport, build_runtime_stack,
+        RuntimeLaunchOptions, SESSION_SAVE_LIMIT, ShutdownReport, build_runtime_stack,
         scrub_with_redactor,
     },
-    termination::interrupted,
+    termination::{CANCELLED_TURN_LIMIT, interrupted},
 };
 
-/// Longest wait for the turn to end after a signal. A tool that ignores its cancel signal is
-/// then dropped, which kills its processes.
-const CANCELLED_TURN_TIMEOUT: Duration = Duration::from_secs(3);
 /// Longest wait for the tools of the session to stop after a signal.
 const CANCELLED_TOOLS_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -267,31 +264,39 @@ pub async fn run_single_turn(
             biased;
             message = &mut signal => {
                 cancel_tx.send_replace(true);
+                // A tool that ignores its cancel signal for too long is dropped, which kills its
+                // processes.
                 tokio::select! {
                     biased;
                     _ = &mut turn => {}
                     _ = interrupted() => {}
-                    () = tokio::time::sleep(CANCELLED_TURN_TIMEOUT) => {}
+                    () = tokio::time::sleep(CANCELLED_TURN_LIMIT) => {}
                 }
                 Err(message)
             }
             result = &mut turn => Ok(result),
         };
     }
-    let shutdown_report = if turn_end.is_ok() {
+    let mut shutdown_report = ShutdownReport::default();
+    let is_shut_down = if turn_end.is_ok() {
         tokio::select! {
             biased;
-            _ = &mut signal => ShutdownReport::default(),
-            result = stack.shutdown_gracefully() => result,
+            _ = &mut signal => false,
+            () = stack.shut_down(&mut shutdown_report) => true,
         }
     } else {
         tokio::time::timeout(
-            SESSION_FLUSH_LIMIT + CANCELLED_TOOLS_TIMEOUT,
-            stack.shutdown_gracefully(),
+            SESSION_SAVE_LIMIT + CANCELLED_TOOLS_TIMEOUT,
+            stack.shut_down(&mut shutdown_report),
         )
         .await
-        .unwrap_or_default()
+        .is_ok()
     };
+    if !is_shut_down {
+        shutdown_report
+            .errors
+            .push("the session ended before all of its tools had stopped".to_owned());
+    }
 
     let session_id = stack.session_id.as_u64();
     let branch_id = stack.branch_id.as_u64();

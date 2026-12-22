@@ -11,13 +11,16 @@ Run `oms-next <command> --help` for the full help of any command. With no comman
 
 ## Files
 
-| Path | Contents |
-| --- | --- |
-| `~/.config/oms-next/config.toml` | Enabled modules, model and UI preferences. Follows `XDG_CONFIG_HOME` |
-| `~/.local/share/oms-next` | Sessions, memory and installed store modules. Follows `XDG_DATA_HOME` |
-| `~/.local/share/oms` | Grants for store modules, shared with the `oms` command. Follows `XDG_DATA_HOME` |
+| Linux and macOS | Windows | Contents |
+| --- | --- | --- |
+| `~/.config/oms-next/config.toml` | `%APPDATA%\oms-next\config.toml` | Enabled modules, model and UI preferences |
+| `~/.local/share/oms-next` | `%LOCALAPPDATA%\oms-next` | Sessions, memory and installed store modules |
+| `~/.local/share/oms` | `%LOCALAPPDATA%\oms` | Grants for store modules, shared with the `oms` command |
+| `~/.local/bin/oms-next` | `%LOCALAPPDATA%\Programs\oms-next\bin\oms-next.exe` | The program that `module apply` installs |
 
-Commands that use the data directory accept `--data-dir <dir>`. That directory then also holds the grants. It must be outside the workspace. Without `HOME` and `XDG_DATA_HOME` there is no default, so `--data-dir` is required. When the workspace is your home directory, file, shell, `lsp`, `dap` and `re-disasm` tools are disabled.
+On Linux and macOS, the config follows `XDG_CONFIG_HOME` and the data `XDG_DATA_HOME`. `~` is your home directory, on Windows the profile directory such as `C:\Users\you`.
+
+Commands that use the data directory accept `--data-dir <dir>`. That directory then also holds the grants. It must be outside the workspace. Without the variables that name the default directory (`HOME` and `XDG_DATA_HOME`, or `LOCALAPPDATA`), `--data-dir` is required. When the workspace is your home directory, file, shell, `lsp`, `dap` and `re-disasm` tools are disabled.
 
 ## Setup
 
@@ -34,11 +37,11 @@ oms-next module apply --release
 | Command | Description |
 | --- | --- |
 | `init` | Choose modules and save the config |
-| `doctor` | Show modules, providers, tools, sandbox support and paths. Accepts `--workspace` and `--data-dir` |
+| `doctor` | Show modules, providers, tools, paths, and the sandbox of the system with what it enforces. Accepts `--workspace` and `--data-dir` |
 | `module list` | List all modules and whether they are compiled in or selected |
 | `module enable <mods...>` | Add modules to the config |
 | `module disable <mods...>` | Remove modules from the config |
-| `module apply` | Rebuild with the modules in the config and install to `~/.local/bin` |
+| `module apply` | Rebuild with the modules in the config and replace the [installed program](#files) |
 
 `init`, `module enable` and `module disable` accept `--apply` to rebuild straight away. Those three and `module apply` accept `--release` for an optimized build.
 
@@ -67,12 +70,13 @@ shell_sandbox = "workspace"
 | Key | Effect |
 | --- | --- |
 | `denied_tools` | Tools that are always refused, also with `--yolo` and `--auto-approve`. Use the names that `/tools` shows, for example `read_file` or `shell` |
-| `restricted_paths` | A call that names a path in one of these places always asks, also with `--yolo`. Paths are relative to the workspace, absolute, or start with `~/`. A path that cannot be compared, for example one with `..`, asks too, and so does a store module that can use files but names no path |
+| `restricted_paths` | A call that names a path in one of these places always asks, also with `--yolo`. Paths are relative to the workspace, absolute, or start with `~/`, and upper and lower case count as the same. A path that cannot be compared, for example one with `..`, asks too. So does a store module that can use files and names no path, or a folder that contains one of these places |
 | `shell_sandbox` | `workspace` (default) or `off`. With `off`, shell commands have all your rights. With `workspace`, a single command can ask to run without the sandbox, and the prompt then says `NO SANDBOX`. `--auto-approve` and `--yolo` refuse that |
+| `shell_program` | Absolute path of the POSIX shell that runs the commands. The default is `/bin/sh`, and on Windows the `bash.exe` of Git for Windows |
 
 `run` and `acp` cannot ask, so they refuse a restricted path. `--auto-approve` answers yes, also for restricted paths. Paths inside a shell command are not checked: to keep shell commands away from a restricted path, deny `shell`.
 
-If the system cannot sandbox shell commands, they are refused and the error says so. Only `shell_sandbox = "off"` lets them run then. `oms-next doctor` shows the active rules.
+If the system cannot sandbox shell commands, they are refused and the error says so. This is always so on Windows. A command then runs only if it asks to run without the sandbox and you approve that, or with `shell_sandbox = "off"`. `oms-next doctor` shows the active rules.
 
 ### SSH hosts and browser origins
 
@@ -113,12 +117,12 @@ confined = false
 | Key | Description |
 | --- | --- |
 | `name` | Debug adapters only. The tool uses it to choose one |
-| `command` | A program in your `PATH`, or a path that is absolute or starts with `~/` |
+| `command` | A program in your `PATH`, or a path that is absolute or starts with `~/`. On Windows you can leave out `.exe`, `.cmd` and `.bat` |
 | `args` | Arguments |
 | `languages` | LSP language IDs or file extensions. Leave it out for everything that no other entry names |
 | `confined` | `true` (default) runs it in a sandbox: it can read the workspace and the system libraries, and has no network, cannot write files or start other programs. `false` gives it your full access |
 
-Most servers and adapters need `confined = false`: `rust-analyzer` starts `cargo`, and a debugger has to start your program. The first call that starts such a program needs your approval for full access. Later calls to a running language server do not ask again. Every call of `debug` asks. All these programs end with the session.
+On Windows all servers and adapters need `confined = false`, because the sandbox there cannot give access to the workspace. Elsewhere most need it too: `rust-analyzer` starts `cargo`, and a debugger has to start your program. The first call that starts such a program needs your approval for full access. Later calls to a running language server do not ask again. Every call of `debug` asks. With `--auto-approve` or `--yolo` nobody would be asked, so servers and adapters with `confined = false` are left out then, with a notice. All these programs end with the session.
 
 ## Agent
 
@@ -159,7 +163,7 @@ oms-next acp --workspace . --tools standard
 
 `run` and `acp` cannot ask for approval, so they deny any request that needs it unless you pass `--auto-approve` (or `--yolo` with `run`).
 
-SIGINT, SIGTERM and SIGHUP end `tui`, `run` and `acp`, cancel the active turn and kill its running shell commands. `run` waits up to three seconds for the turn to record its end. A second signal ends it at once. A signal that was already ignored at startup, for example SIGHUP under `nohup`, stays ignored.
+SIGINT, SIGTERM and SIGHUP end `tui`, `run` and `acp`, cancel the active turn and kill its running shell commands. On Windows, `Ctrl+C`, `Ctrl+Break`, closing the window and logging off do the same. `run` waits up to three seconds for the turn to record its end, on Windows one second. A second signal ends it at once. A signal that was already ignored at startup, for example SIGHUP under `nohup`, stays ignored.
 
 `run` and `acp` print notices about modules that were not loaded to stderr, also with `--json`.
 
@@ -189,7 +193,7 @@ oms-next memory forget --scope project --yes
 
 The `memory` commands accept `--workspace`, `--data-dir` and `--scope <user|project>`. `status` and `recall` also accept `--backend <mnemopi|local|off>`.
 
-`memory forget` deletes the entries of the scope, and the copies that sessions hold for later delivery or replay. The conversations in your sessions stay. A session of that project that is open must be resumed afterwards. If the data directory has a `mnemopi` database and the module is not compiled in, the command deletes nothing and says so.
+`memory forget` deletes the entries of the scope, and the copies that sessions hold for later delivery or replay. The conversations in your sessions stay. A session of that project that is open must be resumed afterwards. In an editor that uses `acp`, load the session again after a prompt has failed. If the data directory has a `mnemopi` database and the module is not compiled in, the command deletes nothing and says so.
 
 ## Tasks
 
@@ -212,7 +216,7 @@ oms-next beads close bd-1 --reason "Done"
 | `beads close <id>` | Close a task, with an optional `--reason` |
 | `beads dep <child> <blocker>` | Make one task depend on another. Cycles are rejected |
 
-`add` and `claim` accept `--actor`, which defaults to `$USER`.
+`add` and `claim` accept `--actor`, which defaults to your user name.
 
 ## Module stores
 
@@ -236,7 +240,7 @@ Run these in the project where you will use the tool. The default context, `user
 | `store verify <id>` | Recheck an installed module's files and grant |
 | `store profile` | Show installed modules and grants |
 | `store init-dev` | Create a local store and signing key |
-| `store publish-dev` | Add a module binary to a local store and sign the index |
+| `store publish-dev` | Add a module binary to a local store and sign the index. `--target <triple>` names the system it was built for, by default this one |
 
 `grant`, `revoke`, `install`, `verify` and `profile` accept `--data-dir` and `--context`. The context is `user`, `project:/path`, `profile:<id>` or `session:<session>:<branch>`. `grant` and `install` accept `--version`. `install --allow-ungranted` installs a module without activating it when no grant exists.
 
@@ -281,7 +285,7 @@ oms-next daemon serve --socket <path>
 oms-next daemon ping --socket <path>
 ```
 
-`serve` runs the coordination daemon on a Unix socket until it is interrupted. `ping` checks that it is running.
+`serve` runs the coordination daemon until it is interrupted, on a Unix socket or on Windows a named pipe derived from the path. Only your user can connect. `ping` checks that it is running.
 
 ## Custom builds
 

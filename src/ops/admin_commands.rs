@@ -35,6 +35,7 @@ pub fn run_store_publish_dev(
     trust_root: &str,
     manifest: &Path,
     binary: &Path,
+    target: Option<&str>,
     json_out: bool,
 ) -> OmsResult<()> {
     let request = PublishDevRequest {
@@ -43,6 +44,7 @@ pub fn run_store_publish_dev(
         trust_root,
         manifest,
         binary,
+        target,
     };
     store_commands::publish_dev(&request, json_out)
 }

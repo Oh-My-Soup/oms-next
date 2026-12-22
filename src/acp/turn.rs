@@ -300,6 +300,9 @@ pub(super) async fn run_prompt(
             Ok(finish_cancelled_turn(&session.meta, &forwarded, event_tx).await)
         }
         Err(err) => {
+            if matches!(err, RuntimeError::StaleEpoch(_)) {
+                session.meta.is_stale.store(true, Ordering::Release);
+            }
             Err(finish_failed_turn(&session.meta, &forwarded, &err.to_string(), event_tx).await)
         }
     }

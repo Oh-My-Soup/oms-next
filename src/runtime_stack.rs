@@ -18,7 +18,6 @@ mod mode_gate;
 mod observer;
 
 use std::{
-    fs,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -28,6 +27,7 @@ use oms_contracts::{
     AuthorizationDomain, BranchId, EngineEvent, LeaseEpoch, PolicyEpoch, ResourceHandleId,
     SessionId,
 };
+use oms_platform_user::private::create_dir_all;
 use oms_runtime::{
     AutoApproveTrustedChannel, ContributionBlobLoader, SessionCoordinator,
     SessionCoordinatorBuilder, SessionCoordinatorConfig, ToolHost,
@@ -63,7 +63,13 @@ use crate::{
 /// Longest wait at the end of a session for the memory backend and the observer's server to take
 /// the last records. Memory records that are left over stay in the outbox and are delivered when
 /// the session is resumed.
-pub(crate) const SESSION_FLUSH_LIMIT: Duration = Duration::from_secs(2);
+const SESSION_FLUSH_LIMIT: Duration = Duration::from_secs(2);
+/// Longest wait at the end of a session for tools whose call was dropped. Windows ends the program
+/// about five seconds after its window was closed.
+const LATE_ANSWER_LIMIT: Duration = Duration::from_secs(if cfg!(windows) { 1 } else { 2 });
+/// Longest time that [`ActiveRuntimeStack::shutdown_gracefully`] takes before it stops the tools.
+pub(crate) const SESSION_SAVE_LIMIT: Duration =
+    LATE_ANSWER_LIMIT.saturating_add(SESSION_FLUSH_LIMIT);
 
 /// What went wrong while a session was closed.
 #[derive(Debug, Default)]
@@ -184,7 +190,8 @@ impl ActiveRuntimeStack {
             .losses(self.session_id, self.coordinator.observer_losses())
     }
 
-    /// Deliver finished exchanges to the memory backend, then gracefully shut down the
+    /// Record late answers of tools, deliver finished exchanges to the memory backend, then
+    /// gracefully shut down the
     /// trajectory observer worker (`H26`), every confined RPC tool handle registered in the
     /// coordinator, and all supervised processes in `tool_host` (`L5`).
     ///
@@ -193,7 +200,20 @@ impl ActiveRuntimeStack {
     /// Always runs every teardown step even if an earlier step returns an error, collecting all
     /// errors so no child process or background task leaks.
     pub async fn shutdown_gracefully(&mut self) -> ShutdownReport {
-        let mut errors: Vec<String> = Vec::new();
+        let mut report = ShutdownReport::default();
+        self.shut_down(&mut report).await;
+        report
+    }
+
+    /// Like [`Self::shutdown_gracefully`], but fills `report` step by step, so that a caller who
+    /// stops waiting still has what was found until then.
+    pub(crate) async fn shut_down(&mut self, report: &mut ShutdownReport) {
+        // A stopped tool cannot answer any more.
+        if let Err(err) = Box::pin(self.coordinator.finish_late_evidence(LATE_ANSWER_LIMIT)).await {
+            report
+                .errors
+                .push(format!("late tool answers were not recorded: {err}"));
+        }
 
         let (drained, ()) = tokio::join!(
             tokio::time::timeout(
@@ -203,33 +223,28 @@ impl ActiveRuntimeStack {
             self.observer.shutdown()
         );
         if let Ok(Err(err)) = drained {
-            errors.push(format!("memory delivery failed: {err}"));
+            report.errors.push(format!("memory delivery failed: {err}"));
         }
 
-        let observer_losses = self.observer_losses();
-        if let Some(report) = &observer_losses {
-            if let Err(err) = report.save(&self.data_dir) {
-                errors.push(err);
+        report.observer_losses = self.observer_losses();
+        if let Some(losses) = &report.observer_losses {
+            if let Err(err) = losses.save(&self.data_dir) {
+                report.errors.push(err);
             }
         }
 
         if let Err(err) = self.coordinator.tools().shutdown_confined_tools().await {
-            errors.push(format!("confined tool registry shutdown failed: {err}"));
+            report
+                .errors
+                .push(format!("confined tool registry shutdown failed: {err}"));
         }
         if let Err(err) = self.tool_host.shutdown_all().await {
-            errors.push(format!("tool host shutdown failed: {err}"));
+            report
+                .errors
+                .push(format!("tool host shutdown failed: {err}"));
         }
-        if let Err(err) = self.coordinator.journal_late_evidence().await {
-            errors.push(format!("late tool answers were not recorded: {err}"));
-        }
-
         if let Err(err) = self.tool_processes.end_session(self.session_id).await {
-            errors.push(err);
-        }
-
-        ShutdownReport {
-            observer_losses,
-            errors,
+            report.errors.push(err);
         }
     }
 }
@@ -433,12 +448,16 @@ pub async fn build_runtime_stack(
     let (context_scope, expose_workspace_root) =
         config::resolve_workspace_policy(&opts.workspace, &opts.data_dir, opts.explicit_data_dir)?;
 
-    fs::create_dir_all(&opts.data_dir).map_err(|error| {
-        format!(
-            "failed to create OMS data directory `{}`: {error}",
-            opts.data_dir.display()
-        )
-    })?;
+    // A new folder must not inherit rules that let other users write to it. An existing one may be
+    // a link.
+    if !opts.data_dir.is_dir() {
+        create_dir_all(&opts.data_dir).map_err(|error| {
+            format!(
+                "failed to create OMS data directory `{}`: {error}",
+                opts.data_dir.display()
+            )
+        })?;
+    }
 
     // 2. Open durable SQLite WAL session store and context-bound host grant store.
     let OpenStores {
@@ -662,6 +681,9 @@ pub async fn build_runtime_stack(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(feature = "observer-observational", feature = "provider-ollama"))]
+    use std::fs;
+
     use super::*;
 
     #[test]
@@ -732,6 +754,46 @@ mod tests {
         assert_eq!(notices.len(), 2, "{notices:?}");
         assert!(notices[0].contains("failed saving"), "{notices:?}");
         assert!(notices[1].contains("not acknowledged"), "{notices:?}");
+        // Windows cannot delete files that are open.
+        drop(stack);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(all(feature = "observer-observational", feature = "provider-ollama"))]
+    #[tokio::test]
+    async fn observer_losses_are_known_before_the_tools_are_stopped() {
+        use std::{
+            future::{Future as _, poll_fn},
+            pin::pin,
+            task::Poll,
+        };
+
+        let (dir, cfg, opts) = observed_session("partial", "ws://127.0.0.1:1");
+        let mut stack =
+            build_runtime_stack(&cfg, &opts, Arc::new(AutoApproveTrustedChannel), None, None)
+                .await
+                .unwrap();
+        stack.coordinator.run_turn("hello").await.unwrap_err();
+
+        // The report is saved right after the flush. Stop waiting as soon as the file exists, which
+        // is what the limit does if a tool does not end.
+        let saved = stack.data_dir.join("observer-losses.json");
+        let mut report = ShutdownReport::default();
+        {
+            let mut shutdown = pin!(stack.shut_down(&mut report));
+            poll_fn(|cx| {
+                let ended = shutdown.as_mut().poll(cx).is_ready();
+                if ended || saved.exists() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+        }
+        assert!(report.observer_losses.is_some());
+        // Windows cannot delete files that are open.
+        drop(stack);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -755,6 +817,8 @@ mod tests {
             stack.skipped_notices
         );
         assert_eq!(stack.shutdown_gracefully().await.errors, [] as [String; 0]);
+        // Windows cannot delete files that are open.
+        drop(stack);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

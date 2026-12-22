@@ -22,7 +22,6 @@ mod binaries;
 
 use std::{
     collections::VecDeque,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
@@ -41,6 +40,7 @@ use oms_contracts::{
 };
 use oms_memory_local::LocalMemorySystem;
 use oms_move_kernel::{MoveTxId, NodeId};
+use oms_platform_user::private::replace_file;
 use oms_profile_builder::{
     PROFILE_SCHEMA_VERSION, ProfileModuleSpec, ProfileSpec, ProfileTransport,
     RegistrationAdapterKind, TCB_OPT_IN_SCHEMA_VERSION, TcbApprovalEntry, TcbBuildAttestation,
@@ -59,7 +59,7 @@ use oms_storage_sqlite::{
 use oms_store::{
     HostGrantStore, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OMS_MODULE_CONFIG_MEDIA_TYPE,
     OMS_MODULE_LAYER_MEDIA_TYPE, OciModuleBundle, StoreKeypair, StoreManager, TrustedStoreRoot,
-    build_oci_module_bundle, package_module_tar_gz, project_context_scope,
+    build_oci_module_bundle, manifest_for_publishing, package_module_tar_gz, project_context_scope,
 };
 use oms_tool_board::{AgentCredentials, BEADS_TOOL_ID, BOARD_TOOL_ID};
 use oms_tool_desktop::{DESKTOP_ACT_TOOL_ID, DESKTOP_OBSERVE_TOOL_ID};
@@ -91,13 +91,11 @@ fn run_oms_cmd(oms_bin: &Path, args: &[&str]) -> std::process::Output {
         .expect("failed to execute oms CLI binary")
 }
 
-fn write_secret_file_0600(path: &Path, contents: &str) {
+fn write_secret_file(path: &Path, contents: &str) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("create secret parent dir");
     }
-    std::fs::write(path, contents).expect("write secret file");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .expect("chmod 0600 secret file");
+    replace_file(path, contents.as_bytes()).expect("write secret file");
 }
 
 fn now_unix_secs() -> u64 {
@@ -751,7 +749,7 @@ fn phase3_scenario_01_cli_build_profile_enforces_tcb_opt_in_and_emits_signed_att
     let signing_key = SigningKey::from_bytes(&[0x42u8; 32]);
     let verifying_key = signing_key.verifying_key();
     let key_file_path = tmp.path().join("profile-attestation.key");
-    write_secret_file_0600(
+    write_secret_file(
         &key_file_path,
         &format!("{}\n", hex::encode(signing_key.to_bytes())),
     );
@@ -1166,6 +1164,7 @@ async fn phase3_scenario_03_oci_v2_registry_pull_and_legacy_claude_marketplace_q
     let manifest_toml = std::fs::read_to_string(&tool_files_manifest_path).unwrap();
     let manifest = ModuleManifest::from_toml_str(&manifest_toml).unwrap();
     let binary_bytes = std::fs::read(&tool_files_bin_path).unwrap();
+    let manifest = manifest_for_publishing(manifest, &binary_bytes, None).unwrap();
     let packaged = package_module_tar_gz(&manifest, &binary_bytes, &[]).unwrap();
 
     let oci_trust_root = StoreTrustRootId::new("oms-oci-phase3").unwrap();
@@ -1316,7 +1315,7 @@ async fn phase3_scenario_03_oci_v2_registry_pull_and_legacy_claude_marketplace_q
     let quarantine_store_dir = tmp.path().join("quarantine-local-store");
     let store_keypair = StoreKeypair::generate();
     let store_secret_path = tmp.path().join("quarantine-store.secret");
-    write_secret_file_0600(
+    write_secret_file(
         &store_secret_path,
         &format!("{}\n", store_keypair.secret_key_hex()),
     );
@@ -1513,6 +1512,10 @@ async fn phase3_scenario_03_oci_v2_registry_pull_and_legacy_claude_marketplace_q
 // ============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    ignore = "the signed packages in oms-store-dev are for Linux on x86_64"
+)]
 async fn phase3_scenario_04_signed_dev_store_installs_and_runs_confined_phase3_packs_e2e() {
     let oms_bin = ensure_oms_cli_binary();
     let root = workspace_root_dir();
@@ -1926,6 +1929,10 @@ async fn phase3_scenario_04_signed_dev_store_installs_and_runs_confined_phase3_p
 // ============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    ignore = "the signed packages in oms-store-dev are for Linux on x86_64"
+)]
 async fn phase3_scenario_05_governed_board_dibs_halt_and_beads_dag_through_confined_runtime() {
     let oms_bin = ensure_oms_cli_binary();
     let dev_store_dir = workspace_root_dir().join("oms-store-dev");

@@ -194,6 +194,7 @@ mod tests {
             cancelled_runs: Mutex::new(Vec::new()),
             last_run_id: AtomicU64::new(0),
             last_turn_id: AtomicU64::new(0),
+            is_stale: std::sync::atomic::AtomicBool::new(false),
         })
     }
 

@@ -1443,6 +1443,7 @@ dependencies = [
  "oms-contracts",
  "oms-daemon",
  "oms-move-kernel",
+ "oms-platform-user",
  "oms-profile-builder",
  "oms-sdk",
  "oms-storage-sqlite",
@@ -1478,8 +1479,11 @@ name = "oms-confinement"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "oms-platform-user",
  "serde",
+ "sha2",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1501,6 +1505,7 @@ dependencies = [
  "async-trait",
  "oms-contracts",
  "oms-kernel",
+ "oms-platform-ipc",
  "serde",
  "serde_json",
  "sha2",
@@ -1532,6 +1537,7 @@ dependencies = [
  "oms-model-catalog",
  "oms-move-kernel",
  "oms-observer-observational",
+ "oms-platform-user",
  "oms-profile-builder",
  "oms-provider-anthropic",
  "oms-provider-bedrock",
@@ -1550,6 +1556,7 @@ dependencies = [
  "oms-tool-re-disasm",
  "oms-tool-shell",
  "oms-wire",
+ "rustix 1.1.6",
  "semver",
  "serde_json",
  "tempfile",
@@ -1602,6 +1609,7 @@ dependencies = [
  "async-trait",
  "hex",
  "oms-contracts",
+ "oms-platform-user",
  "oms-sdk",
  "rusqlite",
  "semver",
@@ -1619,6 +1627,7 @@ dependencies = [
  "hex",
  "oms-contracts",
  "oms-mnemopi-kernel",
+ "oms-platform-user",
  "oms-sdk",
  "rusqlite",
  "semver",
@@ -1656,6 +1665,7 @@ name = "oms-model-catalog"
 version = "0.1.0"
 dependencies = [
  "oms-contracts",
+ "oms-platform-user",
  "oms-provider-openai",
  "oms-sdk",
  "oms-security-runtime",
@@ -1688,6 +1698,7 @@ dependencies = [
  "oms-middleware-core",
  "oms-model-catalog",
  "oms-observer-observational",
+ "oms-platform-user",
  "oms-provider-anthropic",
  "oms-provider-azure",
  "oms-provider-bedrock",
@@ -1712,6 +1723,7 @@ dependencies = [
  "oms-tool-re-disasm",
  "oms-tool-shell",
  "oms-tool-ssh",
+ "rustix 1.1.6",
  "semver",
  "serde",
  "serde_json",
@@ -1743,6 +1755,28 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "libc",
+ "oms-platform-user",
+ "unicode-normalization",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "oms-platform-ipc"
+version = "0.1.0"
+dependencies = [
+ "oms-platform-user",
+ "sha2",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "oms-platform-user"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1752,6 +1786,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "oms-contracts",
+ "oms-platform-user",
  "serde",
  "serde_json",
  "sha2",
@@ -1799,6 +1834,7 @@ dependencies = [
  "hex",
  "hmac",
  "oms-contracts",
+ "oms-platform-user",
  "oms-provider-support",
  "oms-sdk",
  "oms-security-runtime",
@@ -1936,6 +1972,7 @@ dependencies = [
  "oms-contracts",
  "oms-kernel",
  "oms-memory-local",
+ "oms-platform-fs-safe",
  "oms-provider-support",
  "oms-sdk",
  "oms-security-runtime",
@@ -1987,6 +2024,7 @@ dependencies = [
  "hex",
  "oms-contracts",
  "oms-move-kernel",
+ "oms-platform-user",
  "oms-sdk",
  "rusqlite",
  "semver",
@@ -2008,6 +2046,7 @@ dependencies = [
  "oms-confinement",
  "oms-contracts",
  "oms-platform-fs-safe",
+ "oms-platform-user",
  "oms-sdk",
  "oms-store-kernel",
  "oms-wasm-host",
@@ -2043,6 +2082,7 @@ dependencies = [
  "oms-beads-kernel",
  "oms-board-kernel",
  "oms-contracts",
+ "oms-platform-fs-safe",
  "oms-sdk",
  "oms-wire",
  "rand_core 0.6.4",
@@ -2130,6 +2170,7 @@ dependencies = [
  "oms-contracts",
  "oms-kernel",
  "oms-platform-fs-safe",
+ "oms-platform-user",
  "oms-sdk",
  "oms-wire",
  "serde",
@@ -2161,6 +2202,8 @@ dependencies = [
  "async-trait",
  "hex",
  "oms-contracts",
+ "oms-platform-fs-safe",
+ "oms-platform-user",
  "oms-sdk",
  "oms-wire",
  "rusqlite",
@@ -2177,11 +2220,13 @@ dependencies = [
  "async-trait",
  "oms-confinement",
  "oms-contracts",
+ "oms-platform-user",
  "oms-sdk",
  "oms-wire",
  "serde",
  "serde_json",
  "tempfile",
+ "windows-registry",
 ]
 
 [[package]]
@@ -3211,7 +3256,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -3472,6 +3517,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-segmentation"
@@ -4083,6 +4137,35 @@ name = "windows-link"
 version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
+name = "windows-registry"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12fbe4d85e19fcacc2735a3585205c4fb144b6a434db14d4c17919f2caca2ae7"
+dependencies = [
+ "windows-link 0.101.0",
+ "windows-result",
+ "windows-strings",
+]
+
+[[package]]
+name = "windows-result"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a02baed928b12dbc90e3a37d1504af179d275e13427510f6bcded0607c9251a7"
+dependencies = [
+ "windows-link 0.101.0",
+]
+
+[[package]]
+name = "windows-strings"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3301e29c2a308301e0e84fe4242684b1310864f3e15aba65b4ae41f1a44f7f95"
+dependencies = [
+ "windows-link 0.101.0",
+]
 
 [[package]]
 name = "windows-sys"

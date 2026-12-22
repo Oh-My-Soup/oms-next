@@ -98,6 +98,7 @@ frontend-acp = ["dep:oms-frontend-acp"]
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
 oms-confinement = { path = "../oms-platform/crates/oms-confinement" }
+oms-platform-user = { path = "../oms-platform/crates/oms-platform-user" }
 oms-kernel = { path = "../oms-engine/crates/oms-kernel" }
 oms-storage-sqlite = { path = "../oms-engine/crates/oms-storage-sqlite" }
 oms-memory-local = { path = "../oms-engine/crates/oms-memory-local" }
@@ -150,12 +151,15 @@ tokio = { version = "1", features = [
     "process",
     "rt",
     "rt-multi-thread",
-    "signal",
     "sync",
     "time",
 ] }
 toml = "0.8"
 url = "2"
+
+[target.'cfg(unix)'.dev-dependencies]
+# Pseudoterminals for the tests of the terminal UI.
+rustix = { version = "1", features = ["process", "pty", "termios"] }
 
 [lints]
 workspace = true

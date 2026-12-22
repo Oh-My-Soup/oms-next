@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use oms_platform_user::home_dir;
 use serde::Serialize;
 
 use super::ProviderKind;
@@ -32,7 +33,7 @@ pub(super) fn resolve_oms_agent_dir(explicit: Option<&Path>) -> Option<PathBuf> 
     if let Some(env_dir) = non_empty_env("OMS_AGENT_DIR") {
         return Some(PathBuf::from(env_dir));
     }
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".oms").join("agent"))
+    home_dir().map(|home| home.join(".oms").join("agent"))
 }
 
 pub(super) fn oms_catalog_models_file(agent_dir: Option<&Path>) -> Option<PathBuf> {
@@ -166,13 +167,12 @@ pub fn discover_provider_statuses(oms_agent_dir: Option<&Path>) -> Vec<ProviderS
                         }
                         #[cfg(not(feature = "provider-bedrock"))]
                         {
-                            let aws_creds = std::env::var_os("HOME")
-                                .map(|home| PathBuf::from(home).join(".aws").join("credentials"))
-                                .is_some_and(|path| path.is_file());
-                            let aws_cfg = std::env::var_os("HOME")
-                                .map(|home| PathBuf::from(home).join(".aws").join("config"))
-                                .is_some_and(|path| path.is_file());
-                            if non_empty_env("AWS_PROFILE").is_some() || aws_creds || aws_cfg {
+                            let has_aws_file = home_dir().is_some_and(|home| {
+                                ["credentials", "config"]
+                                    .iter()
+                                    .any(|name| home.join(".aws").join(name).is_file())
+                            });
+                            if non_empty_env("AWS_PROFILE").is_some() || has_aws_file {
                                 (
                                     true,
                                     "aws-profile (detected; enable provider-bedrock)".to_owned(),

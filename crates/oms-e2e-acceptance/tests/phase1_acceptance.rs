@@ -33,7 +33,6 @@ mod binaries;
 
 use std::{
     collections::VecDeque,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -45,7 +44,7 @@ use std::{
 
 use async_trait::async_trait;
 use binaries::{ensure_oms_cli_binary, ensure_oms_tool_files_binary};
-use oms_confinement::{ConfinementPolicy, spawn_confined};
+use oms_confinement::{AppliedConfinement, ConfinementPolicy, Guarantee, spawn_confined};
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationDomain,
     BranchId, CanonicalMessage, CapabilityEpoch, CapabilitySpec, ConnectionEpoch, ContentBlock,
@@ -84,8 +83,8 @@ use oms_security_runtime::{
 use oms_storage_sqlite::SqliteSessionStore;
 use oms_store::{
     GrantCheck, HostGrantStore, ProjectLockfile, StoreConfig, StoreError, StoreKeypair,
-    StoreManager, current_target_triple, package_module_tar_gz, project_context_scope,
-    sign_local_store, write_packaged_artifact_to_store,
+    StoreManager, current_target_triple, manifest_for_publishing, package_module_tar_gz,
+    project_context_scope, sign_local_store, write_packaged_artifact_to_store,
 };
 use oms_wire::{WireDeadlines, WireLimits};
 use semver::Version;
@@ -108,6 +107,36 @@ fn workspace_root_dir() -> PathBuf {
         .and_then(Path::parent)
         .expect("workspace parent root")
         .to_path_buf()
+}
+
+/// Files, network and other programs are out of reach, whatever system enforces it.
+fn assert_confined(applied: &AppliedConfinement) {
+    for guarantee in [
+        Guarantee::FileAccess,
+        Guarantee::NetworkDenied,
+        Guarantee::SubprocessesDenied,
+    ] {
+        assert!(applied.is_enforced(guarantee), "{guarantee:?}: {applied:?}");
+    }
+}
+
+/// Let this user change an installed file, which is read-only.
+fn make_writable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "only Unix makes the file writable for everyone"
+        )]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
 }
 
 fn oms_store_dev_dir() -> PathBuf {
@@ -602,6 +631,10 @@ impl Tool for BrokerReadInProcessTool {
 // ============================================================================
 
 #[tokio::test]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    ignore = "the signed packages in oms-store-dev are for Linux on x86_64"
+)]
 async fn scenario_00_phase1_full_deliverable_cli_walkthrough() {
     let oms_bin = ensure_oms_cli_binary();
     let store_dev = oms_store_dev_dir();
@@ -1909,6 +1942,10 @@ async fn scenario_06_child_delegation_broader_permissions_denied() {
 // ============================================================================
 
 #[tokio::test]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    ignore = "the signed packages in oms-store-dev are for Linux on x86_64"
+)]
 async fn scenario_07_unauthorized_fs_denied_by_both_broker_and_landlock() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let workspace = tmp.path().join("workspace");
@@ -1921,6 +1958,7 @@ async fn scenario_07_unauthorized_fs_denied_by_both_broker_and_landlock() {
     )
     .unwrap();
     std::fs::write(&outside_secret, "TOP_SECRET_OUTSIDE_WORKSPACE_S07").unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&outside_secret, workspace.join("escape_link")).unwrap();
 
     // Install REAL signed `oms/tool-files` from `/home/oms/oms-next/oms-store-dev/`!
@@ -1987,8 +2025,7 @@ async fn scenario_07_unauthorized_fs_denied_by_both_broker_and_landlock() {
         )
         .await
         .expect("load real confined oms-tool-files");
-    assert!(handle.applied_confinement().landlock_abi_version >= 1);
-    assert!(handle.applied_confinement().seccomp_installed);
+    assert_confined(handle.applied_confinement());
     assert!(!handle.applied_confinement().allow_network);
     assert!(!handle.applied_confinement().allow_subprocess);
 
@@ -2100,8 +2137,7 @@ async fn scenario_07_unauthorized_fs_denied_by_both_broker_and_landlock() {
             ["--probe-direct-read", probe_target.to_str().unwrap()],
         )
         .expect("spawn confined oms-tool-files direct-read probe");
-        assert!(child.applied_confinement().landlock_abi_version >= 1);
-        assert!(child.applied_confinement().seccomp_installed);
+        assert_confined(child.applied_confinement());
 
         let mut stdout_buf = Vec::new();
         let mut stderr_buf = Vec::new();
@@ -2170,8 +2206,9 @@ async fn scenario_08_plugin_flooded_progress_bounded_memory_and_cancel() {
         &limits,
     );
 
-    let client = RpcToolClient::from_child(
-        child.inner_mut(),
+    let client = RpcToolClient::connect(
+        child.take_stdout().unwrap(),
+        child.take_stdin().unwrap(),
         ConnectionEpoch::initial(),
         host_info,
         Arc::new(DenyAllHostCapProxy::new("deny-all host cap proxy")),
@@ -2268,6 +2305,10 @@ async fn scenario_08_plugin_flooded_progress_bounded_memory_and_cancel() {
 // ============================================================================
 
 #[tokio::test]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    ignore = "the signed packages in oms-store-dev are for Linux on x86_64"
+)]
 async fn scenario_09_mid_invocation_host_call_callback_zero_deadlock() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let workspace = tmp.path().join("workspace");
@@ -2999,6 +3040,7 @@ async fn scenario_13_artifact_tamper_after_lock_fails_activation() {
     let bin_bytes = std::fs::read(&bin_path).expect("read oms-tool-files binary");
     let manifest_toml = std::fs::read_to_string(&manifest_path).expect("read oms-module.toml");
     let manifest = ModuleManifest::from_toml_str(&manifest_toml).unwrap();
+    let manifest = manifest_for_publishing(manifest, &bin_bytes, None).unwrap();
 
     let packaged = package_module_tar_gz(&manifest, &bin_bytes, &[]).unwrap();
     let trust_root_id = StoreTrustRootId::new("s13-root").unwrap();
@@ -3044,9 +3086,9 @@ async fn scenario_13_artifact_tamper_after_lock_fails_activation() {
     let gen_dir = installed.generation_dir.clone();
     let bin_dir = gen_dir.join("bin");
     let entry_bin = installed.entrypoint_path.clone();
-    std::fs::set_permissions(&gen_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::set_permissions(&entry_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    make_writable(&gen_dir);
+    make_writable(&bin_dir);
+    make_writable(&entry_bin);
     let mut tampered_bytes = std::fs::read(&entry_bin).unwrap();
     let last_idx = tampered_bytes.len() - 1;
     tampered_bytes[last_idx] ^= 0x01;
@@ -3131,6 +3173,10 @@ async fn scenario_13_artifact_tamper_after_lock_fails_activation() {
 // ============================================================================
 
 #[tokio::test]
+#[cfg_attr(
+    not(all(target_os = "linux", target_arch = "x86_64")),
+    ignore = "the signed packages in oms-store-dev are for Linux on x86_64"
+)]
 async fn scenario_14_untrusted_project_lockfile_and_cross_context_grant_denied() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let data_dir = tmp.path().join("oms-data");

@@ -15,6 +15,9 @@
 
 #[path = "support/binaries.rs"]
 mod binaries;
+#[cfg(unix)]
+#[path = "../../../tests/support/terminal.rs"]
+mod terminal;
 
 use std::{
     collections::VecDeque,
@@ -195,6 +198,7 @@ async fn spawn_mock_chat_completions_sse_server(
     (base_url, captured, handle)
 }
 
+#[cfg(unix)]
 fn strip_ansi_escapes(raw: &[u8]) -> String {
     let text = String::from_utf8_lossy(raw);
     let mut out = String::with_capacity(text.len());
@@ -627,108 +631,40 @@ async fn phase4_scenario_02_interactive_tui_pty_startup_matches_oh_my_soup_chrom
     )
     .expect("write models.yml");
 
-    // 3. Spawn real compiled `oms` inside a real Linux 120x34 PTY via Python `pty`,
-    //    verify initial `oh-my-soup` frame renders and `Ctrl+C` exits cleanly with status 0!
-    let py_script = r#"
-import fcntl, os, pty, select, struct, subprocess, sys, termios, time
-
-oms_bin, home_dir, data_dir = sys.argv[1], sys.argv[2], sys.argv[3]
-master_fd, slave_fd = pty.openpty()
-winsize = struct.pack("HHHH", 34, 120, 0, 0)
-fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsize)
-
-env = os.environ.copy()
-env["HOME"] = home_dir
-env["TERM"] = "xterm-256color"
-env["XDG_DATA_HOME"] = data_dir
-env.pop("OMS_AGENT_DIR", None)
-
-proc = subprocess.Popen(
-    [oms_bin, "tui", "--workspace", home_dir, "--data-dir", data_dir],
-    stdin=slave_fd,
-    stdout=slave_fd,
-    stderr=slave_fd,
-    env=env,
-    cwd=home_dir,
-    close_fds=True,
-)
-os.close(slave_fd)
-
-buf = bytearray()
-deadline = time.monotonic() + 5.0
-sent_quit = False
-while time.monotonic() < deadline:
-    r, _, _ = select.select([master_fd], [], [], 0.05)
-    if master_fd in r:
-        try:
-            chunk = os.read(master_fd, 4096)
-            if chunk:
-                buf.extend(chunk)
-        except OSError:
-            break
-    if (not sent_quit) and (b"Qwen3-32B" in buf or b"131K" in buf):
-        os.write(master_fd, b"\x03")
-        sent_quit = True
-    if proc.poll() is not None:
-        break
-
-if not sent_quit:
-    try:
-        os.write(master_fd, b"\x03")
-    except OSError:
-        pass
-
-rc = proc.wait(timeout=5)
-try:
-    while True:
-        r, _, _ = select.select([master_fd], [], [], 0.02)
-        if master_fd not in r:
-            break
-        chunk = os.read(master_fd, 4096)
-        if not chunk:
-            break
-        buf.extend(chunk)
-except OSError:
-    pass
-os.close(master_fd)
-sys.stdout.buffer.write(buf)
-sys.exit(rc)
-"#;
-
-    let pty_out = Command::new("python3")
-        .args([
-            "-c",
-            py_script,
-            oms_bin.to_str().unwrap(),
-            fake_home.to_str().unwrap(),
-            data_dir.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run python3 PTY harness for oms tui");
-
-    let stripped_pty = strip_ansi_escapes(&pty_out.stdout);
-    assert!(
-        pty_out.status.success(),
-        "real PTY `oms tui` did not exit cleanly on Ctrl+C (status={:?}):\nstderr={}\npty_out={stripped_pty}",
-        pty_out.status,
-        String::from_utf8_lossy(&pty_out.stderr)
-    );
-    assert!(
-        !stripped_pty.contains(pty_secret),
-        "raw API key leaked into real PTY terminal output!"
-    );
-    assert!(
-        stripped_pty.contains("Qwen3-32B FP8 (local-vllm)"),
-        "real PTY frame missing resolved model display name:\n{stripped_pty}"
-    );
-    assert!(
-        stripped_pty.contains("131K"),
-        "real PTY frame missing 131K context window gauge:\n{stripped_pty}"
-    );
-    assert!(
-        stripped_pty.contains("╰─"),
-        "real PTY frame missing rounded box composer bottom border:\n{stripped_pty}"
-    );
+    // 3. Spawn real compiled `oms` inside a real PTY, verify that the initial `oh-my-soup` frame
+    //    renders and that `Ctrl+C` exits cleanly with status 0. Windows has another kind of
+    //    pseudoterminal, which the test code does not support.
+    #[cfg(unix)]
+    {
+        let mut command = Command::new(&oms_bin);
+        command
+            .args(["tui", "--workspace"])
+            .arg(&fake_home)
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .current_dir(&fake_home)
+            .env("HOME", &fake_home)
+            .env("XDG_DATA_HOME", &data_dir)
+            .env_remove("OMS_AGENT_DIR");
+        let mut ui = terminal::TerminalProgram::start(command);
+        ui.wait_for("the first frame is shown", |output| {
+            let text = strip_ansi_escapes(output);
+            ["Qwen3-32B FP8 (local-vllm)", "131K", "╰─"]
+                .iter()
+                .all(|part| text.contains(part))
+        });
+        ui.send(b"\x03");
+        let (status, output) = ui.finish();
+        let stripped_pty = strip_ansi_escapes(&output);
+        assert!(
+            status.success(),
+            "real PTY `oms tui` did not exit cleanly on Ctrl+C ({status}):\n{stripped_pty}"
+        );
+        assert!(
+            !stripped_pty.contains(pty_secret),
+            "raw API key leaked into real PTY terminal output!"
+        );
+    }
 
     // 4. Deterministic 1:1 cell-buffer parity check wiring `load_live_model_from_agent_dir`
     //    into `InteractiveTuiSession` & `render_oh_my_soup_to_test_buffer` + R16 approval proof!

@@ -2,9 +2,23 @@
 
 OMS is a terminal coding agent written in Rust. This repo builds the `oms-next` binary. Providers, tools, memory and frontends are separate modules that you choose at build time.
 
+## Supported systems
+
+OMS runs on Linux, macOS and Windows. Linux is used most. Support for macOS and Windows is new.
+
+| | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| Installer | `install.sh` | `install.sh` | `install.ps1` |
+| Sandbox for store modules | Landlock and seccomp | Seatbelt, without a memory limit | AppContainer and job object |
+| Sandbox for shell commands, language servers and debug adapters | Yes | Yes | No |
+| Shell for commands | `/bin/sh` | `/bin/sh` | `bash.exe` of [Git for Windows](https://git-scm.com/download/win) |
+| Packages in [oms-store-dev](https://github.com/Oh-My-Soup/oms-store-dev) | x86-64 | None yet | None yet |
+
+`oms-next doctor` shows which sandbox your system has and what it enforces. If a sandbox is required and cannot be set up, the program is not started.
+
 ## Install
 
-Requires Rust 1.100.1. Cargo needs every module repo on disk, including the ones you do not enable, so clone them all next to each other:
+Requires Rust 1.100.1. On Windows you also need the C++ build tools of Visual Studio, and Git for Windows for the `shell` module. Cargo needs every module repo on disk, including the ones you do not enable, so clone them all next to each other:
 
 ```bash
 for repo in oms-next oms-contracts oms-engine oms-platform \
@@ -17,7 +31,11 @@ done
 cd oms-next
 ```
 
-Then run the installer. It installs to `~/.local/bin` and replaces `~/.config/oms-next/config.toml`. It keeps your [tool rules](docs/cli.md#tool-rules).
+On Windows, run this in Git Bash.
+
+### Linux and macOS
+
+Run the installer. It installs to `~/.local/bin` and replaces `~/.config/oms-next/config.toml`. It keeps your [tool rules](docs/cli.md#tool-rules).
 
 ```bash
 ./install.sh                                # choose modules interactively
@@ -25,9 +43,23 @@ Then run the installer. It installs to `~/.local/bin` and replaces `~/.config/om
 ./install.sh --modules tui,ollama,files     # exact list
 ```
 
-Presets are `openai`, `anthropic`, `google`, `local` and `full`. Builds are debug unless you pass `--release`. See `./install.sh --help` for the other options.
+### Windows
 
-The installer sets `tools = "standard"`, which loads only files, board and shell. For any other tool, run `oms-next module enable <alias>` afterwards.
+Run the installer in PowerShell. It installs to `%LOCALAPPDATA%\Programs\oms-next\bin` and replaces `%APPDATA%\oms-next\config.toml`. It keeps your tool rules.
+
+```powershell
+.\install.ps1                              # choose modules interactively
+.\install.ps1 -Preset anthropic -Release   # terminal UI, Anthropic, files, shell
+.\install.ps1 -Modules "tui,ollama,files"  # exact list
+```
+
+If PowerShell does not run scripts, use `powershell -ExecutionPolicy Bypass -File .\install.ps1`. With the `shell` module, the installer asks whether commands may run without a sandbox, because Windows has none for them.
+
+### Options
+
+Presets are `openai`, `anthropic`, `google`, `local` and `full`. Builds are debug unless you pass `--release` or `-Release`. See `./install.sh --help` or `.\install.ps1 -Help` for the other options.
+
+Both installers set `tools = "standard"`, which loads only files, board and shell. For any other tool, run `oms-next module enable <alias>` afterwards.
 
 You can also use Cargo directly. The default build has the terminal UI and no providers or tools.
 
@@ -48,7 +80,7 @@ oms-next run "Explain what this project does"          # run one turn without th
 
 ## Modules
 
-Use the alias with `oms-next module enable` or `./install.sh --modules`. `oms-next module list` shows what is compiled in.
+Use the alias with `oms-next module enable` or the `--modules` option of the installer. `oms-next module list` shows what is compiled in.
 
 | Alias | Repo | Purpose |
 | --- | --- | --- |
@@ -79,9 +111,9 @@ Use the alias with `oms-next module enable` or `./install.sh --modules`. `oms-ne
 
 ### Sandboxing and credentials
 
-Native tools installed from a signed module store run in separate processes under Landlock and seccomp, with no network and no direct file access. They do not start if the kernel lacks support. Tools compiled into the binary run in the main process.
+Native tools installed from a signed module store run in separate processes in the sandbox of the system, with no network and no direct access to your files. They do not start if the system cannot sandbox them. Tools compiled into the binary run in the main process.
 
-The commands of the `shell` tool run in a sandbox: they can write to the workspace, and have no network and no access to the rest of your home directory, except installed toolchains. A call can ask for more, which needs your approval. Language servers and debug adapters are confined too, unless you turn that off for one. The commands that `ssh` runs on another machine are not sandboxed. In the config you can turn the shell sandbox off, deny tools and restrict paths, see [tool rules](docs/cli.md#tool-rules).
+The commands of the `shell` tool run in a sandbox: they can write to the workspace, and have no network and no access to the rest of your home directory, except installed toolchains. A call can ask for more, which needs your approval. Language servers and debug adapters are confined too, unless you turn that off for one. None of this exists on Windows: there a command, server or adapter runs only if you allow it to run without a sandbox. The commands that `ssh` runs on another machine are not sandboxed. In the config you can turn the shell sandbox off, deny tools and restrict paths, see [tool rules](docs/cli.md#tool-rules).
 
 API keys come from environment variables or the `~/.oms/agent` catalog. Bedrock also uses the AWS credential chain. Keys are not written to `config.toml`, and the active provider's key, if read from the environment, is redacted from prompts, model output, tool arguments and tool output. Keys shorter than 8 bytes are not redacted, because a placeholder key such as `local` would garble normal text.
 

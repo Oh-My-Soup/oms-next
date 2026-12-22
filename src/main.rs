@@ -25,8 +25,8 @@ use oms_next::{
     init_wizard::run_init_wizard_with_path,
     memory_command::{run_memory_cmd, run_memory_forget},
     module_selection::{
-        apply_module_selection, run_module_disable_with_path, run_module_enable_with_path,
-        run_module_list,
+        apply_module_selection, remove_replaced_programs, run_module_disable_with_path,
+        run_module_enable_with_path, run_module_list,
     },
     ops::{
         run_build_profile, run_daemon_ping, run_daemon_serve, run_profile_show,
@@ -39,6 +39,7 @@ use oms_next::{
     runtime_stack::RuntimeLaunchOptions,
     tool_listing::run_tools_cmd,
 };
+use oms_platform_user::{canonicalize, user_name};
 
 use self::cli::{
     AcpArgs, BeadsSubcommands, BedrockCommands, Cli, Commands, DaemonCommands, MemoryCommands,
@@ -61,10 +62,7 @@ fn default_actor(explicit: Option<String>) -> String {
     if let Some(actor) = explicit.filter(|name| !name.trim().is_empty()) {
         return actor;
     }
-    std::env::var("USER")
-        .ok()
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| "cli".to_owned())
+    user_name().unwrap_or_else(|| "cli".to_owned())
 }
 
 fn parse_optional_memory(raw: Option<&str>) -> OmsResult<Option<MemoryBackendChoice>> {
@@ -130,7 +128,7 @@ fn resolve_memory_scope(
             Ok(ExecutionContextScope::UserGlobal)
         }
         Some(raw) if raw.eq_ignore_ascii_case("project") => {
-            let canonical_ws = std::fs::canonicalize(&ws).unwrap_or(ws);
+            let canonical_ws = canonicalize(&ws).unwrap_or(ws);
             Ok(oms_store::project_context_scope(&canonical_ws))
         }
         Some(raw) => Err(format!(
@@ -239,6 +237,7 @@ fn main() -> ExitCode {
         }
     };
 
+    remove_replaced_programs();
     let json_out = cli.json;
     let result = rt.block_on(dispatch(cli));
     // Dropping the runtime instead would wait without limit for a blocked call, such as a DNS
@@ -413,12 +412,14 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 trust_root,
                 manifest,
                 binary,
+                target,
             } => run_store_publish_dev(
                 &store_dir,
                 &key_file,
                 &trust_root,
                 &manifest,
                 &binary,
+                target.as_deref(),
                 json_out,
             ),
             StoreCommands::Grant {

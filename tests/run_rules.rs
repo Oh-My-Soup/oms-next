@@ -10,14 +10,24 @@
     reason = "test code; which helpers are used depends on the enabled features"
 )]
 
+#[cfg(unix)]
+#[path = "support/terminal.rs"]
+mod terminal;
+#[path = "support/user_dirs.rs"]
+mod user_dirs;
+
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use serde_json::{Value, json};
@@ -44,10 +54,7 @@ impl Home {
     }
 
     fn oms_next_with_env(&self, env: &[(&str, &str)], args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_oms-next"))
-            .env("HOME", &self.0)
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("XDG_DATA_HOME")
+        user_dirs::set_home(&mut Command::new(env!("CARGO_BIN_EXE_oms-next")), &self.0)
             .env_remove("OMS_OBSERVER_WS_URL")
             .env_remove("OLLAMA_API_KEY")
             .env("OPENAI_API_KEY", "sk-test-run-rules-0123456789")
@@ -286,6 +293,72 @@ fn rules_of_the_config_hold_with_yolo() {
 
 #[cfg(all(feature = "provider-openai", feature = "tool-files"))]
 #[test]
+fn file_tools_never_get_the_home_directory() {
+    let arguments = json!({ "root_handle": "workspace", "path": "workspace/private/note.txt" });
+    let (url, server) = serve(EVENT_STREAM, openai_call_bodies("read_file", &arguments));
+    let home = Home::new("");
+    let output = home.oms_next(&[
+        "run",
+        "Read the note",
+        "--workspace",
+        home.0.to_str().unwrap(),
+        "--provider",
+        "openai",
+        "--model",
+        "mock-model",
+        "--endpoint",
+        &format!("{url}/v1/chat/completions"),
+        "--tools",
+        "files",
+        "--memory",
+        "off",
+        "--observer",
+        "off",
+        "--yolo",
+    ]);
+    succeeded(&output);
+    assert!(!server.join().unwrap()[1].contains(NOTE_TEXT));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Skipped `files`"), "{stderr}");
+}
+
+/// Let every user of the computer write to `dir` and to what is created in it later, as folders in
+/// the root of a drive do.
+#[cfg(windows)]
+fn open_to_all_users(dir: &Path) {
+    let output = Command::new("icacls.exe")
+        .arg(dir)
+        .args(["/grant", "*S-1-5-11:(OI)(CI)M"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+/// A folder that every user can write to gives its rules to new folders. The data directory must
+/// not take them over, because `oms-next` would then refuse it.
+#[cfg(all(windows, feature = "provider-openai", feature = "tool-files"))]
+#[test]
+fn a_new_data_directory_is_private_in_an_open_folder() {
+    let home = Home::new("");
+    open_to_all_users(&home.0);
+    let data_dir = home.0.join("new-data");
+    let (url, server) = serve(EVENT_STREAM, openai_bodies());
+    let output = home.run(
+        "openai",
+        &format!("{url}/v1/chat/completions"),
+        &[
+            "--observer",
+            "off",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+        ],
+    );
+    succeeded(&output);
+    server.join().unwrap();
+}
+
+#[cfg(all(feature = "provider-openai", feature = "tool-files"))]
+#[test]
 fn a_denied_tool_is_refused_with_auto_approve_too() {
     let (url, server) = serve(EVENT_STREAM, openai_bodies());
     let home = Home::new("denied_tools = [\"read_file\"]\n");
@@ -433,40 +506,56 @@ fn told_after_call(home: &Home, tools: &str, tool: &str, arguments: &Value) -> S
     server.join().unwrap().remove(1)
 }
 
+/// The programs are shell commands, which Windows has no shell for.
 #[cfg(all(
+    unix,
     feature = "provider-openai",
     feature = "tool-lsp",
     feature = "tool-dap"
 ))]
 #[test]
-fn a_configured_language_server_and_debug_adapter_start() {
-    for (tools, tool, arguments) in [
+fn an_unconfined_server_or_adapter_does_not_start_if_nobody_is_asked() {
+    for (tools, tool, arguments, notice) in [
         (
             "lsp",
             "lsp",
             json!({ "op": "hover", "file": "a.rs", "line": 0 }),
+            "Skipped the language server `sh`",
         ),
         (
             "dap",
             "debug",
             json!({ "action": "launch", "program": "a.rs" }),
+            "Skipped the debug adapter `mine`",
         ),
     ] {
-        for confined in [false, true] {
+        for option in ["--auto-approve", "--yolo"] {
             let home = Home::new("");
             let marker = home.0.join("workspace/started");
             let entry = format!(
-                "command = \"sh\"\nargs = [\"-c\", \"echo x > '{}'\"]\nconfined = {confined}\n",
+                "command = \"sh\"\nargs = [\"-c\", \"echo x > '{}'\"]\nconfined = false\n",
                 marker.display()
             );
             fs::write(
                 home.0.join("config.toml"),
-                format!("[[language_servers]]\n{entry}[[debug_adapters]]\nname = \"sh\"\n{entry}"),
+                format!(
+                    "[[language_servers]]\n{entry}[[debug_adapters]]\nname = \"mine\"\n{entry}"
+                ),
             )
             .unwrap();
             fs::write(home.0.join("workspace/a.rs"), "").unwrap();
-            let told = told_after_call(&home, tools, tool, &arguments);
-            assert_eq!(marker.exists(), !confined, "{tool} {confined}: {told}");
+            let (url, server) = serve(EVENT_STREAM, openai_call_bodies(tool, &arguments));
+            let output = home.run_with_tools(
+                tools,
+                "openai",
+                &format!("{url}/v1/chat/completions"),
+                &["--observer", "off", option],
+            );
+            succeeded(&output);
+            server.join().unwrap();
+            assert!(!marker.exists(), "{tool} {option}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains(notice), "{stderr}");
         }
     }
 }
@@ -483,10 +572,16 @@ fn ssh_reaches_only_listed_hosts_if_nobody_is_asked() {
     );
     let home = Home::new("ssh_hosts = [\"127.0.0.1:1\"]\n");
     let tried = told_after_call(&home, "ssh", "ssh", &connect);
-    assert!(tried.contains("sent no usable host key"), "{tried}");
+    // How the attempt fails depends on the SSH client of the system.
+    assert!(
+        !tried.contains("not one of the allowed SSH hosts"),
+        "{tried}"
+    );
+    assert!(tried.contains("tool_execution_failed"), "{tried}");
 }
 
-/// Run the installer with a `cargo` that does nothing.
+/// Run the installer with a `cargo` that does nothing. Windows has `install.ps1` instead.
+#[cfg(unix)]
 #[test]
 fn the_installer_keeps_the_tool_rules_of_the_old_config() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -504,7 +599,9 @@ fn the_installer_keeps_the_tool_rules_of_the_old_config() {
             .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/install.sh"))
             .args(["--minimal", "--yes"])
             .env("HOME", &home.0)
-            .env_remove("XDG_CONFIG_HOME")
+            // `oms-next` ignores a relative path too.
+            .env("XDG_CONFIG_HOME", "relative")
+            .current_dir(&home.0)
             .env(
                 "PATH",
                 format!(
@@ -551,69 +648,82 @@ fn the_installer_keeps_the_tool_rules_of_the_old_config() {
     }
 }
 
-/// Type a prompt, press `Esc` while the provider does not answer, and quit.
-#[cfg(all(feature = "provider-openai", feature = "frontend-tui"))]
+/// Run the installer up to the build. Windows PowerShell is part of every Windows.
+#[cfg(windows)]
 #[test]
-fn esc_cancels_the_running_turn_in_the_terminal_ui() {
-    const SCRIPT: &str = r#"
-import fcntl, os, pty, select, socket, struct, subprocess, sys, termios, threading, time
-
-bin_path, config, workspace, home = sys.argv[1:5]
-listener = socket.create_server(("127.0.0.1", 0))
-port = listener.getsockname()[1]
-connections = []
-threading.Thread(
-    target=lambda: connections.append(listener.accept()[0]), daemon=True
-).start()
-
-master, slave = pty.openpty()
-fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
-env = os.environ.copy()
-env.update(TERM="xterm-256color", HOME=home, OPENAI_API_KEY="sk-test-esc-0123456789")
-env.pop("XDG_DATA_HOME", None)
-proc = subprocess.Popen(
-    [bin_path, "--config", config, "tui", "--workspace", workspace,
-     "--provider", "openai", "--model", "mock-model",
-     "--endpoint", f"http://127.0.0.1:{port}/v1/chat/completions",
-     "--tools", "none", "--memory", "off", "--observer", "off"],
-    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
-)
-os.close(slave)
-buf = bytearray()
-
-def wait_for(what, done, key=None):
-    deadline = time.time() + 20
-    pressed = 0
-    while not done():
-        if key and time.time() - pressed > 0.3:
-            os.write(master, key)
-            pressed = time.time()
-        assert time.time() < deadline, f"timed out: {what}\n{bytes(buf)!r}"
-        assert proc.poll() is None, f"oms-next ended: {bytes(buf)!r}"
-        if select.select([master], [], [], 0.05)[0]:
-            buf.extend(os.read(master, 65536))
-
-wait_for("the UI starts", lambda: b"mock-model" in buf)
-os.write(master, b"hello\r")
-wait_for("the request arrives", lambda: connections)
-# The key does nothing until the UI has shown the start of the turn.
-wait_for("the turn is cancelled", lambda: b"cancelled" in buf.lower(), key=b"\x1b")
-os.write(master, b"\x03")
-assert proc.wait(timeout=20) == 0
-"#;
-
+fn the_windows_installer_runs_in_windows_powershell() {
+    // Wine has a `powershell.exe` that does nothing.
+    if Path::new(r"C:\windows\system32\winecfg.exe").exists() {
+        eprintln!("skipped: Wine has no PowerShell");
+        return;
+    }
     let home = Home::new("");
-    let output = Command::new("python3")
-        .args(["-c", SCRIPT])
-        .arg(env!("CARGO_BIN_EXE_oms-next"))
-        .arg(home.0.join("config.toml"))
-        .arg(home.0.join("workspace"))
-        .arg(&home.0)
+    let mut command = Command::new("powershell.exe");
+    let output = user_dirs::set_home(&mut command, &home.0)
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), r"\install.ps1"))
+        .args(["-Preset", "anthropic", "-NonInteractive", "-DryRun"])
+        // Without a home directory, Cargo is found through this.
+        .env("CARGO_HOME", std::env::home_dir().unwrap().join(".cargo"))
         .output()
-        .unwrap();
+        .expect("run Windows PowerShell");
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success(),
-        "{}",
+        "{stdout}{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let modules = "frontend-tui,provider-anthropic,tool-files,tool-shell";
+    assert!(stdout.contains(modules), "{stdout}");
+    let config = user_dirs::config_path(&home.0);
+    assert!(stdout.contains(config.to_str().unwrap()), "{stdout}");
+    assert!(!config.exists());
+}
+
+/// Type a prompt, press `Esc` while the provider does not answer, and quit. Windows has another
+/// kind of pseudoterminal, which the test code does not support.
+#[cfg(all(unix, feature = "provider-openai", feature = "frontend-tui"))]
+#[test]
+fn esc_cancels_the_running_turn_in_the_terminal_ui() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let (request_tx, request_rx) = mpsc::channel();
+    // The connection stays open without an answer until the test ends.
+    thread::spawn(move || request_tx.send(listener.accept().unwrap()));
+
+    let home = Home::new("");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_oms-next"));
+    user_dirs::set_home(&mut command, &home.0)
+        .env("OPENAI_API_KEY", "sk-test-esc-0123456789")
+        .arg("--config")
+        .arg(home.0.join("config.toml"))
+        .args(["tui", "--workspace"])
+        .arg(home.0.join("workspace"))
+        .args(["--provider", "openai", "--model", "mock-model"])
+        .args(["--endpoint", &endpoint, "--tools", "none"])
+        .args(["--memory", "off", "--observer", "off"]);
+    let mut ui = terminal::TerminalProgram::start(command);
+    ui.wait_for("the UI starts", |output| {
+        terminal::contains(output, "mock-model")
+    });
+    ui.send(b"hello\r");
+    let connection = request_rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the request arrives");
+    // Before this text is shown, the key does nothing.
+    ui.wait_for("the turn can be cancelled", |output| {
+        terminal::contains(output, "esc to cancel")
+    });
+    ui.send(b"\x1b");
+    ui.wait_for("the turn is cancelled", |output| {
+        String::from_utf8_lossy(output)
+            .to_lowercase()
+            .contains("cancelled")
+    });
+    ui.send(b"\x03");
+    assert!(ui.finish().0.success());
+    drop(connection);
 }

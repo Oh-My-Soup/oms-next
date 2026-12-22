@@ -8,15 +8,21 @@
     reason = "test code"
 )]
 
+#[path = "support/user_dirs.rs"]
+mod user_dirs;
+
 use std::{
     ffi::OsStr,
     fs,
+    io::Read,
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde_json::Value;
+
+use self::user_dirs::set_home;
 
 /// A directory that is removed at the end of the test.
 struct TempDir(PathBuf);
@@ -42,10 +48,7 @@ impl Drop for TempDir {
 }
 
 fn oms_next<I: IntoIterator<Item = S>, S: AsRef<OsStr>>(home: &Path, args: I) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_oms-next"))
-        .env("HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_DATA_HOME")
+    set_home(&mut Command::new(env!("CARGO_BIN_EXE_oms-next")), home)
         .env("OPENAI_API_KEY", "sk-test-ops-cli-0123456789")
         .args(args)
         .output()
@@ -86,7 +89,15 @@ negotiated_features = []
         ),
     )
     .unwrap();
-    fs::write(&binary, module_id).unwrap();
+    // The start of an executable of this system. It does not run, but its format is right.
+    let mut content = Vec::new();
+    fs::File::open(std::env::current_exe().unwrap())
+        .unwrap()
+        .take(4096)
+        .read_to_end(&mut content)
+        .unwrap();
+    content.extend_from_slice(module_id.as_bytes());
+    fs::write(&binary, content).unwrap();
     oms_next(
         &dir.0,
         [
@@ -202,7 +213,7 @@ fn publish_dev_refuses_a_store_with_only_one_index_file() {
 #[cfg(feature = "provider-openai")]
 mod run {
     use std::{
-        io::{BufRead, BufReader, Read, Write},
+        io::{BufRead, BufReader, Write},
         net::TcpListener,
         thread::{self, JoinHandle},
     };
@@ -337,14 +348,19 @@ mod run {
         }
     }
 
-    #[cfg(feature = "tool-shell")]
+    /// Windows has no signals, and ends a console program in other ways.
+    #[cfg(all(unix, feature = "tool-shell"))]
     mod signals {
         use std::{
             process::{Child, Stdio},
             time::{Duration, Instant},
         };
 
+        use oms_confinement::process_is_running;
+        use rustix::process::{Pid, Signal, kill_process};
+
         use super::*;
+        use crate::user_dirs::config_path;
 
         /// Starts a process in the background, so that killing only the shell is not enough.
         const SHELL_COMMAND: &str = "sleep 60 & echo $! > sleep.tmp; mv sleep.tmp sleep.pid; wait";
@@ -384,13 +400,13 @@ mod run {
         fn oms_next_ignoring_hangup(dir: &TempDir, subcommand: &[&str]) -> Command {
             let home = dir.path("home");
             let workspace = dir.path("workspace");
-            let config_dir = home.join(".config/oms-next");
-            fs::create_dir_all(&config_dir).unwrap();
+            let config = config_path(&home);
+            fs::create_dir_all(config.parent().unwrap()).unwrap();
             fs::create_dir_all(&workspace).unwrap();
             // These tests must not depend on what the kernel can confine.
-            fs::write(config_dir.join("config.toml"), "shell_sandbox = \"off\"\n").unwrap();
+            fs::write(config, "shell_sandbox = \"off\"\n").unwrap();
             let mut command = Command::new("sh");
-            command
+            set_home(&mut command, &home)
                 .args(["-c", "trap '' HUP; exec \"$0\" \"$@\""])
                 .arg(env!("CARGO_BIN_EXE_oms-next"))
                 .args(subcommand)
@@ -400,9 +416,6 @@ mod run {
                 .arg(dir.path("data"))
                 .args(["--provider", "openai", "--model", "mock-model"])
                 .args(["--tools", "shell", "--memory", "off", "--auto-approve"])
-                .env("HOME", home)
-                .env_remove("XDG_CONFIG_HOME")
-                .env_remove("XDG_DATA_HOME")
                 .env("OPENAI_API_KEY", "sk-test-ops-cli-0123456789")
                 .stderr(Stdio::piped());
             command
@@ -416,44 +429,45 @@ mod run {
             }
         }
 
-        /// Whether the process exists and is not a zombie.
-        fn is_running(pid: &str) -> bool {
-            fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-                stat.rsplit_once(')')
-                    .is_some_and(|(_, fields)| !fields.trim_start().starts_with(['Z', 'X']))
-            })
-        }
-
-        /// Wait for the shell command, send SIGTERM to `oms-next` and check that both end.
+        /// Wait for the shell command, send SIGHUP, which must stay ignored, and SIGTERM to
+        /// `oms-next`, and check that both end.
         /// Returns what `oms-next` wrote to stderr.
         fn terminate_during_shell_command(dir: &TempDir, mut child: Child) -> String {
             let pid_file = dir.path("workspace/sleep.pid");
             wait_until("the shell command runs", || pid_file.exists());
-            let sleep_pid = fs::read_to_string(&pid_file).unwrap().trim().to_owned();
-            assert!(is_running(&sleep_pid));
+            let sleep_pid = fs::read_to_string(&pid_file).unwrap();
+            let sleep_pid: u32 = sleep_pid.trim().parse().unwrap();
+            assert!(process_is_running(sleep_pid));
+            assert_hangup_is_ignored(&child);
 
-            let status = fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap();
-            let ignored = status
-                .lines()
-                .find_map(|line| line.strip_prefix("SigIgn:"))
-                .unwrap();
-            let ignored = u64::from_str_radix(ignored.trim(), 16).unwrap();
-            assert_eq!(ignored & 1, 1, "SIGHUP must stay ignored");
-
-            let sent = Command::new("sh")
-                .args(["-c", "kill -TERM \"$0\""])
-                .arg(child.id().to_string())
-                .status()
-                .unwrap();
-            assert!(sent.success());
+            kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
 
             wait_until("oms-next exits", || child.try_wait().unwrap().is_some());
             let output = child.wait_with_output().unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             assert_eq!(output.status.code(), Some(1), "{stderr}");
             assert!(stderr.contains("error: interrupted"), "{stderr}");
-            wait_until("the shell command is killed", || !is_running(&sleep_pid));
+            wait_until("the shell command is killed", || {
+                !process_is_running(sleep_pid)
+            });
             stderr
+        }
+
+        /// SIGHUP was ignored at the start of `oms-next`, and must not have a handler now.
+        fn assert_hangup_is_ignored(child: &Child) {
+            #[cfg(target_os = "linux")]
+            {
+                let status = fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap();
+                let ignored = status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("SigIgn:"))
+                    .unwrap();
+                let ignored = u64::from_str_radix(ignored.trim(), 16).unwrap();
+                assert_eq!(ignored & 1, 1, "SIGHUP must stay ignored");
+            }
+            // Other systems do not show the mask, but a handler would end the program with the same
+            // text as SIGTERM does. So this only checks that the signal does not kill it.
+            kill_process(Pid::from_child(child), Signal::HUP).unwrap();
         }
 
         #[test]

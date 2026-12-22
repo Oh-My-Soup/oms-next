@@ -23,6 +23,7 @@ use oms_frontend_tui::{
     ComposerShapeId, InteractiveRuntimeUpdate, InteractiveTuiSession, NoticeLevel, OmsTheme,
     ThinkingEffort, TrustedTuiApprovalChannel, UiChromeConfig, WorkerRequest,
 };
+use oms_platform_user::home_dir;
 use oms_runtime::AutoApproveTrustedChannel;
 use oms_sdk::TrustedApprovalChannel;
 use tokio::sync::{mpsc, watch};
@@ -37,15 +38,13 @@ use crate::{
     config::{OmsNextConfig, OmsResult, detect_git_status},
     modules::{all_module_entries, compiled_module_features},
     ops::print_notices,
-    runtime_stack::{RuntimeLaunchOptions, SESSION_FLUSH_LIMIT},
-    termination::interrupted,
+    runtime_stack::{RuntimeLaunchOptions, SESSION_SAVE_LIMIT},
+    termination::{CANCELLED_TURN_LIMIT, interrupted},
 };
 
 const LEAN_CORE_MODEL_LABEL: &str = "lean core (run /provider or oms-next init)";
 const OFFLINE_MODEL_LABEL: &str = "offline";
 const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 131_072;
-/// Longest wait for the running turn to end when the UI closes.
-const TURN_END_LIMIT: Duration = Duration::from_secs(3);
 
 struct TuiWorkerState {
     cfg: OmsNextConfig,
@@ -110,7 +109,7 @@ pub async fn run_interactive_tui(
     let (turn_cancel_tx, turn_cancel_rx) = watch::channel(None);
 
     let (git_branch, git_dirty) = detect_git_status(&opts.workspace).await;
-    let home_dir = std::env::var("HOME").ok();
+    let home_dir = home_dir().and_then(|dir| dir.into_os_string().into_string().ok());
 
     let mut initial_active: Option<LiveStackHandle> = None;
     let mut initial_offline_reason: Option<String> = None;
@@ -291,7 +290,7 @@ pub async fn run_interactive_tui(
     drop(tui_session);
     let _ = shutdown_tx.send(true);
     let abort_handle = worker_handle.abort_handle();
-    match tokio::time::timeout(TURN_END_LIMIT + SESSION_FLUSH_LIMIT, worker_handle).await {
+    match tokio::time::timeout(CANCELLED_TURN_LIMIT + SESSION_SAVE_LIMIT, worker_handle).await {
         Ok(Ok(notice)) => print_notices(notice.as_slice()),
         Ok(Err(_)) => {}
         Err(_) => abort_handle.abort(),

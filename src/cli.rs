@@ -444,6 +444,9 @@ pub(crate) enum StoreCommands {
         manifest: PathBuf,
         #[arg(long)]
         binary: PathBuf,
+        /// Target triple the binary was built for. Default: the target of this program.
+        #[arg(long, value_name = "TRIPLE")]
+        target: Option<String>,
     },
     /// Authenticate a store target and record an explicit context-bound capability grant locally.
     Grant {

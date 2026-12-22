@@ -11,7 +11,7 @@ on:
       systems:
         description: Runner images, as a JSON list
         type: string
-        default: '["ubuntu-24.04"]'
+        default: '["ubuntu-24.04", "macos-15", "windows-2025"]'
       each-feature:
         description: Also lint every Cargo feature on its own
         type: boolean

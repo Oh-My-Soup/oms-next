@@ -11,7 +11,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 source_repo="$PWD"
 root="$(dirname "$source_repo")"
 
-readonly SHARED_FILES=(.editorconfig clippy.toml rustfmt.toml taplo.toml)
+# For every repo, and for those with Rust code.
+readonly SHARED_FILES=(.editorconfig .gitattributes)
+readonly RUST_FILES=(clippy.toml rustfmt.toml taplo.toml)
 
 check=false
 case "${1:-}" in
@@ -74,11 +76,11 @@ update() {
 for repo in "$root"/oms-*/; do
     repo="${repo%/}"
     [[ "$repo" != "$source_repo" ]] || continue
-    if [[ ! -f "$repo/Cargo.toml" ]]; then
-        update "$repo/.editorconfig" "$(<.editorconfig)"
-        continue
-    fi
     for file in "${SHARED_FILES[@]}"; do
+        update "$repo/$file" "$(<"$file")"
+    done
+    [[ -f "$repo/Cargo.toml" ]] || continue
+    for file in "${RUST_FILES[@]}"; do
         update "$repo/$file" "$(<"$file")"
     done
     # Two repos add a target, so only the version is shared.

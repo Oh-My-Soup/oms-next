@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::{
-    config::{MemoryBackendChoice, ObserverChoice, OmsNextConfig, OmsResult},
+    config::{MemoryBackendChoice, ObserverChoice, OmsNextConfig, OmsResult, ShellSandboxChoice},
     module_selection::{
         apply_module_selection, derive_tools_setting_from_modules, save_config_to_target,
     },
@@ -249,6 +249,18 @@ pub fn run_init_wizard_with_path(
         );
         let tools_answer = prompt_stdin_line("   Select static tools", &tools_default)?;
         picked.extend(parse_csv_modules(&tools_answer)?);
+        if picked.iter().any(|feature| feature == "tool-shell")
+            && cfg.missing_shell_sandbox_notice().is_some()
+        {
+            println!("   This system has no sandbox for shell commands.");
+            let run_unconfined = prompt_stdin_yn(
+                "   Run them with all your rights? (N = only those that ask for it and that you approve)",
+                false,
+            )?;
+            if run_unconfined {
+                cfg.shell_sandbox = ShellSandboxChoice::Off;
+            }
+        }
 
         println!("\n6) Frontends:");
         let enable_tui = prompt_stdin_yn(
@@ -337,14 +349,28 @@ pub fn run_init_wizard_with_path(
     };
 
     println!(
-        "\n✓ Saved secret-free configuration to {} (mode 0600)",
-        saved_path.display()
+        "\n✓ Saved secret-free configuration to {} ({})",
+        saved_path.display(),
+        if cfg!(windows) {
+            "only you can read it"
+        } else {
+            "mode 0600"
+        }
     );
     println!("  enabled_modules : {selected_label}");
     println!("  tools           : {}", cfg.tools);
     println!("  memory          : {}", cfg.memory.as_str());
     println!("  observer        : {}", cfg.observer.as_str());
     println!("  theme / shape   : {} / {}", cfg.theme, cfg.composer_shape);
+    if cfg
+        .enabled_modules
+        .iter()
+        .any(|module| module == "tool-shell")
+    {
+        if let Some(notice) = cfg.missing_shell_sandbox_notice() {
+            println!("  ! {notice}");
+        }
+    }
     if let Some(ref provider) = cfg.default_provider {
         println!("  default_provider: {provider}");
     }

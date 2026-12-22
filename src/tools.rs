@@ -22,12 +22,11 @@ use oms_security_runtime::ConfinedFsCapBroker;
 use oms_store::StoreManager;
 use serde::Serialize;
 
-#[cfg(feature = "tool-shell")]
-use crate::config::ShellSandboxChoice;
 #[cfg(any(
     feature = "tool-browser",
     feature = "tool-dap",
     feature = "tool-lsp",
+    feature = "tool-shell",
     feature = "tool-ssh"
 ))]
 use crate::tool_config;
@@ -315,17 +314,14 @@ pub async fn assemble_tools(
                 #[cfg(feature = "tool-shell")]
                 {
                     if expose_workspace_root {
-                        let sandbox = match cfg.shell_sandbox {
-                            ShellSandboxChoice::Workspace => {
-                                oms_tool_shell::ShellSandbox::Workspace
-                            }
-                            ShellSandboxChoice::Off => oms_tool_shell::ShellSandbox::Off,
-                        };
-                        let shell_tool = oms_tool_shell::ShellTool::new(
-                            oms_tool_shell::ShellToolConfig::new(workspace)
-                                .with_sandbox(sandbox)
-                                .with_automatic_approval(automatic_approval),
-                        );
+                        let config = tool_config::shell_config(cfg, workspace, automatic_approval);
+                        // The tool stays, so that a call tells the model the reason too.
+                        if let Err(problem) = config.check_shell() {
+                            skipped_notices.push(problem);
+                        } else if let Some(notice) = cfg.missing_shell_sandbox_notice() {
+                            skipped_notices.push(notice.to_owned());
+                        }
+                        let shell_tool = oms_tool_shell::ShellTool::new(config);
                         registry
                             .register_static(Arc::new(shell_tool) as Arc<dyn oms_sdk::Tool>)
                             .map_err(|error| format!("failed registering shell tool: {error}"))?;
@@ -348,9 +344,13 @@ pub async fn assemble_tools(
                 #[cfg(feature = "tool-lsp")]
                 {
                     if expose_workspace_root {
-                        let lsp_tool = Arc::new(oms_tool_lsp::LspTool::new(
-                            tool_config::lsp_config(cfg, workspace, &mut skipped_notices),
-                        ));
+                        let lsp_tool =
+                            Arc::new(oms_tool_lsp::LspTool::new(tool_config::lsp_config(
+                                cfg,
+                                workspace,
+                                automatic_approval,
+                                &mut skipped_notices,
+                            )));
                         processes.watch_language_servers(Arc::clone(&lsp_tool));
                         registry
                             .register_static(lsp_tool as Arc<dyn oms_sdk::Tool>)
@@ -373,9 +373,13 @@ pub async fn assemble_tools(
                 #[cfg(feature = "tool-dap")]
                 {
                     if expose_workspace_root {
-                        let dap_tool = Arc::new(oms_tool_dap::DapTool::new(
-                            tool_config::dap_config(cfg, workspace, &mut skipped_notices),
-                        ));
+                        let dap_tool =
+                            Arc::new(oms_tool_dap::DapTool::new(tool_config::dap_config(
+                                cfg,
+                                workspace,
+                                automatic_approval,
+                                &mut skipped_notices,
+                            )));
                         processes.watch_debug_adapters(Arc::clone(&dap_tool));
                         registry
                             .register_static(dap_tool as Arc<dyn oms_sdk::Tool>)

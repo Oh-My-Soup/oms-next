@@ -46,7 +46,7 @@ Effort levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`.
 
 While `Esc` can cancel the turn, the progress row shows `esc to cancel`. The session stays open and keeps what the turn has recorded. Queued prompts still run.
 
-`Shift+Enter` only works in terminals that report it separately from `Enter`.
+`Shift+Enter` only works in terminals that report it separately from `Enter`. Terminal on macOS does not, and `Alt+Enter` (`Option+Enter`) works there only with "Use Option as Meta key" in its settings. `Ctrl+J` works everywhere.
 
 ### Editing
 
@@ -62,7 +62,7 @@ While `Esc` can cancel the turn, the progress row shows `esc to cancel`. The ses
 | `Ctrl+K` | Delete to the end of the line |
 | `Ctrl+U` | Clear the draft |
 
-Pasting text with several lines inserts it without sending.
+Pasting text with several lines inserts it without sending. The Windows console reports pasted text as key presses, so there OMS takes keys that arrive much faster than anybody types as a paste.
 
 ### Command list
 
@@ -84,11 +84,13 @@ Pasting text with several lines inserts it without sending.
 | `Page Up`, `Page Down` | Scroll the request text when it does not fit |
 | `Enter` | Confirm the selection |
 
+Pasted text never answers a prompt.
+
 The prompt shows the tool name, permissions and arguments, with known secrets redacted. Long arguments are cut to 4 KiB in total, with a note after each cut one. At most 64 arguments are shown. A request that is not answered within five minutes is denied.
 
 ## Themes
 
-`dark` (default), `light`, `alabaster` and `amethyst`.
+`dark` (default), `light`, `alabaster` and `amethyst`. Terminal on macOS shows them in 256 colors unless it sets `COLORTERM=truecolor`.
 
 ## Composer shapes
 

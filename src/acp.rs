@@ -19,7 +19,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -48,7 +48,7 @@ use crate::{
     ops::print_notices,
     providers::{ProviderKind, parse_model_target_for_provider},
     runtime_stack::{
-        ActiveRuntimeStack, RuntimeLaunchOptions, SESSION_FLUSH_LIMIT, allocate_next_session_id,
+        ActiveRuntimeStack, RuntimeLaunchOptions, SESSION_SAVE_LIMIT, allocate_next_session_id,
         build_runtime_stack, scrub_with_redactor,
     },
     termination::interrupted,
@@ -75,6 +75,9 @@ struct AcpSessionMeta {
     cancelled_runs: StdMutex<Vec<(u64, u64, Option<String>)>>,
     last_run_id: AtomicU64,
     last_turn_id: AtomicU64,
+    /// Another writer took over the session, for example `memory forget`. No prompt can succeed
+    /// until `session/load` recovers it.
+    is_stale: AtomicBool,
 }
 
 struct LiveAcpSession {
@@ -91,6 +94,8 @@ pub struct LiveAcpBackend {
     base_opts: RuntimeLaunchOptions,
     sessions: Mutex<BTreeMap<String, Arc<LiveAcpSession>>>,
     fork_lock: Mutex<()>,
+    /// Held while a stale session is replaced, so that two requests do not recover it twice.
+    recovery_lock: Mutex<()>,
 }
 
 impl LiveAcpBackend {
@@ -101,6 +106,7 @@ impl LiveAcpBackend {
             base_opts,
             sessions: Mutex::new(BTreeMap::new()),
             fork_lock: Mutex::new(()),
+            recovery_lock: Mutex::new(()),
         }
     }
 
@@ -114,6 +120,14 @@ impl LiveAcpBackend {
             return Ok(Arc::clone(sess));
         }
         Err(AcpError::SessionNotFound(raw_id.to_owned()))
+    }
+
+    /// The live session, if another writer took it over.
+    async fn stale_session(&self, key: &str) -> Option<Arc<LiveAcpSession>> {
+        self.lookup_session(key)
+            .await
+            .ok()
+            .filter(|session| session.meta.is_stale.load(Ordering::Acquire))
     }
 
     /// Inspect recorded cancelled `(run_id, reason)` entries for a live session (diagnostics/testing).
@@ -215,6 +229,7 @@ impl LiveAcpBackend {
             cancelled_runs: StdMutex::new(Vec::new()),
             last_run_id: AtomicU64::new(0),
             last_turn_id: AtomicU64::new(0),
+            is_stale: AtomicBool::new(false),
         });
 
         Ok(Arc::new(LiveAcpSession {
@@ -292,9 +307,21 @@ impl AcpSessionBackend for LiveAcpBackend {
         }
         let canonical = canonical_session_key(&params.session_id);
 
+        let mut stale = self.stale_session(&canonical).await;
+        let mut _recovery = None;
+        if stale.is_some() {
+            _recovery = Some(self.recovery_lock.lock().await);
+            // Another request may have recovered it in the meantime.
+            stale = self.stale_session(&canonical).await;
+        }
+
         // `H23` & `H24`: Answer metadata queries immediately from lock-free `AcpSessionMeta`
         // without waiting on an active `prompt` holding `session.stack`.
-        if let Ok(existing) = self.lookup_session(&canonical).await {
+        let live = match &stale {
+            Some(_) => None,
+            None => self.lookup_session(&canonical).await.ok(),
+        };
+        if let Some(existing) = live {
             let current_branch = existing.meta.branch_id.load(Ordering::Acquire);
             let branch_matches = params
                 .branch_id
@@ -312,8 +339,16 @@ impl AcpSessionBackend for LiveAcpBackend {
         // `H21`: Enforce `require_existing_session = true` and pass requested `branch_id` so
         // missing sessions fail closed with `AcpError::SessionNotFound` instead of creating a new one.
         let mut launch_opts = self.base_opts.clone();
+        let mut parent_session_id = None;
+        let mut branch_id = params.branch_id;
+        if let Some(stale) = &stale {
+            // Go on with the model and the workspace that the session had.
+            launch_opts = stale.launch_opts.clone();
+            parent_session_id.clone_from(&stale.parent_session_id);
+            branch_id = branch_id.or_else(|| Some(stale.meta.branch_id.load(Ordering::Acquire)));
+        }
         launch_opts.session_id = Some(numeric_id);
-        launch_opts.branch_id = params.branch_id;
+        launch_opts.branch_id = branch_id;
         launch_opts.require_existing_session = true;
         if let Some(cwd) = params
             .cwd
@@ -324,12 +359,35 @@ impl AcpSessionBackend for LiveAcpBackend {
             launch_opts.workspace = PathBuf::from(cwd);
         }
 
-        let session = self.build_live_session(launch_opts, None).await?;
+        let session = self
+            .build_live_session(launch_opts, parent_session_id)
+            .await?;
         let branch_id = session.meta.branch_id.load(Ordering::Acquire);
         let lease_epoch = session.meta.lease_epoch.load(Ordering::Acquire);
         let key = session.meta.session_id.clone();
 
-        self.sessions.lock().await.insert(key.clone(), session);
+        self.sessions
+            .lock()
+            .await
+            .insert(key.clone(), Arc::clone(&session));
+        // Until here the stale session stayed, so that a failed recovery loses nothing of it.
+        if let Some(stale) = stale {
+            // Notes that no turn has taken yet.
+            let notes = std::mem::replace(
+                &mut *stale
+                    .meta
+                    .steering
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                AcpSteeringState::new(),
+            );
+            *session
+                .meta
+                .steering
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = notes;
+            close_session(stale).await;
+        }
 
         Ok(LoadSessionResult {
             session_id: key,
@@ -570,7 +628,7 @@ pub async fn run_acp_stdio_server(cfg: OmsNextConfig, opts: RuntimeLaunchOptions
         reason = "the process ends either way, and ending the runtime drops the remaining turns"
     )]
     let _ = tokio::time::timeout(
-        TURN_END_LIMIT + SESSION_FLUSH_LIMIT + TOOLS_END_LIMIT,
+        TURN_END_LIMIT + SESSION_SAVE_LIMIT + TOOLS_END_LIMIT,
         backend.shutdown_all(),
     )
     .await;
@@ -625,25 +683,18 @@ fn map_runtime_build_error(requested_session_id: Option<u64>, err: String) -> Ac
 }
 
 #[cfg(all(test, feature = "observer-observational", feature = "provider-ollama"))]
+#[allow(clippy::unwrap_used, reason = "test code")]
 mod tests {
-    use std::{fs, net::TcpListener, time::Instant};
+    use std::{fs, net::TcpListener, path::Path, time::Instant};
 
     use super::*;
     use crate::config::{MemoryBackendChoice, ObserverChoice, ToolPackPreset};
 
-    #[tokio::test]
-    async fn all_sessions_close_within_the_limit_of_one() {
-        // Connections are taken by the system, and nobody ever answers.
-        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = silent.local_addr().unwrap();
-        let dir = std::env::temp_dir().join(format!("oms-next-acp-close-{}", std::process::id()));
+    /// Options for sessions below `dir` whose provider is at `address`.
+    fn launch_options(dir: &Path, address: &str) -> RuntimeLaunchOptions {
         let workspace = dir.join("workspace");
         fs::create_dir_all(&workspace).unwrap();
-        let cfg = OmsNextConfig {
-            observer_ws_url: Some(format!("ws://{address}")),
-            ..OmsNextConfig::default()
-        };
-        let opts = RuntimeLaunchOptions {
+        RuntimeLaunchOptions {
             workspace,
             data_dir: dir.join("data"),
             explicit_data_dir: true,
@@ -663,7 +714,112 @@ mod tests {
             yolo: false,
             explicit_store_modules: Vec::new(),
             oms_agent_dir: None,
+        }
+    }
+
+    fn hello(session_id: &str) -> PromptParams {
+        PromptParams {
+            session_id: session_id.to_owned(),
+            prompt: Vec::new(),
+            text: Some("hello".to_owned()),
+        }
+    }
+
+    /// `memory forget` takes over the sessions of the project in the same way as a second program
+    /// that resumes one.
+    #[tokio::test]
+    async fn a_session_that_another_writer_took_over_is_recovered_by_loading_it() {
+        let dir = std::env::temp_dir().join(format!("oms-next-acp-stale-{}", std::process::id()));
+        // Nothing listens on this address, so a prompt that gets as far as the provider fails too.
+        let mut opts = launch_options(&dir, "127.0.0.1:1");
+        opts.observer_override = Some(ObserverChoice::Off);
+        let backend = LiveAcpBackend::new(OmsNextConfig::default(), opts.clone());
+        let other_program = LiveAcpBackend::new(OmsNextConfig::default(), opts);
+        let session = backend
+            .new_session(NewSessionParams {
+                cwd: None,
+                model: Some("other-model".to_owned()),
+                mcp_servers: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let load = || LoadSessionParams {
+            session_id: session.session_id.clone(),
+            branch_id: None,
+            cwd: None,
         };
+        let taken = other_program.load_session(load()).await.unwrap();
+        assert!(taken.lease_epoch > session.lease_epoch);
+
+        let prompt = async || {
+            let (event_tx, _events) = mpsc::channel(256);
+            let params = hello(&session.session_id);
+            backend
+                .prompt(params, event_tx)
+                .await
+                .unwrap_err()
+                .to_string()
+        };
+        let error = prompt().await;
+        assert!(error.contains("stale"), "{error}");
+
+        // A recovery that fails loses neither the model nor the notes of the session.
+        backend
+            .steer(SteeringParams {
+                session_id: session.session_id.clone(),
+                run_id: None,
+                text: "a note".to_owned(),
+            })
+            .await
+            .unwrap();
+        let failed = backend
+            .load_session(LoadSessionParams {
+                // The data directory may not be in the workspace.
+                cwd: Some(dir.to_str().unwrap().to_owned()),
+                ..load()
+            })
+            .await;
+        assert!(failed.is_err());
+
+        let recovered = backend.load_session(load()).await.unwrap();
+        assert!(recovered.lease_epoch > taken.lease_epoch);
+        let (_, model) = backend
+            .session_workspace_and_model(&session.session_id)
+            .await
+            .unwrap();
+        assert!(model.contains("other-model"), "{model}");
+        let live = backend.lookup_session(&session.session_id).await.unwrap();
+        let note = live
+            .meta
+            .steering
+            .lock()
+            .unwrap()
+            .claim_and_submit_next()
+            .unwrap();
+        assert_eq!(note.map(|(_, text)| text).as_deref(), Some("a note"));
+        drop(live);
+        let error = prompt().await;
+        assert!(!error.contains("stale"), "{error}");
+
+        // Loading a session that works changes nothing.
+        let again = backend.load_session(load()).await.unwrap();
+        assert_eq!(again.lease_epoch, recovered.lease_epoch);
+        backend.shutdown_all().await;
+        other_program.shutdown_all().await;
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn all_sessions_close_within_the_limit_of_one() {
+        // Connections are taken by the system, and nobody ever answers.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = silent.local_addr().unwrap();
+        let dir = std::env::temp_dir().join(format!("oms-next-acp-close-{}", std::process::id()));
+        let cfg = OmsNextConfig {
+            observer_ws_url: Some(format!("ws://{address}")),
+            ..OmsNextConfig::default()
+        };
+        let opts = launch_options(&dir, &address.to_string());
         let backend = Arc::new(LiveAcpBackend::new(cfg, opts));
 
         let mut prompts = Vec::new();
@@ -678,14 +834,10 @@ mod tests {
                 .unwrap();
             let (event_tx, mut events) = mpsc::channel(256);
             let backend = Arc::clone(&backend);
-            let prompt = tokio::spawn(async move {
-                let params = PromptParams {
-                    session_id: session.session_id,
-                    prompt: Vec::new(),
-                    text: Some("hello".to_owned()),
-                };
-                backend.prompt(params, event_tx).await
-            });
+            let prompt =
+                tokio::spawn(
+                    async move { backend.prompt(hello(&session.session_id), event_tx).await },
+                );
             // The turn runs once its first event arrives.
             events.recv().await.unwrap();
             prompts.push((prompt, events));
@@ -694,10 +846,7 @@ mod tests {
         let started = Instant::now();
         backend.shutdown_all().await;
         let elapsed = started.elapsed();
-        assert!(
-            elapsed < TURN_END_LIMIT + SESSION_FLUSH_LIMIT,
-            "{elapsed:?}"
-        );
+        assert!(elapsed < TURN_END_LIMIT + SESSION_SAVE_LIMIT, "{elapsed:?}");
         for (prompt, _events) in prompts {
             assert_eq!(prompt.await.unwrap().unwrap().stop_reason, "cancelled");
         }
