@@ -572,12 +572,8 @@ fn ssh_reaches_only_listed_hosts_if_nobody_is_asked() {
     );
     let home = Home::new("ssh_hosts = [\"127.0.0.1:1\"]\n");
     let tried = told_after_call(&home, "ssh", "ssh", &connect);
-    // How the attempt fails depends on the SSH client of the system.
-    assert!(
-        !tried.contains("not one of the allowed SSH hosts"),
-        "{tried}"
-    );
-    assert!(tried.contains("tool_execution_failed"), "{tried}");
+    // The host is allowed now, but nobody has checked its key.
+    assert!(tried.contains("UnknownHostKey"), "{tried}");
 }
 
 /// Run the installer with a `cargo` that does nothing. Windows has `install.ps1` instead.
