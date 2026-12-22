@@ -334,23 +334,21 @@ impl AcpSessionBackend for LiveAcpBackend {
         drop(loading);
         // Until here the replaced session stayed, so that a failed load loses nothing of it.
         if let Some(replaced) = replaced {
-            // Notes that no turn has taken yet.
-            let notes = std::mem::replace(
-                &mut *replaced
-                    .meta
-                    .steering
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-                AcpSteeringState::new(),
-            );
-            *session
-                .meta
-                .steering
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = notes;
             // The new session holds the lease, so a turn of the old one can save nothing more.
             replaced.meta.cancel_turn();
+            let old = Arc::clone(&replaced.meta);
             close_session(replaced).await;
+            // The cancelled turn has now returned its note, unless the session already has it.
+            old.steering
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .move_waiting_to(
+                    &mut session
+                        .meta
+                        .steering
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                )?;
         }
 
         Ok(LoadSessionResult {
@@ -754,7 +752,17 @@ mod tests {
     #[tokio::test]
     async fn a_replaced_session_does_not_go_on_with_its_turn() {
         let (dir, _silent, backend, session_id) = silent_session("replaced").await;
+        let steer = async |text: &str| {
+            let params = SteeringParams {
+                session_id: session_id.clone(),
+                run_id: None,
+                text: text.to_owned(),
+            };
+            backend.steer(params).await.unwrap();
+        };
+        steer("taken by the turn").await;
         let (turn, _events) = running_turn(&backend, &session_id).await;
+        steer("for the next turn").await;
         let old = backend.lookup_session(&session_id).await.unwrap();
         old.meta.is_stale.store(true, Ordering::Release);
         drop(old);
@@ -765,6 +773,12 @@ mod tests {
         // The result says how the turn ended, which does not matter here.
         let ended = timeout(Duration::from_secs(20), turn).await.unwrap();
         assert!(ended.is_ok());
+
+        // The note of the old turn must not block the notes of the new session.
+        let (turn, events) = running_turn(&backend, &session_id).await;
+        drop(events);
+        let ended = timeout(Duration::from_secs(20), turn).await.unwrap();
+        assert_eq!(ended.unwrap().unwrap().stop_reason, "cancelled");
         backend.shutdown_all().await;
         fs::remove_dir_all(&dir).unwrap();
     }

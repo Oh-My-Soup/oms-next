@@ -6,7 +6,7 @@ use std::{
 };
 
 use oms_frontend_acp::AcpError;
-use oms_kernel::{KernelError, QueueKind, SteeringQueue};
+use oms_kernel::{KernelError, QueueItemState, QueueKind, SteeringQueue};
 use oms_runtime::{UserMessageState, digest256_from_bytes};
 
 use super::AcpSessionMeta;
@@ -88,6 +88,21 @@ impl AcpSteeringState {
         let item_id = self.queue.items()[idx].id.0;
         let text = self.payloads.get(&item_id).cloned().unwrap_or_default();
         Ok(Some((item_id, text)))
+    }
+
+    /// Move the notes that no turn holds to the end of `other`, in their order.
+    pub(super) fn move_waiting_to(&mut self, other: &mut Self) -> Result<(), AcpError> {
+        for item in self.queue.items() {
+            if matches!(
+                item.state,
+                QueueItemState::Queued | QueueItemState::Restored
+            ) {
+                if let Some(text) = self.payloads.remove(&item.id.0) {
+                    other.enqueue(text)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `Submitted -> Accepted -> Recorded`: the session has the note.
@@ -216,6 +231,26 @@ mod tests {
             guard.turn_ended(state);
             assert_eq!(claim(&meta).unwrap().1, next, "{state:?}");
         }
+    }
+
+    #[test]
+    fn a_note_that_a_turn_holds_does_not_move() {
+        let old = session_with_notes(&["first", "second", "third"]);
+        let new = session_with_notes(&["zeroth"]);
+        let (_guard, text) = claim(&old).unwrap();
+        assert_eq!(text, "first");
+        old.steering
+            .lock()
+            .unwrap()
+            .move_waiting_to(&mut new.steering.lock().unwrap())
+            .unwrap();
+        for expected in ["zeroth", "second", "third"] {
+            let (mut guard, text) = claim(&new).unwrap();
+            assert_eq!(text, expected);
+            guard.turn_starts();
+            guard.turn_ended(UserMessageState::Committed);
+        }
+        assert!(claim(&new).is_none());
     }
 
     #[test]
