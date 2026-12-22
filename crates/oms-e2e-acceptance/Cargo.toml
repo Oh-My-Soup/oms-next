@@ -49,6 +49,7 @@ oms-model-catalog = { path = "../../../oms-engine/crates/oms-model-catalog" }
 oms-provider-openai = { path = "../../../oms-provider-openai" }
 oms-provider-anthropic = { path = "../../../oms-provider-anthropic" }
 oms-provider-google = { path = "../../../oms-provider-google" }
+oms-provider-bedrock = { path = "../../../oms-provider-bedrock" }
 oms-memory-mnemopi = { path = "../../../oms-memory-mnemopi" }
 oms-observer-observational = { path = "../../../oms-observer-observational" }
 oms-tool-shell = { path = "../../../oms-tool-shell" }

@@ -26,6 +26,18 @@ mod discovery;
 mod endpoints;
 mod kind;
 mod model_target;
+#[cfg(any(
+    feature = "provider-openai",
+    feature = "provider-anthropic",
+    feature = "provider-google",
+    feature = "provider-bedrock",
+    feature = "provider-ollama",
+    feature = "provider-azure",
+    feature = "provider-vertex",
+    feature = "provider-openrouter",
+    feature = "provider-xai",
+))]
+mod replay;
 mod resolution;
 
 #[cfg(feature = "provider-anthropic")]
@@ -49,7 +61,7 @@ mod xai;
 
 use std::{fmt, path::Path, sync::Arc};
 
-use oms_contracts::SessionId;
+use oms_contracts::{CapabilitySpec, SessionId};
 use oms_sdk::Provider;
 use oms_security_runtime::{LiveEpochFence, StreamingLiteralRedactor};
 use oms_storage_sqlite::SqliteSessionStore;
@@ -74,6 +86,8 @@ pub struct BuiltProvider {
     pub spec: ResolvedProviderSpec,
     pub provider: Arc<dyn Provider>,
     pub redactor: StreamingLiteralRedactor,
+    /// The origin that the provider connects to, and the secret that it uses there.
+    pub capabilities: Vec<CapabilitySpec>,
 }
 
 impl fmt::Debug for BuiltProvider {
@@ -82,6 +96,7 @@ impl fmt::Debug for BuiltProvider {
             .field("spec", &self.spec)
             .field("provider_id", &self.provider.provider_id())
             .field("redactor", &self.redactor)
+            .field("capabilities", &self.capabilities)
             .finish()
     }
 }

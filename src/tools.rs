@@ -22,7 +22,38 @@ use oms_security_runtime::ConfinedFsCapBroker;
 use oms_store::StoreManager;
 use serde::Serialize;
 
-use crate::config::{OmsResult, ToolPackPreset};
+#[cfg(feature = "tool-shell")]
+use crate::config::ShellSandboxChoice;
+#[cfg(any(
+    feature = "tool-browser",
+    feature = "tool-dap",
+    feature = "tool-lsp",
+    feature = "tool-ssh"
+))]
+use crate::tool_config;
+use crate::{
+    config::{OmsNextConfig, OmsResult, ToolPackPreset},
+    tool_processes::ToolProcesses,
+};
+
+/// Names of the tools that the packs below can register.
+pub(crate) const BUILT_IN_TOOL_IDS: [&str; 12] = [
+    "beads",
+    "board",
+    "browser",
+    "debug",
+    "desktop",
+    "desktop_observe",
+    "disasm",
+    "list_dir",
+    "lsp",
+    "read_file",
+    "shell",
+    "ssh",
+];
+
+/// Goes into the module digest of the tools that are compiled in.
+const BUILD_IDENTITY: &str = concat!("oms-next ", env!("CARGO_PKG_VERSION"));
 
 /// Metadata describing an opt-in static (and dynamically loadable) tool pack.
 #[derive(Debug, Clone, Serialize)]
@@ -115,6 +146,8 @@ pub fn all_tool_infos() -> Vec<ToolPackInfo> {
 pub struct AssembledTools {
     pub registry: ToolRegistry,
     pub host: ToolHost,
+    /// Must be ended together with the session.
+    pub processes: ToolProcesses,
     pub active_tool_ids: Vec<String>,
     pub skipped_notices: Vec<String>,
 }
@@ -179,8 +212,11 @@ fn requested_tool_packs(
 
 /// Assemble compiled static tools matching `preset` plus any explicit and authorized active
 /// OS-confined modules installed in `store_mgr`.
+///
+/// `automatic_approval` says that nobody is asked before a call runs.
 #[allow(
     unused_variables,
+    unused_mut,
     clippy::too_many_arguments,
     reason = "some parameters are used only by feature-gated tool packs; the public signature takes each assembly input separately"
 )]
@@ -195,9 +231,14 @@ pub async fn assemble_tools(
     auth_domain: &AuthorizationDomain,
     fs_broker: Arc<ConfinedFsCapBroker>,
     explicit_store_modules: &[String],
+    cfg: &OmsNextConfig,
+    automatic_approval: bool,
 ) -> OmsResult<AssembledTools> {
     let mut registry = ToolRegistry::new();
+    registry.watch_grants(store_mgr.grant_store().clone());
+    registry.set_build_identity(BUILD_IDENTITY);
     let mut host = ToolHost::new();
+    let mut processes = ToolProcesses::default();
     let mut skipped_notices = Vec::new();
 
     let requested = requested_tool_packs(preset, &mut skipped_notices);
@@ -274,8 +315,16 @@ pub async fn assemble_tools(
                 #[cfg(feature = "tool-shell")]
                 {
                     if expose_workspace_root {
+                        let sandbox = match cfg.shell_sandbox {
+                            ShellSandboxChoice::Workspace => {
+                                oms_tool_shell::ShellSandbox::Workspace
+                            }
+                            ShellSandboxChoice::Off => oms_tool_shell::ShellSandbox::Off,
+                        };
                         let shell_tool = oms_tool_shell::ShellTool::new(
-                            oms_tool_shell::ShellToolConfig::new(workspace),
+                            oms_tool_shell::ShellToolConfig::new(workspace)
+                                .with_sandbox(sandbox)
+                                .with_automatic_approval(automatic_approval),
                         );
                         registry
                             .register_static(Arc::new(shell_tool) as Arc<dyn oms_sdk::Tool>)
@@ -299,10 +348,12 @@ pub async fn assemble_tools(
                 #[cfg(feature = "tool-lsp")]
                 {
                     if expose_workspace_root {
-                        let lsp_tool =
-                            oms_tool_lsp::LspTool::new(oms_tool_lsp::LspToolConfig::new(workspace));
+                        let lsp_tool = Arc::new(oms_tool_lsp::LspTool::new(
+                            tool_config::lsp_config(cfg, workspace, &mut skipped_notices),
+                        ));
+                        processes.watch_language_servers(Arc::clone(&lsp_tool));
                         registry
-                            .register_static(Arc::new(lsp_tool) as Arc<dyn oms_sdk::Tool>)
+                            .register_static(lsp_tool as Arc<dyn oms_sdk::Tool>)
                             .map_err(|error| format!("failed registering lsp tool: {error}"))?;
                     } else {
                         skipped_notices.push(
@@ -322,10 +373,12 @@ pub async fn assemble_tools(
                 #[cfg(feature = "tool-dap")]
                 {
                     if expose_workspace_root {
-                        let dap_tool =
-                            oms_tool_dap::DapTool::new(oms_tool_dap::DapToolConfig::new(workspace));
+                        let dap_tool = Arc::new(oms_tool_dap::DapTool::new(
+                            tool_config::dap_config(cfg, workspace, &mut skipped_notices),
+                        ));
+                        processes.watch_debug_adapters(Arc::clone(&dap_tool));
                         registry
-                            .register_static(Arc::new(dap_tool) as Arc<dyn oms_sdk::Tool>)
+                            .register_static(dap_tool as Arc<dyn oms_sdk::Tool>)
                             .map_err(|error| format!("failed registering dap tool: {error}"))?;
                     } else {
                         skipped_notices.push(
@@ -368,8 +421,12 @@ pub async fn assemble_tools(
             "ssh" => {
                 #[cfg(feature = "tool-ssh")]
                 {
-                    let ssh_tool =
-                        oms_tool_ssh::SshTool::new(oms_tool_ssh::SshToolConfig::new(workspace));
+                    let ssh_tool = oms_tool_ssh::SshTool::new(tool_config::ssh_config(
+                        cfg,
+                        workspace,
+                        automatic_approval,
+                        &mut skipped_notices,
+                    ));
                     registry
                         .register_static(Arc::new(ssh_tool) as Arc<dyn oms_sdk::Tool>)
                         .map_err(|error| format!("failed registering ssh tool: {error}"))?;
@@ -390,9 +447,13 @@ pub async fn assemble_tools(
                         .map(|value| value.trim().to_owned())
                         .filter(|value| !value.is_empty());
                     if let Some(url) = cdp_url {
-                        let browser_tool = oms_tool_browser::BrowserTool::new(
-                            oms_tool_browser::BrowserToolConfig::new(url),
-                        );
+                        let browser_tool =
+                            oms_tool_browser::BrowserTool::new(tool_config::browser_config(
+                                cfg,
+                                url,
+                                automatic_approval,
+                                &mut skipped_notices,
+                            ));
                         registry
                             .register_static(Arc::new(browser_tool) as Arc<dyn oms_sdk::Tool>)
                             .map_err(|error| format!("failed registering browser tool: {error}"))?;
@@ -527,6 +588,7 @@ pub async fn assemble_tools(
     Ok(AssembledTools {
         registry,
         host,
+        processes,
         active_tool_ids,
         skipped_notices,
     })
@@ -551,6 +613,8 @@ pub fn build_authority_layers(
             flags.fs_read = true;
             flags.fs_write = true;
             flags.process_spawn = true;
+            // For shell calls that ask for the network. The user approves each one.
+            flags.network_connect = true;
             flags.session_read = true;
             flags.session_append = true;
             flags.artifact_read = true;
@@ -615,10 +679,24 @@ pub fn build_authority_layers(
                             flags.fs_read = true;
                             flags.fs_write = true;
                             flags.process_spawn = true;
+                            flags.network_connect = true;
                             needs_any_resource = true;
                         }
                     }
-                    Some("lsp" | "dap" | "re-disasm") => {
+                    Some(pack @ ("lsp" | "dap")) => {
+                        only_files = false;
+                        if expose_workspace_root {
+                            flags.fs_read = true;
+                            flags.process_spawn = true;
+                            // A language server gets part of the rights of the call that starts it.
+                            flags.delegate |= pack == "lsp";
+                            // For servers and adapters that the user configured without a sandbox.
+                            flags.fs_write = true;
+                            flags.network_connect = true;
+                            needs_any_resource = true;
+                        }
+                    }
+                    Some("re-disasm") => {
                         only_files = false;
                         if expose_workspace_root {
                             flags.fs_read = true;
@@ -697,6 +775,33 @@ mod tests {
     }
 
     #[test]
+    fn compiled_tools_have_a_known_name() {
+        let compiled: &[&str] = &[
+            #[cfg(feature = "tool-board")]
+            oms_tool_board::BEADS_TOOL_ID,
+            #[cfg(feature = "tool-board")]
+            oms_tool_board::BOARD_TOOL_ID,
+            #[cfg(feature = "tool-browser")]
+            oms_tool_browser::BROWSER_TOOL_ID,
+            #[cfg(feature = "tool-dap")]
+            oms_tool_dap::DAP_TOOL_ID,
+            #[cfg(feature = "tool-desktop")]
+            oms_tool_desktop::DESKTOP_OBSERVE_TOOL_ID,
+            #[cfg(feature = "tool-desktop")]
+            oms_tool_desktop::DESKTOP_TOOL_ID,
+            #[cfg(feature = "tool-lsp")]
+            oms_tool_lsp::LSP_TOOL_ID,
+            #[cfg(feature = "tool-re-disasm")]
+            oms_tool_re_disasm::DISASM_TOOL_ID,
+            #[cfg(feature = "tool-shell")]
+            oms_tool_shell::SHELL_TOOL_ID,
+        ];
+        for name in compiled {
+            assert!(BUILT_IN_TOOL_IDS.contains(name), "{name}");
+        }
+    }
+
+    #[test]
     fn tool_and_module_catalogs_agree_on_store_ids() {
         let modules = crate::modules::all_module_entries();
         for info in all_tool_infos() {
@@ -716,6 +821,7 @@ mod tests {
         assert!(safe_eff.flags.fs_read);
         assert!(!safe_eff.flags.fs_write);
         assert!(!safe_eff.flags.process_spawn);
+        assert!(!safe_eff.flags.network_connect);
 
         let std_home = build_authority_layers(&ws, &ToolPackPreset::Standard, false);
         assert!(!std_home.effective().flags.process_spawn);
@@ -726,6 +832,31 @@ mod tests {
         assert!(proj_eff.flags.fs_read);
         assert!(proj_eff.flags.fs_write);
         assert!(proj_eff.flags.process_spawn);
-        assert!(!proj_eff.flags.network_connect);
+        assert!(!proj_eff.flags.secret_use);
+
+        // A shell call that asks for the network must reach the approval prompt.
+        for preset in [
+            ToolPackPreset::Standard,
+            ToolPackPreset::Custom(vec!["shell".to_owned()]),
+        ] {
+            let layers = build_authority_layers(&ws, &preset, true);
+            assert!(layers.effective().flags.network_connect, "{preset:?}");
+        }
+        let disasm = ToolPackPreset::Custom(vec!["re-disasm".to_owned()]);
+        let layers = build_authority_layers(&ws, &disasm, true);
+        assert!(!layers.effective().flags.network_connect);
+    }
+
+    /// What a call of the only enabled tool asks for must be admitted, or nobody can approve it.
+    #[test]
+    fn a_tool_enabled_on_its_own_may_ask_for_what_its_calls_need() {
+        let ws = ResourceHandleId::new("workspace").unwrap();
+        for (pack, needs_delegate) in [("lsp", true), ("dap", false)] {
+            let preset = ToolPackPreset::Custom(vec![pack.to_owned()]);
+            let flags = build_authority_layers(&ws, &preset, true).effective().flags;
+            assert!(flags.fs_read && flags.process_spawn, "{pack}");
+            assert!(flags.fs_write && flags.network_connect, "{pack}");
+            assert_eq!(flags.delegate, needs_delegate, "{pack}");
+        }
     }
 }

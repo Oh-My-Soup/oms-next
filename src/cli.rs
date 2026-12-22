@@ -315,6 +315,21 @@ pub(crate) enum MemoryCommands {
         #[arg(long)]
         scope: Option<String>,
     },
+    /// Delete everything that memory keeps for a scope, in all backends. Conversations stay.
+    Forget {
+        /// Workspace directory used to resolve project memory scope (defaults to current working directory).
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Local OMS host data directory.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Explicit memory scope override (`user` or `project`).
+        #[arg(long)]
+        scope: Option<String>,
+        /// Confirm the deletion. Without this option nothing is deleted.
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -450,6 +465,15 @@ pub(crate) enum StoreCommands {
         module: String,
         #[arg(long)]
         version: Option<String>,
+        #[arg(long, default_value = "user")]
+        context: String,
+    },
+    /// Withdraw every grant of a module in a context, also for sessions that are running.
+    Revoke {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        module: String,
         #[arg(long, default_value = "user")]
         context: String,
     },

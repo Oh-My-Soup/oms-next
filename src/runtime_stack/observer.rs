@@ -1,15 +1,18 @@
 //! Connects the companion trajectory observer.
 
+mod losses;
+
 #[cfg(feature = "observer-observational")]
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use oms_contracts::SessionId;
 #[cfg(feature = "observer-observational")]
 use oms_observer_observational::{ObservationalObserver, ObserverConfig, OverflowPolicy};
-use oms_runtime::SessionCoordinatorBuilder;
+use oms_runtime::{ObserverLosses, SessionCoordinatorBuilder};
 #[cfg(feature = "observer-observational")]
 use oms_sdk::TrajectoryObserver;
 
+pub use self::losses::{ObserverLossReport, last_observer_losses};
 use crate::config::{ObserverChoice, OmsNextConfig};
 
 /// Resolve the configured Observational WebSocket ingest URL from persistent config or
@@ -35,6 +38,62 @@ pub(crate) fn is_wss_url(url: &str) -> bool {
         .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("wss://"))
 }
 
+/// The observer of a session. Empty if the observer is off.
+#[derive(Default)]
+pub(super) struct ObserverConnection {
+    #[cfg(feature = "observer-observational")]
+    observer: Option<Arc<ObservationalObserver>>,
+    /// Without a server the observer only keeps the latest events in memory.
+    #[cfg(feature = "observer-observational")]
+    has_server: bool,
+}
+
+#[cfg_attr(
+    not(feature = "observer-observational"),
+    allow(
+        clippy::unused_async,
+        clippy::unused_self,
+        unused_variables,
+        reason = "only a compiled observer has something to shut down or to lose"
+    )
+)]
+impl ObserverConnection {
+    /// Wait for the server to acknowledge the last events, then stop the observer.
+    pub(super) async fn shutdown(&self) {
+        #[cfg(feature = "observer-observational")]
+        if let Some(observer) = &self.observer {
+            let timeout = if self.has_server {
+                super::SESSION_FLUSH_LIMIT
+            } else {
+                Duration::ZERO
+            };
+            observer.shutdown(timeout).await;
+        }
+    }
+
+    /// The events lost so far, where `runtime` are those that did not reach the observer.
+    /// `None` if no server is configured, because no event was meant to arrive anywhere.
+    pub(super) fn losses(
+        &self,
+        session_id: SessionId,
+        runtime: ObserverLosses,
+    ) -> Option<ObserverLossReport> {
+        #[cfg(feature = "observer-observational")]
+        {
+            self.observer
+                .as_ref()
+                .filter(|_| self.has_server)
+                .map(|observer| {
+                    ObserverLossReport::new(session_id, runtime, &observer.metrics_snapshot())
+                })
+        }
+        #[cfg(not(feature = "observer-observational"))]
+        {
+            None
+        }
+    }
+}
+
 /// A runtime builder with the chosen observer connected.
 pub(super) struct ConnectedObserver {
     pub(super) builder: SessionCoordinatorBuilder,
@@ -42,8 +101,7 @@ pub(super) struct ConnectedObserver {
     /// Tells the user why the configured observer is off.
     pub(super) notice: Option<String>,
     /// Needed to shut the observer down.
-    #[cfg(feature = "observer-observational")]
-    pub(super) handle: Option<Arc<ObservationalObserver>>,
+    pub(super) connection: ObserverConnection,
 }
 
 impl ConnectedObserver {
@@ -52,8 +110,7 @@ impl ConnectedObserver {
             builder,
             label: label.to_owned(),
             notice,
-            #[cfg(feature = "observer-observational")]
-            handle: None,
+            connection: ObserverConnection::default(),
         }
     }
 }
@@ -90,6 +147,7 @@ pub(super) fn connect_observer(
                 let username = std::env::var("USER")
                     .or_else(|_| std::env::var("LOGNAME"))
                     .unwrap_or_else(|_| "user".to_owned());
+                let has_server = configured_ws.is_some();
                 let (obs_cfg, label) = match configured_ws {
                     Some(ws_url) => (
                         ObserverConfig {
@@ -122,7 +180,10 @@ pub(super) fn connect_observer(
                         .with_observer(Arc::clone(&observer) as Arc<dyn TrajectoryObserver>),
                     label,
                     notice: None,
-                    handle: Some(observer),
+                    connection: ObserverConnection {
+                        observer: Some(observer),
+                        has_server,
+                    },
                 }
             }
             #[cfg(not(feature = "observer-observational"))]

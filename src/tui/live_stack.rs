@@ -193,24 +193,10 @@ pub(super) async fn launch_live_stack(
     })
 }
 
-pub(super) async fn teardown_live_stack(
-    active: Option<LiveStackHandle>,
-    update_tx: Option<&mpsc::Sender<InteractiveRuntimeUpdate>>,
-) {
-    let Some(mut live) = active else {
-        return;
-    };
-    if let Err(err) = live.stack.shutdown_gracefully().await {
-        if let Some(tx) = update_tx {
-            send_notice(
-                tx,
-                NoticeLevel::Warning,
-                "SHUTDOWN",
-                &format!("Cleanup warning during runtime teardown: {err}"),
-            )
-            .await;
-        }
-    }
+/// Returns what the user should know about the closed session.
+pub(super) async fn teardown_live_stack(active: Option<LiveStackHandle>) -> Option<String> {
+    let mut live = active?;
+    let notices = live.stack.shutdown_gracefully().await.notices();
     drop(live.stack);
     let abort = live.event_forwarder.abort_handle();
     if tokio::time::timeout(Duration::from_secs(2), live.event_forwarder)
@@ -219,6 +205,7 @@ pub(super) async fn teardown_live_stack(
     {
         abort.abort();
     }
+    (!notices.is_empty()).then(|| notices.join(" "))
 }
 
 pub(super) async fn wait_for_forwarder_terminal(
@@ -276,7 +263,9 @@ pub(super) async fn hot_swap_stack(
     }
 
     // 1. Shut down observer + confined tool host cleanly BEFORE launching the new stack.
-    teardown_live_stack(state.active.take(), Some(&state.update_tx)).await;
+    if let Some(notice) = teardown_live_stack(state.active.take()).await {
+        send_notice(&state.update_tx, NoticeLevel::Warning, "SHUTDOWN", &notice).await;
+    }
 
     // 2. Build the new live runtime stack (interruptible on shutdown).
     let build_res = tokio::select! {

@@ -107,9 +107,7 @@ negotiated_features = []
     )
 }
 
-#[test]
-fn publish_dev_refuses_a_store_with_only_one_index_file() {
-    let dir = TempDir::new();
+fn init_dev(dir: &TempDir) {
     let init = oms_next(
         &dir.0,
         [
@@ -126,6 +124,57 @@ fn publish_dev_refuses_a_store_with_only_one_index_file() {
         ],
     );
     assert_success(&init);
+}
+
+#[test]
+fn revoke_withdraws_a_grant_once() {
+    let dir = TempDir::new();
+    init_dev(&dir);
+    assert_success(&publish_dev(&dir, "oms/first"));
+    let data_dir = dir.path("data");
+    let module_args = |command: &'static str| {
+        [
+            OsStr::new("--json"),
+            OsStr::new("store"),
+            OsStr::new(command),
+            OsStr::new("--module"),
+            OsStr::new("oms/first"),
+            OsStr::new("--context"),
+            OsStr::new("user"),
+            OsStr::new("--data-dir"),
+            data_dir.as_os_str(),
+        ]
+    };
+    let store_dir = dir.path("store");
+    let pubkey = fs::read_to_string(dir.path("store.pub")).unwrap();
+    let grant = oms_next(
+        &dir.0,
+        module_args("grant").into_iter().chain([
+            OsStr::new("--trust-root"),
+            OsStr::new("test-store"),
+            OsStr::new("--store-root"),
+            store_dir.as_os_str(),
+            OsStr::new("--pubkey"),
+            OsStr::new(pubkey.trim()),
+        ]),
+    );
+    assert_success(&grant);
+
+    let revoked = oms_next(&dir.0, module_args("revoke"));
+    assert_success(&revoked);
+    let summary: Value = serde_json::from_slice(&revoked.stdout).unwrap();
+    assert_eq!(summary["revoked_grants"].as_array().unwrap().len(), 1);
+
+    let again = oms_next(&dir.0, module_args("revoke"));
+    assert!(!again.status.success());
+    let stderr = String::from_utf8_lossy(&again.stderr).into_owned();
+    assert!(stderr.contains("no active grant"), "{stderr}");
+}
+
+#[test]
+fn publish_dev_refuses_a_store_with_only_one_index_file() {
+    let dir = TempDir::new();
+    init_dev(&dir);
     assert_success(&publish_dev(&dir, "oms/first"));
 
     let index_path = dir.path("store/store-index.json");
@@ -335,8 +384,11 @@ mod run {
         fn oms_next_ignoring_hangup(dir: &TempDir, subcommand: &[&str]) -> Command {
             let home = dir.path("home");
             let workspace = dir.path("workspace");
-            fs::create_dir_all(&home).unwrap();
+            let config_dir = home.join(".config/oms-next");
+            fs::create_dir_all(&config_dir).unwrap();
             fs::create_dir_all(&workspace).unwrap();
+            // These tests must not depend on what the kernel can confine.
+            fs::write(config_dir.join("config.toml"), "shell_sandbox = \"off\"\n").unwrap();
             let mut command = Command::new("sh");
             command
                 .args(["-c", "trap '' HUP; exec \"$0\" \"$@\""])
@@ -373,7 +425,8 @@ mod run {
         }
 
         /// Wait for the shell command, send SIGTERM to `oms-next` and check that both end.
-        fn terminate_during_shell_command(dir: &TempDir, mut child: Child) {
+        /// Returns what `oms-next` wrote to stderr.
+        fn terminate_during_shell_command(dir: &TempDir, mut child: Child) -> String {
             let pid_file = dir.path("workspace/sleep.pid");
             wait_until("the shell command runs", || pid_file.exists());
             let sleep_pid = fs::read_to_string(&pid_file).unwrap().trim().to_owned();
@@ -396,10 +449,11 @@ mod run {
 
             wait_until("oms-next exits", || child.try_wait().unwrap().is_some());
             let output = child.wait_with_output().unwrap();
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             assert_eq!(output.status.code(), Some(1), "{stderr}");
             assert!(stderr.contains("error: interrupted"), "{stderr}");
             wait_until("the shell command is killed", || !is_running(&sleep_pid));
+            stderr
         }
 
         #[test]
@@ -412,7 +466,9 @@ mod run {
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap();
-            terminate_during_shell_command(&dir, child);
+            let stderr = terminate_during_shell_command(&dir, child);
+            // Only a turn that ran to its end reports this. Its outcome is in the session.
+            assert!(stderr.contains("[turn_failed:CANCELLED]"), "{stderr}");
             server.join().unwrap();
         }
 

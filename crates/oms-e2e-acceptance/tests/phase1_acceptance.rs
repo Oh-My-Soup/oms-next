@@ -441,8 +441,13 @@ impl MemorySystem for NoRetrieveMemoryGuard {
             .await
     }
 
-    async fn retain_exchange(&self, record: RetentionRecord) -> Result<(), SdkError> {
-        self.inner.retain_exchange(record).await
+    async fn retain_exchange(
+        &self,
+        record: RetentionRecord,
+        payload: &[u8],
+        scope: &ExecutionContextScope,
+    ) -> Result<(), SdkError> {
+        self.inner.retain_exchange(record, payload, scope).await
     }
 
     async fn delete_scope(&self, scope: &ExecutionContextScope) -> Result<(), SdkError> {
@@ -2544,6 +2549,7 @@ async fn scenario_10_stale_writer_rejected_by_lease_epoch_at_broker_and_sqlite()
             secret_handle: None,
             credential_header: None,
             credential_prefix: None,
+            credential_scope: None,
             redirect_policy: RedirectPolicy::DenyAll,
             timeout_ms: 1000,
             lease_epoch: LeaseEpoch::new(1),

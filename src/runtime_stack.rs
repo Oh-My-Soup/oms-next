@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+mod approval_rules;
 mod memory;
 #[cfg(feature = "middleware-core")]
 mod mode_gate;
@@ -20,15 +21,15 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use oms_contracts::{
-    AuthorizationDomain, BranchId, EngineEvent, EngineId, LeaseEpoch, PolicyEpoch,
-    ResourceHandleId, SessionId,
+    AuthorizationDomain, BranchId, EngineEvent, LeaseEpoch, PolicyEpoch, ResourceHandleId,
+    SessionId,
 };
-use oms_kernel::ApprovalMode;
 use oms_runtime::{
-    ApprovalPolicyConfig, AutoApproveTrustedChannel, ContributionBlobLoader, SessionCoordinator,
+    AutoApproveTrustedChannel, ContributionBlobLoader, SessionCoordinator,
     SessionCoordinatorBuilder, SessionCoordinatorConfig, ToolHost,
     readonly_workspace_authority_layers,
 };
@@ -43,10 +44,11 @@ use oms_store::{HostGrantStore, StoreManager};
 #[cfg(feature = "middleware-core")]
 use self::mode_gate::connect_mode_gate;
 pub(crate) use self::observer::is_wss_url;
-pub use self::observer::resolve_observer_ws_url;
+pub use self::observer::{ObserverLossReport, last_observer_losses, resolve_observer_ws_url};
 use self::{
+    approval_rules::{approval_policy, unknown_denied_tools},
     memory::{CompositeContributionBlobLoader, connect_memory},
-    observer::connect_observer,
+    observer::{ObserverConnection, connect_observer},
 };
 use crate::{
     config::{
@@ -54,8 +56,38 @@ use crate::{
         ToolPackPreset,
     },
     providers::{self, ResolvedProviderSpec, ThinkingDeltaHook},
+    tool_processes::ToolProcesses,
     tools,
 };
+
+/// Longest wait at the end of a session for the memory backend and the observer's server to take
+/// the last records. Memory records that are left over stay in the outbox and are delivered when
+/// the session is resumed.
+pub(crate) const SESSION_FLUSH_LIMIT: Duration = Duration::from_secs(2);
+
+/// What went wrong while a session was closed.
+#[derive(Debug, Default)]
+pub struct ShutdownReport {
+    /// What the observer lost. `None` if it has no server to send events to.
+    pub observer_losses: Option<ObserverLossReport>,
+    /// The steps that failed. All other steps still ran.
+    pub errors: Vec<String>,
+}
+
+impl ShutdownReport {
+    /// Texts for the user, empty if there is nothing to tell.
+    pub fn notices(&self) -> Vec<String> {
+        self.errors
+            .iter()
+            .map(|error| format!("Cleanup warning: {error}"))
+            .chain(
+                self.observer_losses
+                    .as_ref()
+                    .and_then(ObserverLossReport::notice),
+            )
+            .collect()
+    }
+}
 
 /// Explicit session creation vs resumption mode for [`RuntimeLaunchOptions`] (`H21`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,8 +161,8 @@ impl RuntimeLaunchOptions {
 pub struct ActiveRuntimeStack {
     pub coordinator: SessionCoordinator,
     pub tool_host: ToolHost,
-    #[cfg(feature = "observer-observational")]
-    observer_handle: Option<Arc<oms_observer_observational::ObservationalObserver>>,
+    tool_processes: ToolProcesses,
+    observer: ObserverConnection,
     pub provider_spec: ResolvedProviderSpec,
     pub redactor: StreamingLiteralRedactor,
     pub active_tool_ids: Vec<String>,
@@ -145,17 +177,40 @@ pub struct ActiveRuntimeStack {
 }
 
 impl ActiveRuntimeStack {
-    /// Gracefully shut down the trajectory observer worker (`H26`), every confined RPC tool
-    /// handle registered in the coordinator, and all supervised processes in `tool_host` (`L5`).
+    /// The events that the trajectory observer lost so far, or `None` if it has no server to
+    /// send them to.
+    pub fn observer_losses(&self) -> Option<ObserverLossReport> {
+        self.observer
+            .losses(self.session_id, self.coordinator.observer_losses())
+    }
+
+    /// Deliver finished exchanges to the memory backend, then gracefully shut down the
+    /// trajectory observer worker (`H26`), every confined RPC tool handle registered in the
+    /// coordinator, and all supervised processes in `tool_host` (`L5`).
+    ///
+    /// What the observer lost is also saved for `oms-next doctor`.
     ///
     /// Always runs every teardown step even if an earlier step returns an error, collecting all
     /// errors so no child process or background task leaks.
-    pub async fn shutdown_gracefully(&mut self) -> Result<(), String> {
+    pub async fn shutdown_gracefully(&mut self) -> ShutdownReport {
         let mut errors: Vec<String> = Vec::new();
 
-        #[cfg(feature = "observer-observational")]
-        if let Some(observer) = self.observer_handle.take() {
-            observer.shutdown(std::time::Duration::from_secs(2)).await;
+        let (drained, ()) = tokio::join!(
+            tokio::time::timeout(
+                SESSION_FLUSH_LIMIT,
+                self.coordinator.drain_pending_retention(),
+            ),
+            self.observer.shutdown()
+        );
+        if let Ok(Err(err)) = drained {
+            errors.push(format!("memory delivery failed: {err}"));
+        }
+
+        let observer_losses = self.observer_losses();
+        if let Some(report) = &observer_losses {
+            if let Err(err) = report.save(&self.data_dir) {
+                errors.push(err);
+            }
         }
 
         if let Err(err) = self.coordinator.tools().shutdown_confined_tools().await {
@@ -164,11 +219,17 @@ impl ActiveRuntimeStack {
         if let Err(err) = self.tool_host.shutdown_all().await {
             errors.push(format!("tool host shutdown failed: {err}"));
         }
+        if let Err(err) = self.coordinator.journal_late_evidence().await {
+            errors.push(format!("late tool answers were not recorded: {err}"));
+        }
 
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.join("; "))
+        if let Err(err) = self.tool_processes.end_session(self.session_id).await {
+            errors.push(err);
+        }
+
+        ShutdownReport {
+            observer_losses,
+            errors,
         }
     }
 }
@@ -235,7 +296,7 @@ struct OpenStores {
 fn open_stores(opts: &RuntimeLaunchOptions, expose_workspace_root: bool) -> OmsResult<OpenStores> {
     let session_store = SqliteSessionStore::open(opts.data_dir.join("sessions.sqlite"))
         .map_err(|error| format!("failed to open sessions.sqlite: {error}"))?;
-    let grant_store = HostGrantStore::open(opts.data_dir.join("grants.sqlite"))
+    let grant_store = HostGrantStore::open_for_data_dir(&opts.data_dir)
         .map_err(|error| format!("failed to open grants.sqlite: {error}"))?;
     if expose_workspace_root {
         grant_store
@@ -462,11 +523,18 @@ pub async fn build_runtime_stack(
         &auth_domain,
         Arc::clone(&fs_broker),
         &opts.explicit_store_modules,
+        cfg,
+        opts.auto_approve || opts.yolo,
     )
     .await?;
+    assembled
+        .skipped_notices
+        .extend(unknown_denied_tools(cfg, &assembled.active_tool_ids));
 
     // 7. Build SessionCoordinatorConfig with approval policy.
-    let engine_id = EngineId::new(u64::from(std::process::id()).max(1));
+    let engine_id = session_store
+        .allocate_engine_id()
+        .map_err(|error| format!("failed allocating an engine ID: {error}"))?;
     let mut coord_cfg = SessionCoordinatorConfig::new(
         engine_id,
         session_id,
@@ -476,14 +544,8 @@ pub async fn build_runtime_stack(
     coord_cfg.context_scope = context_scope;
     coord_cfg.authorization_domain = auth_domain;
     coord_cfg.system_instructions = system_instructions;
-    coord_cfg.approval_policy = ApprovalPolicyConfig {
-        mode: if opts.yolo {
-            ApprovalMode::Yolo
-        } else {
-            ApprovalMode::Default
-        },
-        ..ApprovalPolicyConfig::default()
-    };
+    coord_cfg.native_correlation_policy = built_provider.spec.kind.native_correlation_policy();
+    coord_cfg.approval_policy = approval_policy(cfg, &opts.workspace, opts.yolo);
 
     let effective_approval: Arc<dyn TrustedApprovalChannel> = if opts.auto_approve {
         Arc::new(AutoApproveTrustedChannel)
@@ -506,6 +568,7 @@ pub async fn build_runtime_stack(
 
     let mut builder =
         SessionCoordinator::builder(coord_cfg, session_store.clone(), built_provider.provider)
+            .with_provider_capabilities(built_provider.capabilities)
             .with_epochs(epochs)
             .with_authority_layers(authority_layers)
             .with_tools(assembled.registry)
@@ -565,15 +628,15 @@ pub async fn build_runtime_stack(
     let coordinator = match started {
         Ok(coordinator) => coordinator,
         Err(message) => {
-            #[cfg(feature = "observer-observational")]
-            if let Some(handle) = observer.handle {
-                handle.shutdown(std::time::Duration::from_secs(2)).await;
-            }
+            observer.connection.shutdown().await;
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort cleanup; the session error below is the one to report"
             )]
-            let _ = assembled.host.shutdown_all().await;
+            let _ = tokio::join!(
+                assembled.host.shutdown_all(),
+                assembled.processes.end_session(session_id)
+            );
             return Err(message);
         }
     };
@@ -581,8 +644,8 @@ pub async fn build_runtime_stack(
     Ok(ActiveRuntimeStack {
         coordinator,
         tool_host: assembled.host,
-        #[cfg(feature = "observer-observational")]
-        observer_handle: observer.handle,
+        tool_processes: assembled.processes,
+        observer: observer.connection,
         provider_spec: built_provider.spec,
         redactor: built_provider.redactor,
         active_tool_ids: assembled.active_tool_ids,
@@ -616,13 +679,15 @@ mod tests {
     }
 
     #[cfg(all(feature = "observer-observational", feature = "provider-ollama"))]
-    #[tokio::test]
-    async fn wss_observer_address_leaves_the_observer_off_with_a_notice() {
-        let dir = std::env::temp_dir().join(format!("oms-next-wss-{}", std::process::id()));
+    fn observed_session(
+        name: &str,
+        observer_ws_url: &str,
+    ) -> (PathBuf, OmsNextConfig, RuntimeLaunchOptions) {
+        let dir = std::env::temp_dir().join(format!("oms-next-{name}-{}", std::process::id()));
         let workspace = dir.join("workspace");
         fs::create_dir_all(&workspace).unwrap();
         let cfg = OmsNextConfig {
-            observer_ws_url: Some("wss://127.0.0.1:1".to_owned()),
+            observer_ws_url: Some(observer_ws_url.to_owned()),
             ..OmsNextConfig::default()
         };
         let opts = RuntimeLaunchOptions {
@@ -646,14 +711,41 @@ mod tests {
             explicit_store_modules: Vec::new(),
             oms_agent_dir: None,
         };
+        (dir, cfg, opts)
+    }
 
+    #[cfg(all(feature = "observer-observational", feature = "provider-ollama"))]
+    #[tokio::test]
+    async fn observer_losses_are_reported_if_another_step_fails() {
+        let (dir, cfg, opts) = observed_session("shutdown", "ws://127.0.0.1:1");
+        let mut stack =
+            build_runtime_stack(&cfg, &opts, Arc::new(AutoApproveTrustedChannel), None, None)
+                .await
+                .unwrap();
+        stack.coordinator.run_turn("hello").await.unwrap_err();
+        // The report cannot be saved below a file.
+        let file = dir.join("file");
+        fs::write(&file, "").unwrap();
+        stack.data_dir = file.join("data");
+
+        let notices = stack.shutdown_gracefully().await.notices();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(notices[0].contains("failed saving"), "{notices:?}");
+        assert!(notices[1].contains("not acknowledged"), "{notices:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(all(feature = "observer-observational", feature = "provider-ollama"))]
+    #[tokio::test]
+    async fn wss_observer_address_leaves_the_observer_off_with_a_notice() {
+        let (dir, cfg, opts) = observed_session("wss", "wss://127.0.0.1:1");
         let mut stack =
             build_runtime_stack(&cfg, &opts, Arc::new(AutoApproveTrustedChannel), None, None)
                 .await
                 .unwrap();
 
         assert_eq!(stack.observer_label, "off (wss:// not supported)");
-        assert!(stack.observer_handle.is_none());
+        assert!(stack.observer_losses().is_none());
         assert!(
             stack
                 .skipped_notices
@@ -662,7 +754,7 @@ mod tests {
             "{:?}",
             stack.skipped_notices
         );
-        stack.shutdown_gracefully().await.unwrap();
+        assert_eq!(stack.shutdown_gracefully().await.errors, [] as [String; 0]);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

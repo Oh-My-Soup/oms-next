@@ -1,5 +1,6 @@
 //! The provider kinds that `oms-next` knows: names, features, defaults and environment hints.
 
+use oms_kernel::NativeCorrelationPolicy;
 use serde::{Deserialize, Serialize};
 
 use super::ResolvedProviderSpec;
@@ -118,6 +119,22 @@ impl ProviderKind {
         }
     }
 
+    /// Whether the runtime must refuse tool calls without a unique ID from this provider.
+    ///
+    /// Google, Vertex and Ollama may leave the ID out. They match results by position and name,
+    /// and refuse empty and duplicate IDs themselves.
+    pub const fn native_correlation_policy(self) -> NativeCorrelationPolicy {
+        match self {
+            Self::Google | Self::Vertex | Self::Ollama => NativeCorrelationPolicy::ProviderHandled,
+            Self::OpenAi
+            | Self::Anthropic
+            | Self::Bedrock
+            | Self::Azure
+            | Self::OpenRouter
+            | Self::Xai => NativeCorrelationPolicy::RequireUniqueNonEmpty,
+        }
+    }
+
     /// Environment variable / catalog hints surfaced in diagnostics and error messages.
     pub const fn env_var_hints(self) -> &'static [&'static str] {
         match self {
@@ -216,6 +233,24 @@ pub fn spec_supports_thinking_effort(spec: &ResolvedProviderSpec) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_providers_without_reliable_ids_handle_correlation() {
+        let handled: Vec<_> = ProviderKind::ALL
+            .into_iter()
+            .filter(|kind| {
+                kind.native_correlation_policy() == NativeCorrelationPolicy::ProviderHandled
+            })
+            .collect();
+        assert_eq!(
+            handled,
+            [
+                ProviderKind::Google,
+                ProviderKind::Ollama,
+                ProviderKind::Vertex
+            ]
+        );
+    }
 
     #[test]
     fn provider_kind_parse_accepts_all_aliases() {

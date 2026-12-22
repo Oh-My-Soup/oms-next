@@ -309,7 +309,7 @@ fn cli_doctor_init_module_toggle_providers_tools_and_memory_json_roundtrip() {
         String::from_utf8_lossy(&doc_out.stderr)
     );
     let doc_json: Value = serde_json::from_slice(&doc_out.stdout).expect("doctor json");
-    assert_eq!(doc_json["verus"]["total_proofs"], 1315);
+    assert_eq!(doc_json["verus"]["total_proofs"], 1329);
     assert_eq!(
         doc_json["paths"]["config_path"].as_str(),
         cfg_path.to_str(),

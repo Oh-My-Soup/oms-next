@@ -1,7 +1,7 @@
 //! Waits for the signals that end a session.
 //!
 //! Shell commands run in their own process group, so terminal signals do not reach them. The
-//! commands `tui`, `run` and `acp` stop on these signals and drop the turn, which kills them.
+//! commands `tui`, `run` and `acp` cancel the turn on these signals, which ends its commands.
 
 use std::{fs, future::pending};
 

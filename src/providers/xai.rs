@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use oms_contracts::{RedirectPolicy, SecretHandleId, SessionId};
 use oms_provider_xai::{
-    XAI_DEFAULT_BASE_URL, XAI_EU_WEST_1_BASE_URL, XAI_US_EAST_1_BASE_URL, XaiApiDialect, XaiConfig,
-    XaiProvider, XaiReasoningEffort, XaiRegion,
+    PROVIDER_MODULE_ID, XAI_DEFAULT_BASE_URL, XAI_EU_WEST_1_BASE_URL, XAI_US_EAST_1_BASE_URL,
+    XaiApiDialect, XaiConfig, XaiProvider, XaiReasoningEffort, XaiRegion,
 };
 use oms_runtime::SqliteContributionResolver;
 use oms_sdk::HttpCredentialBroker;
@@ -16,9 +16,10 @@ use url::Url;
 use super::{
     BuiltProvider, ResolvedProviderSpec, ThinkingDeltaHook,
     credentials::{
-        build_account_affinity, build_http_broker, build_redactor_for_secrets, require_first_env,
-        wrap_redacted_thinking_hook,
+        HttpSecret, build_http_broker, build_key_affinity, build_redactor_for_secrets,
+        provider_capabilities, require_first_env, wrap_redacted_thinking_hook,
     },
+    replay::session_replay_store,
 };
 use crate::config::OmsResult;
 
@@ -47,7 +48,7 @@ pub(super) fn build_xai_provider(
     let redactor = build_redactor_for_secrets(&[("xai_api_key", &api_key)])?;
     let secret_handle = SecretHandleId::new("xai-api-key")
         .map_err(|error| format!("invalid secret handle: {error}"))?;
-    let affinity = build_account_affinity("oms-next-xai")?;
+    let affinity = build_key_affinity("oms-next-xai", &api_key)?;
 
     let trimmed_ep = spec.endpoint_url.trim().trim_end_matches('/');
     let dialect = if trimmed_ep.ends_with("/responses") {
@@ -63,7 +64,7 @@ pub(super) fn build_xai_provider(
     let mut cfg = XaiConfig::new(
         xai_region_for_base_url(base_candidate),
         spec.model_id.clone(),
-        affinity,
+        affinity.clone(),
         secret_handle.clone(),
     )
     .with_dialect(dialect)
@@ -91,15 +92,24 @@ pub(super) fn build_xai_provider(
     } else {
         Vec::new()
     };
+    let capabilities = provider_capabilities(&resolved_url, Some(&secret_handle))?;
     let broker: Arc<dyn HttpCredentialBroker> = build_http_broker(
         epochs.clone(),
         &redactor,
-        Some((secret_handle, api_key, &resolved_url, allowed_paths)),
+        Some(HttpSecret {
+            handle: secret_handle,
+            value: api_key,
+            target_url: &resolved_url,
+            allowed_paths,
+            provider: PROVIDER_MODULE_ID,
+            account: affinity,
+        }),
     )? as _;
 
     let mut provider = XaiProvider::new(cfg, broker)
         .map_err(|error| format!("failed to construct XaiProvider: {error}"))?
         .with_epoch_provider(Arc::new(epochs))
+        .with_replay_store(session_replay_store(&store, session_id, &redactor))
         .with_contribution_resolver(Arc::new(SqliteContributionResolver::new(
             store,
             session_id,
@@ -114,6 +124,7 @@ pub(super) fn build_xai_provider(
         spec: spec.clone(),
         provider: Arc::new(provider),
         redactor,
+        capabilities,
     })
 }
 

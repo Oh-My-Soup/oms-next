@@ -99,8 +99,13 @@ impl MemorySystem for NoRetrieveMemoryGuard {
             .await
     }
 
-    async fn retain_exchange(&self, record: RetentionRecord) -> Result<(), SdkError> {
-        self.inner.retain_exchange(record).await
+    async fn retain_exchange(
+        &self,
+        record: RetentionRecord,
+        payload: &[u8],
+        scope: &ExecutionContextScope,
+    ) -> Result<(), SdkError> {
+        self.inner.retain_exchange(record, payload, scope).await
     }
 
     async fn delete_scope(&self, scope: &ExecutionContextScope) -> Result<(), SdkError> {
@@ -396,6 +401,7 @@ async fn scenario_11_12_15_e2e_openai_provider_memory_continuation_and_redactor(
         );
 
         // Verify retention outbox was delivered idempotently to `LocalMemorySystem`!
+        coord.drain_pending_retention().await.unwrap();
         let retained = memory.retained_records(session_id).unwrap();
         assert_ne!(retained, [] as [RetentionRecord; 0]);
 
@@ -431,7 +437,7 @@ async fn scenario_11_12_15_e2e_openai_provider_memory_continuation_and_redactor(
                 "expired continuation MUST drop previous_response_id and fall back to full history"
             );
             let input_items = reqs[2].body_json["input"].as_array().unwrap();
-            // Must contain developer memory + user1 + function_call + function_call_output + assistant1 + user2
+            // Must contain user memory + user1 + function_call + function_call_output + assistant1 + user2
             // with ZERO duplicate function_calls!
             let fc_count = input_items
                 .iter()

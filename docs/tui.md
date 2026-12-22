@@ -20,7 +20,7 @@ Type `/` to open the command list.
 | `/beads` | Show a task summary and the next ready tasks. Requires the `board` module |
 | `/board` | Show the status of the shared board. Requires the `board` module |
 | `/doctor` | Show modules, provider, tools and session details |
-| `/status`, `/session` | Show the session, model, mode, memory and goal |
+| `/status`, `/session` | Show the session, model, mode, memory, observer and goal |
 | `/theme [name]` | Change the theme |
 | `/shape [name]` | Change the composer shape |
 | `/expand` | Show or hide full tool output and reasoning |
@@ -41,7 +41,10 @@ Effort levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`.
 | `Shift+Tab` | Next effort level |
 | `Ctrl+O` | Show or hide full tool output and reasoning |
 | `Page Up`, `Page Down` | Scroll the transcript |
+| `Esc` | Cancel the active turn, when the draft is empty |
 | `Ctrl+C`, `Ctrl+Q` | Cancel the active turn and exit |
+
+While `Esc` can cancel the turn, the progress row shows `esc to cancel`. The session stays open and keeps what the turn has recorded. Queued prompts still run.
 
 `Shift+Enter` only works in terminals that report it separately from `Enter`.
 

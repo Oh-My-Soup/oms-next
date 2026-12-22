@@ -865,7 +865,7 @@ sys.exit(rc)
 
 #[test]
 fn phase4_scenario_03_all_seven_verus_kernels_compose_in_one_workspace() {
-    // 1. `oms-kernel` (585 proofs): 6-layer capability meet + fenced session arena CAS
+    // 1. `oms-kernel` (599 proofs): 6-layer capability meet + fenced session arena CAS
     let full = CapabilitySet::unbounded();
     let ws_res = ResourceScope::Single(1);
     let read_only = CapabilitySet {

@@ -41,8 +41,10 @@ pub(super) async fn handle_runtime_command(
     let arg = parts.next().map_or("", str::trim);
 
     match cmd.as_str() {
-        "/model" => handle_model_command(state, arg, shutdown_rx).await,
-        "/provider" | "/providers" => handle_provider_command(state, arg, shutdown_rx).await,
+        "/model" => Box::pin(handle_model_command(state, arg, shutdown_rx)).await,
+        "/provider" | "/providers" => {
+            Box::pin(handle_provider_command(state, arg, shutdown_rx)).await
+        }
         "/tools" => {
             handle_tools_command(state).await;
             false
@@ -651,10 +653,11 @@ async fn handle_compact_command(state: &mut TuiWorkerState) {
     }
 }
 
-/// `H32`: Execute a read-only, non-persisted `/btw <question>` side query via
+/// `H32`: Execute a read-only `/btw <question>` side query via
 /// `SessionCoordinator::run_side_question` without touching transcript, continuation, or retention.
+/// The journal records that a request was sent.
 async fn handle_btw_command(
-    state: &TuiWorkerState,
+    state: &mut TuiWorkerState,
     arg: &str,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> bool {
@@ -669,7 +672,7 @@ async fn handle_btw_command(
         return false;
     }
 
-    let Some(live) = state.active.as_ref() else {
+    let Some(live) = state.active.as_mut() else {
         send_notice(
             &state.update_tx,
             NoticeLevel::Warning,

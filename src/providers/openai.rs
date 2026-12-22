@@ -7,20 +7,21 @@ use oms_model_catalog::{default_oms_agent_dir, load_live_model_from_agent_dir};
 use oms_provider_openai::{
     AnyOpenAiProvider, ChatCompletionsCompat, OpenAiApiKind, OpenAiChatCompletionsConfig,
     OpenAiChatCompletionsProvider, OpenAiResponsesConfig, OpenAiResponsesProvider,
-    resolve_chat_completions_endpoint, resolve_responses_endpoint,
+    PROVIDER_MODULE_ID, resolve_chat_completions_endpoint, resolve_responses_endpoint,
 };
 use oms_runtime::SqliteContributionResolver;
 use oms_sdk::{ContributionResolver, EpochProvider, HttpCredentialBroker};
-use oms_security_runtime::{BrokerSecretEntry, LiveEpochFence, canonical_origin};
+use oms_security_runtime::LiveEpochFence;
 use oms_storage_sqlite::SqliteSessionStore;
 use url::Url;
 
 use super::{
     BuiltProvider, ResolvedProviderSpec, ThinkingDeltaHook,
     credentials::{
-        build_account_affinity, build_http_broker, build_redactor_for_secrets, require_first_env,
-        wrap_redacted_thinking_hook,
+        HttpSecret, build_http_broker, build_key_affinity, build_redactor_for_secrets,
+        provider_capabilities, require_first_env, wrap_redacted_thinking_hook,
     },
+    replay::session_replay_store,
 };
 use crate::config::OmsResult;
 
@@ -40,55 +41,30 @@ pub(super) fn build_openai_provider(
             .map(Path::to_path_buf)
             .or_else(default_oms_agent_dir)
             .ok_or_else(|| "cannot resolve `~/.oms/agent` catalog directory".to_owned())?;
-        let full_selector = format!(
-            "{}/{}:{}",
-            spec.provider_id, spec.model_id, spec.thinking_effort
-        );
-        let mut loaded = load_live_model_from_agent_dir(
-            &dir,
-            Some(full_selector.as_str()),
-            Some(epochs.clone()),
-        )
-        .or_else(|_| {
-            load_live_model_from_agent_dir(&dir, Some(spec.model_id.as_str()), Some(epochs.clone()))
-        })
-        .or_else(|_| load_live_model_from_agent_dir(&dir, None, Some(epochs)))
-        .map_err(|error| {
-            format!("failed to load brokered live model from `~/.oms/agent`: {error}")
-        })?;
+        // The effort is set below. Here an effort that the catalog does not know would fail.
+        let selector = format!("{}/{}", spec.provider_id, spec.model_id);
+        let mut loaded = load_live_model_from_agent_dir(&dir, Some(&selector), Some(epochs))
+            .map_err(|error| {
+                format!("failed to load brokered live model from `~/.oms/agent`: {error}")
+            })?;
+        // Another provider's key must not go to the endpoint of this one.
+        if loaded.profile.provider_id != spec.provider_id
+            || loaded.profile.model_id != spec.model_id
+        {
+            return Err(format!(
+                "the catalog in `~/.oms/agent` maps `{selector}` to `{}/{}`; select that model instead",
+                loaded.profile.provider_id, loaded.profile.model_id
+            ));
+        }
 
         let desired_url = match loaded.profile.api_kind {
             OpenAiApiKind::ChatCompletions => resolve_chat_completions_endpoint(&spec.endpoint_url),
             OpenAiApiKind::Responses => resolve_responses_endpoint(&spec.endpoint_url),
         };
         if !desired_url.is_empty() && desired_url != loaded.profile.endpoint_url {
-            let parsed = Url::parse(&desired_url).map_err(|error| {
-                format!("invalid catalog endpoint override `{desired_url}`: {error}")
-            })?;
-            let origin = canonical_origin(&parsed)
-                .map_err(|error| format!("invalid catalog endpoint origin: {error}"))?;
-            let allowed_paths = if parsed.path().starts_with('/') && !parsed.path().is_empty() {
-                vec![parsed.path().to_owned()]
-            } else {
-                Vec::new()
-            };
-            let secret_str = String::from_utf8(loaded.protected_secret.literal.clone())
-                .map_err(|_| "brokered catalog API key is not valid UTF-8".to_owned())?;
             loaded
-                .http_broker
-                .register_secret(
-                    BrokerSecretEntry::new(
-                        loaded.profile.secret_handle.clone(),
-                        secret_str,
-                        vec![origin],
-                        allowed_paths,
-                    )
-                    .map_err(|error| {
-                        format!("failed to re-register brokered catalog secret: {error}")
-                    })?,
-                )
-                .map_err(|error| format!("failed to update catalog HTTP broker: {error}"))?;
-            loaded.profile.endpoint_url = desired_url;
+                .retarget_endpoint(&desired_url)
+                .map_err(|error| format!("failed to use endpoint `{desired_url}`: {error}"))?;
         }
 
         // Propagate any runtime/CLI thinking_effort override into the catalog profile (`H31`).
@@ -98,8 +74,13 @@ pub(super) fn build_openai_provider(
                 .clone_into(&mut loaded.profile.thinking_effort);
         }
 
+        let capabilities = provider_capabilities(
+            &loaded.profile.endpoint_url,
+            Some(&loaded.profile.secret_handle),
+        )?;
         let broker: Arc<dyn HttpCredentialBroker> = Arc::clone(&loaded.http_broker) as _;
         let redactor = loaded.redactor.clone();
+        let replay_store = session_replay_store(&store, session_id, &redactor);
         let contributions: Arc<dyn ContributionResolver> = Arc::new(
             SqliteContributionResolver::new(store, session_id, Some(redactor.clone())),
         );
@@ -122,6 +103,7 @@ pub(super) fn build_openai_provider(
                         format!("failed to construct OpenAiChatCompletionsProvider: {error}")
                     })?
                     .with_epoch_provider(epoch_provider)
+                    .with_replay_store(replay_store)
                     .with_contribution_resolver(contributions);
                 if let Some(cb) = wrap_redacted_thinking_hook(thinking_hook, redactor.clone()) {
                     provider = provider.with_thinking_callback(cb);
@@ -139,6 +121,7 @@ pub(super) fn build_openai_provider(
                         format!("failed to construct OpenAiResponsesProvider: {error}")
                     })?
                     .with_epoch_provider(epoch_provider)
+                    .with_replay_store(replay_store)
                     .with_contribution_resolver(contributions);
                 AnyOpenAiProvider::Responses(provider)
             }
@@ -148,12 +131,14 @@ pub(super) fn build_openai_provider(
             spec: spec.clone(),
             provider: any_provider.into_arc_provider(),
             redactor,
+            capabilities,
         });
     }
 
     // Direct `OPENAI_API_KEY` mode (Responses API or Chat Completions when endpoint ends with `/chat/completions`).
     let (_, api_key) = require_first_env(&["OPENAI_API_KEY"], "openai")?;
     let redactor = build_redactor_for_secrets(&[("openai_api_key", &api_key)])?;
+    let replay_store = session_replay_store(&store, session_id, &redactor);
     let contributions: Arc<dyn ContributionResolver> = Arc::new(SqliteContributionResolver::new(
         store,
         session_id,
@@ -178,17 +163,20 @@ pub(super) fn build_openai_provider(
     } else {
         Vec::new()
     };
+    let affinity = build_key_affinity("oms-next-openai", &api_key)?;
+    let capabilities = provider_capabilities(&resolved_endpoint, Some(&secret_handle))?;
     let broker: Arc<dyn HttpCredentialBroker> = build_http_broker(
         epochs,
         &redactor,
-        Some((
-            secret_handle.clone(),
-            api_key,
-            &resolved_endpoint,
+        Some(HttpSecret {
+            handle: secret_handle.clone(),
+            value: api_key,
+            target_url: &resolved_endpoint,
             allowed_paths,
-        )),
+            provider: PROVIDER_MODULE_ID,
+            account: affinity.clone(),
+        }),
     )? as _;
-    let affinity = build_account_affinity("oms-next-openai")?;
 
     let any_provider = if use_chat {
         let mut cfg = OpenAiChatCompletionsConfig::new(
@@ -210,6 +198,7 @@ pub(super) fn build_openai_provider(
         let mut provider = OpenAiChatCompletionsProvider::new(cfg, broker)
             .map_err(|error| format!("failed to construct OpenAiChatCompletionsProvider: {error}"))?
             .with_epoch_provider(epoch_provider)
+            .with_replay_store(replay_store)
             .with_contribution_resolver(contributions);
         if let Some(cb) = wrap_redacted_thinking_hook(thinking_hook, redactor.clone()) {
             provider = provider.with_thinking_callback(cb);
@@ -235,6 +224,7 @@ pub(super) fn build_openai_provider(
         let provider = OpenAiResponsesProvider::new(cfg, broker)
             .map_err(|error| format!("failed to construct OpenAiResponsesProvider: {error}"))?
             .with_epoch_provider(epoch_provider)
+            .with_replay_store(replay_store)
             .with_contribution_resolver(contributions);
         AnyOpenAiProvider::Responses(provider)
     };
@@ -243,5 +233,6 @@ pub(super) fn build_openai_provider(
         spec: spec.clone(),
         provider: any_provider.into_arc_provider(),
         redactor,
+        capabilities,
     })
 }

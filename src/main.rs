@@ -23,7 +23,7 @@ use oms_next::{
     },
     doctor::run_doctor,
     init_wizard::run_init_wizard_with_path,
-    memory_command::run_memory_cmd,
+    memory_command::{run_memory_cmd, run_memory_forget},
     module_selection::{
         apply_module_selection, run_module_disable_with_path, run_module_enable_with_path,
         run_module_list,
@@ -32,11 +32,11 @@ use oms_next::{
         run_build_profile, run_daemon_ping, run_daemon_serve, run_profile_show,
         run_session_export_v4, run_session_import_v3, run_session_import_v4, run_session_list,
         run_session_move, run_session_recover_move, run_single_turn, run_store_grant,
-        run_store_init_dev, run_store_install, run_store_publish_dev, run_store_verify,
+        run_store_init_dev, run_store_install, run_store_publish_dev, run_store_revoke,
+        run_store_verify,
     },
     provider_listing::{run_bedrock_models_cmd, run_providers_cmd},
     runtime_stack::RuntimeLaunchOptions,
-    termination::interrupted,
     tool_listing::run_tools_cmd,
 };
 
@@ -51,6 +51,10 @@ const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn default_workspace() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn data_dir_or_default(explicit: Option<PathBuf>) -> OmsResult<PathBuf> {
+    explicit.map_or_else(default_data_dir, Ok)
 }
 
 fn default_actor(explicit: Option<String>) -> String {
@@ -147,7 +151,7 @@ fn build_launch_options_from_tui(args: &TuiArgs) -> OmsResult<RuntimeLaunchOptio
     let explicit_data_dir = args.data_dir.is_some();
     Ok(RuntimeLaunchOptions {
         workspace: args.workspace.clone().unwrap_or_else(default_workspace),
-        data_dir: args.data_dir.clone().unwrap_or_else(default_data_dir),
+        data_dir: data_dir_or_default(args.data_dir.clone())?,
         explicit_data_dir,
         session_id: args.session_id,
         branch_id: None,
@@ -175,7 +179,7 @@ fn build_launch_options_from_run(args: &RunArgs) -> OmsResult<RuntimeLaunchOptio
     let explicit_data_dir = args.data_dir.is_some();
     Ok(RuntimeLaunchOptions {
         workspace: args.workspace.clone().unwrap_or_else(default_workspace),
-        data_dir: args.data_dir.clone().unwrap_or_else(default_data_dir),
+        data_dir: data_dir_or_default(args.data_dir.clone())?,
         explicit_data_dir,
         session_id: args.session_id,
         branch_id: None,
@@ -201,7 +205,7 @@ fn build_launch_options_from_acp(args: &AcpArgs) -> OmsResult<RuntimeLaunchOptio
     let explicit_data_dir = args.data_dir.is_some();
     Ok(RuntimeLaunchOptions {
         workspace: args.workspace.clone().unwrap_or_else(default_workspace),
-        data_dir: args.data_dir.clone().unwrap_or_else(default_data_dir),
+        data_dir: data_dir_or_default(args.data_dir.clone())?,
         explicit_data_dir,
         session_id: None,
         branch_id: None,
@@ -310,7 +314,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
         },
         Some(Commands::Doctor(args)) => {
             let workspace = args.workspace.unwrap_or_else(default_workspace);
-            let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+            let data_dir = data_dir_or_default(args.data_dir)?;
             run_doctor(
                 &cfg,
                 config_override.as_deref(),
@@ -321,12 +325,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
         }
         Some(Commands::Run(args)) => {
             let opts = build_launch_options_from_run(&args)?;
-            // Dropping the turn kills the shell commands that it runs.
-            tokio::select! {
-                biased;
-                message = interrupted() => Err(message),
-                result = run_single_turn(&cfg, opts, &args.prompt, json_out) => result,
-            }
+            Box::pin(run_single_turn(&cfg, opts, &args.prompt, json_out)).await
         }
         Some(Commands::Providers) => run_providers_cmd(&cfg, json_out),
         Some(Commands::Bedrock { command }) => match command {
@@ -343,7 +342,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 scope,
             } => {
                 let explicit_data_dir = data_dir.is_some();
-                let dir = data_dir.unwrap_or_else(default_data_dir);
+                let dir = data_dir_or_default(data_dir)?;
                 let choice = parse_optional_memory(backend.as_deref())?.unwrap_or(cfg.memory);
                 let resolved_scope =
                     resolve_memory_scope(workspace, &dir, explicit_data_dir, scope.as_deref())?;
@@ -358,11 +357,23 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 scope,
             } => {
                 let explicit_data_dir = data_dir.is_some();
-                let dir = data_dir.unwrap_or_else(default_data_dir);
+                let dir = data_dir_or_default(data_dir)?;
                 let choice = parse_optional_memory(backend.as_deref())?.unwrap_or(cfg.memory);
                 let resolved_scope =
                     resolve_memory_scope(workspace, &dir, explicit_data_dir, scope.as_deref())?;
                 run_memory_cmd(&dir, choice, &resolved_scope, Some(&query), limit, json_out)
+            }
+            MemoryCommands::Forget {
+                workspace,
+                data_dir,
+                scope,
+                yes,
+            } => {
+                let explicit_data_dir = data_dir.is_some();
+                let dir = data_dir_or_default(data_dir)?;
+                let resolved_scope =
+                    resolve_memory_scope(workspace, &dir, explicit_data_dir, scope.as_deref())?;
+                run_memory_forget(&dir, &resolved_scope, yes, json_out).await
             }
         },
         Some(Commands::Beads(args)) => {
@@ -422,7 +433,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 version,
                 context,
             } => {
-                let dir = data_dir.unwrap_or_else(default_data_dir);
+                let dir = data_dir_or_default(data_dir)?;
                 run_store_grant(
                     &dir,
                     store_root.as_deref(),
@@ -438,6 +449,14 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 )
                 .await
             }
+            StoreCommands::Revoke {
+                data_dir,
+                module,
+                context,
+            } => {
+                let dir = data_dir_or_default(data_dir)?;
+                run_store_revoke(&dir, &module, &context, json_out)
+            }
             StoreCommands::Install {
                 module_id,
                 data_dir,
@@ -448,7 +467,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 context,
                 allow_ungranted,
             } => {
-                let dir = data_dir.unwrap_or_else(default_data_dir);
+                let dir = data_dir_or_default(data_dir)?;
                 run_store_install(
                     &module_id,
                     &dir,
@@ -467,11 +486,11 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 data_dir,
                 context,
             } => {
-                let dir = data_dir.unwrap_or_else(default_data_dir);
+                let dir = data_dir_or_default(data_dir)?;
                 run_store_verify(&module_id, &dir, &context, json_out)
             }
             StoreCommands::Profile { data_dir, context } => {
-                let dir = data_dir.unwrap_or_else(default_data_dir);
+                let dir = data_dir_or_default(data_dir)?;
                 run_profile_show(&dir, &context, json_out)
             }
         },
@@ -481,7 +500,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 limit,
                 offset,
             } => {
-                let dir = data_dir.unwrap_or_else(default_data_dir);
+                let dir = data_dir_or_default(data_dir)?;
                 run_session_list(&dir, limit, offset, json_out).await
             }
             SessionCommands::ImportV3 {
@@ -489,7 +508,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 jsonl,
                 session_id,
             } => {
-                let dir = data_dir.unwrap_or_else(default_data_dir);
+                let dir = data_dir_or_default(data_dir)?;
                 run_session_import_v3(&dir, &jsonl, session_id, json_out)
             }
             SessionCommands::ExportV4 {
@@ -497,11 +516,11 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 session_id,
                 out,
             } => {
-                let dir = data_dir.unwrap_or_else(default_data_dir);
+                let dir = data_dir_or_default(data_dir)?;
                 run_session_export_v4(&dir, session_id, out.as_deref(), json_out)
             }
             SessionCommands::ImportV4 { data_dir, jsonl } => {
-                let dir = data_dir.unwrap_or_else(default_data_dir);
+                let dir = data_dir_or_default(data_dir)?;
                 run_session_import_v4(&dir, &jsonl, json_out)
             }
             SessionCommands::Move {
@@ -634,14 +653,14 @@ async fn dispatch_tui(
     #[cfg(feature = "frontend-tui")]
     {
         let opts = build_launch_options_from_tui(&args)?;
-        oms_next::tui::run_interactive_tui(
+        Box::pin(oms_next::tui::run_interactive_tui(
             cfg,
             config_path,
             opts,
             args.offline,
             args.theme,
             args.shape,
-        )
+        ))
         .await
     }
 

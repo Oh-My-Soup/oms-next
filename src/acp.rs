@@ -4,7 +4,7 @@
 //! Serves newline-delimited JSON-RPC 2.0 frames strictly over stdin/stdout (never writing
 //! logs or diagnostics to stdout), managing live durable [`ActiveRuntimeStack`] sessions
 //! with canonical session-key tracking, lock-free metadata queries (`load_session` / `cancel`),
-//! Verus-verified `oms_kernel::SteeringQueue` ownership with zero-loss FIFO restoration,
+//! Verus-verified `oms_kernel::SteeringQueue` ownership with FIFO restoration,
 //! true SQLite WAL `fork_session`, cooperative `CancelSignal` cancellation, run-scoped
 //! redacted `session/update` event streaming, and graceful observer + confined tool teardown.
 
@@ -37,7 +37,10 @@ use oms_runtime::{
 };
 use oms_sdk::{SdkError, SessionStore, TrustedApprovalChannel};
 use oms_storage_sqlite::SqliteSessionStore;
-use tokio::sync::{Mutex, broadcast, mpsc, watch};
+use tokio::{
+    sync::{Mutex, broadcast, mpsc, watch},
+    task::JoinSet,
+};
 
 use self::{steering::AcpSteeringState, turn::run_prompt};
 use crate::{
@@ -45,14 +48,16 @@ use crate::{
     ops::print_notices,
     providers::{ProviderKind, parse_model_target_for_provider},
     runtime_stack::{
-        ActiveRuntimeStack, RuntimeLaunchOptions, allocate_next_session_id, build_runtime_stack,
+        ActiveRuntimeStack, RuntimeLaunchOptions, SESSION_FLUSH_LIMIT, allocate_next_session_id,
+        build_runtime_stack, scrub_with_redactor,
     },
     termination::interrupted,
 };
 
-const SESSION_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(2);
-/// Longest wait for cancelled turns and session teardown after a signal.
-const INTERRUPT_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+/// Longest wait for the cancelled turn of a session to end.
+const TURN_END_LIMIT: Duration = Duration::from_secs(2);
+/// Longest wait for the tools of a session to stop after a signal.
+const TOOLS_END_LIMIT: Duration = Duration::from_secs(1);
 
 /// Lock-free / non-blocking session metadata stored OUTSIDE the `ActiveRuntimeStack` execution
 /// mutex (`H19`, `H20`, `H23`, `H24`) so `load_session`, `steer`, and `cancel` never block behind
@@ -154,31 +159,20 @@ impl LiveAcpBackend {
             std::mem::take(&mut *guard).into_values().collect()
         };
 
-        for session in drained {
-            {
-                let slot = session
-                    .meta
-                    .cancel_slot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(tx) = slot.as_ref() {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "a closed receiver means the turn already finished"
-                    )]
-                    let _ = tx.send(true);
-                }
-            }
-            if let Ok(mut stack) =
-                tokio::time::timeout(SESSION_TEARDOWN_TIMEOUT, session.stack.lock()).await
-            {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort teardown at EOF; the remaining sessions must still be torn down"
-                )]
-                let _ = stack.shutdown_gracefully().await;
+        // Every turn gets its signal at once, so none waits for another session to close.
+        for session in &drained {
+            let slot = session
+                .meta
+                .cancel_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(tx) = slot.as_ref() {
+                tx.send_replace(true);
             }
         }
+        let mut closing: JoinSet<()> = drained.into_iter().map(close_session).collect();
+        // A panic in one session must not keep the others from being closed.
+        while closing.join_next().await.is_some() {}
     }
 
     async fn build_live_session(
@@ -575,8 +569,25 @@ pub async fn run_acp_stdio_server(cfg: OmsNextConfig, opts: RuntimeLaunchOptions
         clippy::let_underscore_must_use,
         reason = "the process ends either way, and ending the runtime drops the remaining turns"
     )]
-    let _ = tokio::time::timeout(INTERRUPT_TEARDOWN_TIMEOUT, backend.shutdown_all()).await;
+    let _ = tokio::time::timeout(
+        TURN_END_LIMIT + SESSION_FLUSH_LIMIT + TOOLS_END_LIMIT,
+        backend.shutdown_all(),
+    )
+    .await;
     Err(message)
+}
+
+/// Wait for the cancelled turn of `session`, then close the session.
+async fn close_session(session: Arc<LiveAcpSession>) {
+    if let Ok(mut stack) = tokio::time::timeout(TURN_END_LIMIT, session.stack.lock()).await {
+        let report = stack.shutdown_gracefully().await;
+        let notices: Vec<String> = report
+            .notices()
+            .iter()
+            .map(|notice| scrub_with_redactor(&stack.redactor, notice))
+            .collect();
+        print_notices(&notices);
+    }
 }
 
 fn make_approval_channel(auto_approve: bool) -> Arc<dyn TrustedApprovalChannel> {
@@ -611,4 +622,85 @@ fn map_runtime_build_error(requested_session_id: Option<u64>, err: String) -> Ac
         }
     }
     AcpError::Io(err)
+}
+
+#[cfg(all(test, feature = "observer-observational", feature = "provider-ollama"))]
+mod tests {
+    use std::{fs, net::TcpListener, time::Instant};
+
+    use super::*;
+    use crate::config::{MemoryBackendChoice, ObserverChoice, ToolPackPreset};
+
+    #[tokio::test]
+    async fn all_sessions_close_within_the_limit_of_one() {
+        // Connections are taken by the system, and nobody ever answers.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = silent.local_addr().unwrap();
+        let dir = std::env::temp_dir().join(format!("oms-next-acp-close-{}", std::process::id()));
+        let workspace = dir.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let cfg = OmsNextConfig {
+            observer_ws_url: Some(format!("ws://{address}")),
+            ..OmsNextConfig::default()
+        };
+        let opts = RuntimeLaunchOptions {
+            workspace,
+            data_dir: dir.join("data"),
+            explicit_data_dir: true,
+            session_id: None,
+            branch_id: None,
+            require_existing_session: false,
+            provider_override: Some("ollama".to_owned()),
+            model_override: Some("test-model".to_owned()),
+            endpoint_override: Some(format!("http://{address}")),
+            thinking_effort_override: None,
+            tools_override: Some(ToolPackPreset::None),
+            memory_override: Some(MemoryBackendChoice::Off),
+            observer_override: Some(ObserverChoice::Observational),
+            mode_override: None,
+            goal_override: None,
+            auto_approve: false,
+            yolo: false,
+            explicit_store_modules: Vec::new(),
+            oms_agent_dir: None,
+        };
+        let backend = Arc::new(LiveAcpBackend::new(cfg, opts));
+
+        let mut prompts = Vec::new();
+        for _ in 0..3 {
+            let session = backend
+                .new_session(NewSessionParams {
+                    cwd: None,
+                    model: None,
+                    mcp_servers: Vec::new(),
+                })
+                .await
+                .unwrap();
+            let (event_tx, mut events) = mpsc::channel(256);
+            let backend = Arc::clone(&backend);
+            let prompt = tokio::spawn(async move {
+                let params = PromptParams {
+                    session_id: session.session_id,
+                    prompt: Vec::new(),
+                    text: Some("hello".to_owned()),
+                };
+                backend.prompt(params, event_tx).await
+            });
+            // The turn runs once its first event arrives.
+            events.recv().await.unwrap();
+            prompts.push((prompt, events));
+        }
+
+        let started = Instant::now();
+        backend.shutdown_all().await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < TURN_END_LIMIT + SESSION_FLUSH_LIMIT,
+            "{elapsed:?}"
+        );
+        for (prompt, _events) in prompts {
+            assert_eq!(prompt.await.unwrap().unwrap().stop_reason, "cancelled");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

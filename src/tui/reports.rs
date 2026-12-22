@@ -18,6 +18,7 @@ use crate::{
     },
     modules::{ModuleSlot, all_module_entries, compiled_module_features},
     providers::discover_provider_statuses,
+    runtime_stack::ActiveRuntimeStack,
 };
 
 pub(super) async fn handle_tools_command(state: &TuiWorkerState) {
@@ -168,6 +169,14 @@ pub(super) async fn handle_board_command(state: &TuiWorkerState) {
     }
 }
 
+/// The observer and, if it has a server, how many events never got there.
+fn observer_summary(stack: &ActiveRuntimeStack) -> String {
+    match stack.observer_losses() {
+        Some(losses) => format!("{}, {losses}", stack.observer_label),
+        None => stack.observer_label.clone(),
+    }
+}
+
 fn format_kernel_summary(
     linked_kernels: usize,
     compiled_modules: usize,
@@ -212,7 +221,7 @@ pub(super) async fn handle_doctor_command(state: &TuiWorkerState) {
             format!(
                 "memory={} · observer={} · mode={}",
                 live.stack.memory_label,
-                live.stack.observer_label,
+                observer_summary(&live.stack),
                 live.stack.mode.as_str()
             ),
             format!(
@@ -285,7 +294,7 @@ pub(super) async fn handle_status_command(state: &TuiWorkerState) {
             state.current_effort.as_str(),
             live.stack.mode.as_str(),
             live.stack.memory_label,
-            live.stack.observer_label,
+            observer_summary(&live.stack),
             live.stack.active_tool_ids.len(),
             goal_part
         ),

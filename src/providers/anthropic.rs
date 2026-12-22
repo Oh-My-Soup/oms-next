@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use oms_contracts::{RedirectPolicy, SecretHandleId, SessionId};
 use oms_provider_anthropic::{
-    AnthropicAuthMode, AnthropicMessagesConfig, AnthropicMessagesProvider, AnthropicThinkingConfig,
+    AnthropicAuthMode, AnthropicMessagesConfig, AnthropicMessagesProvider, PROVIDER_MODULE_ID,
 };
 use oms_runtime::SqliteContributionResolver;
 use oms_sdk::HttpCredentialBroker;
@@ -15,9 +15,11 @@ use url::Url;
 use super::{
     BuiltProvider, ResolvedProviderSpec,
     credentials::{
-        build_account_affinity, build_http_broker, build_redactor_for_secrets, require_first_env,
+        HttpSecret, build_account_affinity, build_http_broker, build_key_affinity,
+        build_redactor_for_secrets, provider_capabilities, require_first_env,
     },
     endpoints::normalize_anthropic_endpoint,
+    replay::session_replay_store,
 };
 use crate::config::OmsResult;
 
@@ -47,13 +49,24 @@ pub(super) fn build_anthropic_provider(
     } else {
         Vec::new()
     };
+    let affinity = match auth_mode {
+        AnthropicAuthMode::ApiKey => build_key_affinity("oms-next-anthropic", &secret_val)?,
+        AnthropicAuthMode::OAuthBearer => build_account_affinity("oms-next-anthropic-oauth")?,
+    };
+    let capabilities = provider_capabilities(&endpoint, Some(&secret_handle))?;
     let broker: Arc<dyn HttpCredentialBroker> = build_http_broker(
         epochs.clone(),
         &redactor,
-        Some((secret_handle.clone(), secret_val, &endpoint, allowed_paths)),
+        Some(HttpSecret {
+            handle: secret_handle.clone(),
+            value: secret_val,
+            target_url: &endpoint,
+            allowed_paths,
+            provider: PROVIDER_MODULE_ID,
+            account: affinity.clone(),
+        }),
     )? as _;
 
-    let affinity = build_account_affinity("oms-next-anthropic")?;
     let mut cfg =
         AnthropicMessagesConfig::new(endpoint, spec.model_id.clone(), affinity, secret_handle)
             .with_auth_mode(auth_mode)
@@ -64,23 +77,12 @@ pub(super) fn build_anthropic_provider(
         cfg = cfg.with_system_override(sys);
     }
 
-    let thinking_budget = match spec.thinking_effort.trim().to_ascii_lowercase().as_str() {
-        "minimal" => Some(1_024u32),
-        "low" => Some(2_048u32),
-        "medium" => Some(4_096u32),
-        "high" => Some(8_192u32),
-        "xhigh" | "max" => Some(16_384u32),
-        _ => None,
-    };
-    if let Some(budget) = thinking_budget {
-        cfg = cfg
-            .with_thinking(AnthropicThinkingConfig::enabled_with_budget(budget))
-            .with_max_tokens(budget.saturating_add(4_096).max(8_192));
-    }
+    cfg = cfg.with_thinking_effort(&spec.thinking_effort);
 
     let provider = AnthropicMessagesProvider::new(cfg, broker)
         .map_err(|error| format!("failed to construct AnthropicMessagesProvider: {error}"))?
         .with_epoch_provider(Arc::new(epochs))
+        .with_replay_store(session_replay_store(&store, session_id, &redactor))
         .with_contribution_resolver(Arc::new(SqliteContributionResolver::new(
             store,
             session_id,
@@ -91,5 +93,6 @@ pub(super) fn build_anthropic_provider(
         spec: spec.clone(),
         provider: Arc::new(provider),
         redactor,
+        capabilities,
     })
 }

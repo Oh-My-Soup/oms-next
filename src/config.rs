@@ -15,20 +15,17 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
 };
 
-pub use oms_admin::private_file::write_file_atomic_mode;
+pub use oms_admin::{git_status::detect_git_status, private_file::write_file_atomic_mode};
 use oms_contracts::ExecutionContextScope;
 use oms_store::project_context_scope;
 use serde::{Deserialize, Serialize};
 
+use crate::tool_config::{DebugAdapterConfig, LanguageServerConfig};
+
 /// Result alias used across `oms-next`.
 pub type OmsResult<T> = Result<T, String>;
-
-/// Longest wait for one git command in [`detect_git_status`].
-const GIT_COMMAND_TIMEOUT: Duration = Duration::from_millis(400);
 
 /// Active memory backend selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -115,6 +112,27 @@ impl ExecutionModeChoice {
             Self::Normal => "normal",
             Self::Plan => "plan",
             Self::Explore => "explore",
+        }
+    }
+}
+
+/// Whether the commands of the `shell` tool run in a sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ShellSandboxChoice {
+    /// Commands can write to the workspace and a private temp directory, and have no network. A
+    /// call can ask for more, which needs approval.
+    #[default]
+    Workspace,
+    /// Commands have all rights of the user.
+    Off,
+}
+
+impl ShellSandboxChoice {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Off => "off",
         }
     }
 }
@@ -218,6 +236,27 @@ pub struct OmsNextConfig {
     /// Initial execution mode (`normal`, `plan`, `explore`).
     #[serde(default)]
     pub mode: ExecutionModeChoice,
+    /// Names of tools that are refused in every mode, also with `--yolo` and `--auto-approve`.
+    #[serde(default)]
+    pub denied_tools: Vec<String>,
+    /// Paths that a tool may only use after approval, also with `--yolo`. Relative to the
+    /// workspace, absolute, or starting with `~/`.
+    #[serde(default)]
+    pub restricted_paths: Vec<String>,
+    /// Whether shell commands run in a sandbox (`workspace`, `off`).
+    #[serde(default)]
+    pub shell_sandbox: ShellSandboxChoice,
+    /// The hosts that the `ssh` tool can reach with `--auto-approve` or `--yolo` (`host` or
+    /// `host:port`). Without these options every host can be approved.
+    #[serde(default)]
+    pub ssh_hosts: Vec<String>,
+    /// Origins that pages of the `browser` tool may always use. With `--auto-approve` or `--yolo`
+    /// it can open no others.
+    #[serde(default)]
+    pub browser_origins: Vec<String>,
+    /// Whether browser pages may load scripts, images and other files from any public address.
+    #[serde(default)]
+    pub browser_public_subresources: bool,
     /// Built-in TUI theme (`dark`, `light`, `alabaster`, `amethyst`).
     #[serde(default = "default_theme")]
     pub theme: String,
@@ -231,6 +270,12 @@ pub struct OmsNextConfig {
     /// a tailored lean binary containing only `enabled_modules`.
     #[serde(default)]
     pub source_dir: Option<String>,
+    /// Language servers for the `lsp` tool. TOML tables must come after all plain values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub language_servers: Vec<LanguageServerConfig>,
+    /// Debug adapters for the `debug` tool.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub debug_adapters: Vec<DebugAdapterConfig>,
 }
 
 fn default_enabled_modules() -> Vec<String> {
@@ -282,10 +327,18 @@ impl Default for OmsNextConfig {
             observer_ws_url: None,
             tools: default_tool_pack_str(),
             mode: ExecutionModeChoice::Normal,
+            denied_tools: Vec::new(),
+            restricted_paths: Vec::new(),
+            shell_sandbox: ShellSandboxChoice::default(),
+            ssh_hosts: Vec::new(),
+            browser_origins: Vec::new(),
+            browser_public_subresources: false,
             theme: default_theme(),
             composer_shape: default_shape(),
             oms_agent_dir: None,
             source_dir: None,
+            language_servers: Vec::new(),
+            debug_adapters: Vec::new(),
         }
     }
 }
@@ -364,20 +417,11 @@ pub fn default_config_path() -> Option<PathBuf> {
 }
 
 /// Default OMS host data directory (`$XDG_DATA_HOME/oms-next` or `~/.local/share/oms-next`).
-pub fn default_data_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("oms-next");
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("oms-next");
-    }
-    std::env::temp_dir().join("oms-next-data")
+///
+/// Fails if neither variable is set. A shared temp directory would let another local user supply
+/// the sessions and grants.
+pub fn default_data_dir() -> OmsResult<PathBuf> {
+    oms_store::default_data_dir("oms-next").map_err(|error| error.to_string())
 }
 
 /// Resolve workspace security policy:
@@ -419,59 +463,11 @@ pub fn resolve_workspace_policy(
     Ok((project_context_scope(&canonical_ws), true))
 }
 
-/// Run git in `workspace` and return its stdout, or `None` if it fails or takes longer than
-/// [`GIT_COMMAND_TIMEOUT`].
-async fn git_stdout(workspace: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    // `-C` rather than `current_dir`: spawning waits for the child to change directory, which
-    // can block on a stalled mount before the timeout starts.
-    let output = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(workspace)
-        .args(args)
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    tokio::time::timeout(GIT_COMMAND_TIMEOUT, output)
-        .await
-        .ok()?
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| output.stdout)
-}
-
-/// Detect current git branch and dirty state in `workspace` (best-effort).
-///
-/// Each git command is stopped after 400 ms. A slow repository then reports no branch, or a
-/// branch that is not marked dirty.
-pub async fn detect_git_status(workspace: &Path) -> (Option<String>, bool) {
-    let branch = git_stdout(workspace, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .await
-        .and_then(|stdout| String::from_utf8(stdout).ok())
-        .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty() && name != "HEAD");
-
-    let dirty = branch.is_some()
-        && git_stdout(
-            workspace,
-            &["status", "--porcelain", "--untracked-files=no"],
-        )
-        .await
-        .is_some_and(|stdout| !stdout.is_empty());
-
-    (branch, dirty)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{
-        os::unix::fs::PermissionsExt,
-        process::Command,
-        time::{Instant, SystemTime, UNIX_EPOCH},
-    };
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
-
-    const GIT_PROBE_ENV: &str = "OMS_NEXT_TEST_HANGING_GIT";
 
     fn temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -505,52 +501,29 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Runs itself again in a child process, because `PATH` applies to the whole process.
     #[test]
-    fn git_status_gives_up_on_a_hanging_git() {
-        if std::env::var_os(GIT_PROBE_ENV).is_some() {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            let started = Instant::now();
-            let status = runtime.block_on(detect_git_status(&std::env::temp_dir()));
-            let elapsed = started.elapsed();
-            assert_eq!(status, (None, false));
-            assert!(
-                elapsed >= GIT_COMMAND_TIMEOUT,
-                "the fake git did not run: {elapsed:?}"
-            );
-            assert!(elapsed < Duration::from_secs(10), "waited {elapsed:?}");
-            return;
-        }
-
-        let dir = temp_dir("git");
-        let fake_git = dir.join("git");
-        fs::write(&fake_git, "#!/bin/sh\nexec sleep 30\n").unwrap();
-        fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
-        let old_path = std::env::var_os("PATH").unwrap_or_default();
-        let path = std::env::join_paths(
-            std::iter::once(dir.clone()).chain(std::env::split_paths(&old_path)),
+    fn safety_rules_are_read_and_an_unknown_sandbox_is_refused() {
+        let dir = temp_dir("rules");
+        let path = dir.join("config.toml");
+        fs::write(
+            &path,
+            "denied_tools = [\"ssh\"]\nrestricted_paths = [\"secrets\"]\nshell_sandbox = \"off\"\n",
         )
         .unwrap();
+        let config = OmsNextConfig::load_from_path(&path).unwrap();
+        assert_eq!(config.denied_tools, ["ssh"]);
+        assert_eq!(config.restricted_paths, ["secrets"]);
+        assert_eq!(config.shell_sandbox, ShellSandboxChoice::Off);
 
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "config::tests::git_status_gives_up_on_a_hanging_git",
-                "--nocapture",
-            ])
-            .env(GIT_PROBE_ENV, "1")
-            .env("PATH", path)
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "stdout: {stdout}\nstderr: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        config.save_to_path(&path).unwrap();
+        assert_eq!(OmsNextConfig::load_from_path(&path).unwrap(), config);
+
+        fs::write(&path, "theme = \"dark\"\n").unwrap();
+        let old = OmsNextConfig::load_from_path(&path).unwrap();
+        assert_eq!(old.shell_sandbox, ShellSandboxChoice::Workspace);
+
+        fs::write(&path, "shell_sandbox = \"none\"\n").unwrap();
+        assert!(OmsNextConfig::load_from_path(&path).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 }

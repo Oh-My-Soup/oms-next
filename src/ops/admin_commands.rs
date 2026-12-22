@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use oms_admin::{
     build_commands::{self, BuildProfileRequest},
-    grant_commands::{self, GrantRequest},
+    grant_commands::{self, GrantRequest, RevokeRequest},
     profile_commands,
     session_commands::{self, ImportV3Summary},
     session_move_commands::{self, MoveDatabasePaths, MoveRequest, RecoverMoveRequest},
@@ -77,6 +77,20 @@ pub async fn run_store_grant(
         context,
     };
     grant_commands::grant(&request, json_out).await
+}
+
+pub fn run_store_revoke(
+    data_dir: &Path,
+    module_id: &str,
+    context: &str,
+    json_out: bool,
+) -> OmsResult<()> {
+    let request = RevokeRequest {
+        data_dir,
+        module_id,
+        context,
+    };
+    grant_commands::revoke(&request, json_out)
 }
 
 #[expect(

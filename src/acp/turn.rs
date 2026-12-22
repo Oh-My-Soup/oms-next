@@ -241,7 +241,7 @@ pub(super) async fn run_prompt(
     let redactor = stack.redactor.clone();
     let sid = stack.session_id;
 
-    let (steering_guard, prompt_text) = claim_steering_note(&session.meta, prompt_text)?;
+    let (mut steering_guard, prompt_text) = claim_steering_note(&session.meta, prompt_text)?;
 
     // `H17`: Create fresh cooperative `CancelSignal::channel()` and publish its trigger
     // in the lock-free `cancel_slot` so concurrent `session/cancel` cancels cleanly.
@@ -269,10 +269,13 @@ pub(super) async fn run_prompt(
 
     // `H17`: Always await `run_turn_cancellable` to completion — NEVER drop the
     // coordinator future via `tokio::select!`.
+    steering_guard.turn_starts();
     let turn_res = stack
         .coordinator
         .run_turn_cancellable(&prompt_text, cancel_signal)
         .await;
+    // `H20`: A steering note that the session already has must not return to the queue.
+    steering_guard.turn_ended(stack.coordinator.last_user_message_state());
 
     session.meta.lease_epoch.store(
         stack.coordinator.writer_lease_epoch().as_u64(),
@@ -292,18 +295,11 @@ pub(super) async fn run_prompt(
     });
 
     match turn_res {
-        Ok(summary) => {
-            steering_guard.accept();
-            Ok(finish_turn(&session.meta, forwarded, &summary, event_tx).await)
-        }
+        Ok(summary) => Ok(finish_turn(&session.meta, forwarded, &summary, event_tx).await),
         Err(RuntimeError::Cancelled) => {
-            // `H20`: Turn cancelled before acceptance -> restore steering item in FIFO order!
-            steering_guard.restore();
             Ok(finish_cancelled_turn(&session.meta, &forwarded, event_tx).await)
         }
         Err(err) => {
-            // `H20`: Turn failed before acceptance -> restore steering item in FIFO order!
-            steering_guard.restore();
             Err(finish_failed_turn(&session.meta, &forwarded, &err.to_string(), event_tx).await)
         }
     }

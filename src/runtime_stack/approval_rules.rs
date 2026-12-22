@@ -1,0 +1,186 @@
+//! Turns `denied_tools` and `restricted_paths` of the user config into the approval policy.
+
+use std::{
+    fs,
+    path::{Component, Path, PathBuf},
+};
+
+use oms_kernel::ApprovalMode;
+use oms_runtime::ApprovalPolicyConfig;
+
+use crate::{config::OmsNextConfig, tools::BUILT_IN_TOOL_IDS};
+
+/// The approval policy of a session in `workspace`.
+///
+/// The runtime refuses a denied tool in every mode. For a restricted path it always asks, also
+/// with `--yolo`.
+pub(super) fn approval_policy(
+    cfg: &OmsNextConfig,
+    workspace: &Path,
+    yolo: bool,
+) -> ApprovalPolicyConfig {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    ApprovalPolicyConfig {
+        mode: if yolo {
+            ApprovalMode::Yolo
+        } else {
+            ApprovalMode::Default
+        },
+        user_denied_tools: denied_tools(cfg).map(str::to_owned).collect(),
+        restricted_paths: cfg
+            .restricted_paths
+            .iter()
+            .map(|entry| entry.trim())
+            .filter(|entry| !entry.is_empty())
+            .flat_map(|entry| restricted_path_forms(entry, workspace, home.as_deref()))
+            .collect(),
+        workspace_root: Some(real_path(workspace)).filter(|root| root.is_absolute()),
+        ..ApprovalPolicyConfig::default()
+    }
+}
+
+fn denied_tools(cfg: &OmsNextConfig) -> impl Iterator<Item = &str> {
+    cfg.denied_tools
+        .iter()
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty())
+}
+
+/// A notice for every denied name that no tool has, because such a rule protects nothing.
+pub(super) fn unknown_denied_tools(cfg: &OmsNextConfig, loaded_tool_ids: &[String]) -> Vec<String> {
+    denied_tools(cfg)
+        .filter(|name| {
+            !BUILT_IN_TOOL_IDS.contains(name) && !loaded_tool_ids.iter().any(|loaded| loaded == name)
+        })
+        .map(|name| {
+            format!(
+                "`denied_tools` in the config names `{name}`, but there is no tool with that name. Tool names are listed by `/tools`, for example `read_file` or `shell`."
+            )
+        })
+        .collect()
+}
+
+/// `path` without symlinks, or as it is if it cannot be resolved.
+fn real_path(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The spellings of a config entry that a call can use.
+///
+/// The runtime knows only the real path of the workspace and does not follow symlinks.
+fn restricted_path_forms(entry: &str, workspace: &Path, home: Option<&Path>) -> Vec<String> {
+    let path = match (entry.strip_prefix('~'), home) {
+        (Some(""), Some(home)) => home.to_path_buf(),
+        (Some(rest), Some(home)) if rest.starts_with('/') => {
+            home.join(rest.trim_start_matches('/'))
+        }
+        _ => PathBuf::from(entry),
+    };
+    // The runtime restricts every path if an entry contains `..`, so keep it as it is.
+    if path.components().any(|part| part == Component::ParentDir) {
+        return vec![entry.to_owned()];
+    }
+
+    let real_workspace = real_path(workspace);
+    let mut forms = Vec::new();
+    if path.is_absolute() {
+        for candidate in [&path, &real_path(&path)] {
+            push_form(&mut forms, candidate);
+            for root in [workspace, real_workspace.as_path()] {
+                if let Ok(inside) = candidate.strip_prefix(root) {
+                    push_form(&mut forms, inside);
+                }
+            }
+        }
+    } else {
+        let clean: PathBuf = path
+            .components()
+            .filter(|part| *part != Component::CurDir)
+            .collect();
+        push_form(&mut forms, &clean);
+        push_form(&mut forms, &real_workspace.join(&clean));
+        if workspace.is_absolute() {
+            push_form(&mut forms, &workspace.join(&clean));
+        }
+    }
+    forms
+}
+
+fn push_form(forms: &mut Vec<String>, path: &Path) {
+    let text = if path.as_os_str().is_empty() {
+        // The workspace itself.
+        ".".to_owned()
+    } else {
+        path.to_string_lossy().trim_end_matches('/').to_owned()
+    };
+    // Only the root folder loses all its text.
+    let text = if text.is_empty() {
+        "/".to_owned()
+    } else {
+        text
+    };
+    if !forms.contains(&text) {
+        forms.push(text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(denied_tools: &[&str], restricted_paths: &[&str]) -> OmsNextConfig {
+        OmsNextConfig {
+            denied_tools: denied_tools.iter().map(|name| (*name).to_owned()).collect(),
+            restricted_paths: restricted_paths
+                .iter()
+                .map(|path| (*path).to_owned())
+                .collect(),
+            ..OmsNextConfig::default()
+        }
+    }
+
+    #[test]
+    fn denied_tools_reach_the_policy_in_every_mode() {
+        let cfg = config(&[" shell ", ""], &[]);
+        for yolo in [false, true] {
+            let policy = approval_policy(&cfg, Path::new("/no/such/workspace"), yolo);
+            assert_eq!(
+                policy.user_denied_tools.into_iter().collect::<Vec<_>>(),
+                ["shell"]
+            );
+            assert_eq!(policy.mode == ApprovalMode::Yolo, yolo);
+            assert_eq!(policy.restricted_paths, [] as [String; 0]);
+        }
+    }
+
+    #[test]
+    fn restricted_paths_are_given_relative_to_the_workspace_and_absolute() {
+        let workspace = Path::new("/no/such/workspace");
+        let home = Path::new("/no/such");
+        let forms = |entry| restricted_path_forms(entry, workspace, Some(home));
+
+        assert_eq!(
+            forms("./secrets/"),
+            ["secrets", "/no/such/workspace/secrets"]
+        );
+        assert_eq!(
+            forms("/no/such/workspace/secrets"),
+            ["/no/such/workspace/secrets", "secrets"]
+        );
+        assert_eq!(
+            forms("~/workspace/secrets"),
+            ["/no/such/workspace/secrets", "secrets"]
+        );
+        assert_eq!(forms("~/.ssh"), ["/no/such/.ssh"]);
+        assert_eq!(forms("/no/such/workspace"), ["/no/such/workspace", "."]);
+        assert_eq!(forms("../other"), ["../other"], "restricts every path");
+    }
+
+    #[test]
+    fn a_denied_name_without_a_tool_is_reported() {
+        let cfg = config(&["files", "shell", "store_tool"], &[]);
+        let notices = unknown_denied_tools(&cfg, &["store_tool".to_owned()]);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("`files`"), "{notices:?}");
+    }
+}

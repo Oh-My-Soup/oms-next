@@ -5,6 +5,7 @@ use std::sync::Arc;
 use oms_contracts::{RedirectPolicy, SecretHandleId, SessionId};
 use oms_provider_azure::{
     AzureAuthKind, AzureOpenAiResponsesConfig, AzureOpenAiResponsesProvider, AzureReasoningEffort,
+    PROVIDER_MODULE_ID,
 };
 use oms_runtime::SqliteContributionResolver;
 use oms_sdk::HttpCredentialBroker;
@@ -14,9 +15,11 @@ use oms_storage_sqlite::SqliteSessionStore;
 use super::{
     BuiltProvider, ResolvedProviderSpec,
     credentials::{
-        build_account_affinity, build_http_broker, build_redactor_for_secrets, require_first_env,
+        HttpSecret, build_account_affinity, build_http_broker, build_key_affinity,
+        build_redactor_for_secrets, provider_capabilities, require_first_env,
     },
     discovery::non_empty_env,
+    replay::session_replay_store,
 };
 use crate::config::OmsResult;
 
@@ -40,7 +43,10 @@ pub(super) fn build_azure_provider(
     let redactor = build_redactor_for_secrets(&[("azure_openai_secret", &secret_val)])?;
     let secret_handle = SecretHandleId::new("azure-openai-secret")
         .map_err(|error| format!("invalid secret handle: {error}"))?;
-    let affinity = build_account_affinity("oms-next-azure")?;
+    let affinity = match auth_kind {
+        AzureAuthKind::ApiKeyHeader => build_key_affinity("oms-next-azure", &secret_val)?,
+        AzureAuthKind::EntraBearer => build_account_affinity("oms-next-azure-entra")?,
+    };
 
     let explicit_endpoint = if !spec.endpoint_url.contains("<resource>")
         && !spec.endpoint_url.trim().is_empty()
@@ -54,14 +60,14 @@ pub(super) fn build_azure_provider(
         AzureOpenAiResponsesConfig::from_base_url(
             ep,
             spec.model_id.clone(),
-            affinity,
+            affinity.clone(),
             secret_handle.clone(),
         )
     } else if let Some(resource) = non_empty_env("AZURE_OPENAI_RESOURCE_NAME") {
         AzureOpenAiResponsesConfig::from_resource(
             resource,
             spec.model_id.clone(),
-            affinity,
+            affinity.clone(),
             secret_handle.clone(),
         )
     } else {
@@ -105,20 +111,24 @@ pub(super) fn build_azure_provider(
     } else {
         Vec::new()
     };
+    let capabilities = provider_capabilities(resolved_url.as_str(), Some(&secret_handle))?;
     let broker: Arc<dyn HttpCredentialBroker> = build_http_broker(
         epochs.clone(),
         &redactor,
-        Some((
-            secret_handle,
-            secret_val,
-            resolved_url.as_str(),
+        Some(HttpSecret {
+            handle: secret_handle,
+            value: secret_val,
+            target_url: resolved_url.as_str(),
             allowed_paths,
-        )),
+            provider: PROVIDER_MODULE_ID,
+            account: affinity,
+        }),
     )? as _;
 
     let provider = AzureOpenAiResponsesProvider::new(cfg, broker)
         .map_err(|error| format!("failed to construct AzureOpenAiResponsesProvider: {error}"))?
         .with_epoch_provider(Arc::new(epochs))
+        .with_replay_store(session_replay_store(&store, session_id, &redactor))
         .with_contribution_resolver(Arc::new(SqliteContributionResolver::new(
             store,
             session_id,
@@ -129,5 +139,6 @@ pub(super) fn build_azure_provider(
         spec: spec.clone(),
         provider: Arc::new(provider),
         redactor,
+        capabilities,
     })
 }

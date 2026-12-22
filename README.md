@@ -17,7 +17,7 @@ done
 cd oms-next
 ```
 
-Then run the installer. It installs to `~/.local/bin` and replaces `~/.config/oms-next/config.toml`.
+Then run the installer. It installs to `~/.local/bin` and replaces `~/.config/oms-next/config.toml`. It keeps your [tool rules](docs/cli.md#tool-rules).
 
 ```bash
 ./install.sh                                # choose modules interactively
@@ -65,13 +65,13 @@ Use the alias with `oms-next module enable` or `./install.sh --modules`. `oms-ne
 | `shell` | [oms-tool-shell](https://github.com/Oh-My-Soup/oms-tool-shell) | Run shell commands in the workspace |
 | `board` | [oms-tool-board](https://github.com/Oh-My-Soup/oms-tool-board) | Task tracker (beads) and shared board for agents |
 | `mcp` | [oms-tool-mcp-bridge](https://github.com/Oh-My-Soup/oms-tool-mcp-bridge) | MCP client library, adds no tools to a session yet |
-| `lsp` | [oms-tool-lsp](https://github.com/Oh-My-Soup/oms-tool-lsp) | Code intelligence from language servers, not usable in `oms-next` yet |
-| `dap` | [oms-tool-dap](https://github.com/Oh-My-Soup/oms-tool-dap) | Debugging through debug adapters, no adapter can be set in `oms-next` yet |
+| `lsp` | [oms-tool-lsp](https://github.com/Oh-My-Soup/oms-tool-lsp) | Code intelligence from the [language servers](docs/cli.md#language-servers-and-debug-adapters) in your config |
+| `dap` | [oms-tool-dap](https://github.com/Oh-My-Soup/oms-tool-dap) | Debugging through the [debug adapters](docs/cli.md#language-servers-and-debug-adapters) in your config |
 | `re-disasm` | [oms-tool-re-disasm](https://github.com/Oh-My-Soup/oms-tool-re-disasm) | Binary analysis and disassembly |
-| `ssh` | [oms-tool-ssh](https://github.com/Oh-My-Soup/oms-tool-ssh) | Remote commands over SSH, connecting does not work yet |
-| `browser` | [oms-tool-browser](https://github.com/Oh-My-Soup/oms-tool-browser) | Browser automation, needs `OMS_BROWSER_CDP_URL`, cannot open web pages yet |
+| `ssh` | [oms-tool-ssh](https://github.com/Oh-My-Soup/oms-tool-ssh) | Remote commands over SSH, on hosts in your `known_hosts` |
+| `browser` | [oms-tool-browser](https://github.com/Oh-My-Soup/oms-tool-browser) | Browser automation, needs `OMS_BROWSER_CDP_URL` |
 | `desktop` | [oms-tool-desktop](https://github.com/Oh-My-Soup/oms-tool-desktop) | Desktop control against an in-memory simulator |
-| `mnemopi` | [oms-memory-mnemopi](https://github.com/Oh-My-Soup/oms-memory-mnemopi) | Local memory with ranked recall, does not store new memories from sessions yet |
+| `mnemopi` | [oms-memory-mnemopi](https://github.com/Oh-My-Soup/oms-memory-mnemopi) | Local memory with ranked recall |
 | `observational` | [oms-observer-observational](https://github.com/Oh-My-Soup/oms-observer-observational) | Session events over WebSocket, set `OMS_OBSERVER_WS_URL` to a `ws://` address |
 | `middleware` | [oms-middleware-core](https://github.com/Oh-My-Soup/oms-middleware-core) | Tool gating in plan and explore modes |
 | `tui` | [oms-frontend-tui](https://github.com/Oh-My-Soup/oms-frontend-tui) | Terminal UI, enabled by default |
@@ -79,7 +79,9 @@ Use the alias with `oms-next module enable` or `./install.sh --modules`. `oms-ne
 
 ### Sandboxing and credentials
 
-Native tools installed from a signed module store run in separate processes under Landlock and seccomp, with no network and no direct file access. They do not start if the kernel lacks support. Tools compiled into the binary run in the main process, and the commands that `shell`, `lsp`, `dap` and `ssh` start are not sandboxed.
+Native tools installed from a signed module store run in separate processes under Landlock and seccomp, with no network and no direct file access. They do not start if the kernel lacks support. Tools compiled into the binary run in the main process.
+
+The commands of the `shell` tool run in a sandbox: they can write to the workspace, and have no network and no access to the rest of your home directory, except installed toolchains. A call can ask for more, which needs your approval. Language servers and debug adapters are confined too, unless you turn that off for one. The commands that `ssh` runs on another machine are not sandboxed. In the config you can turn the shell sandbox off, deny tools and restrict paths, see [tool rules](docs/cli.md#tool-rules).
 
 API keys come from environment variables or the `~/.oms/agent` catalog. Bedrock also uses the AWS credential chain. Keys are not written to `config.toml`, and the active provider's key, if read from the environment, is redacted from prompts, model output, tool arguments and tool output. Keys shorter than 8 bytes are not redacted, because a placeholder key such as `local` would garble normal text.
 

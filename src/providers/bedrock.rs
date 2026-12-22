@@ -2,23 +2,29 @@
 
 use std::sync::Arc;
 
-use oms_contracts::{BlobRef, RedirectPolicy, SecretHandleId, SessionId};
+use oms_contracts::{
+    BlobRef, CredentialScope, ProviderAccountAffinity, RedirectPolicy, SecretHandleId, SessionId,
+};
 use oms_provider_bedrock::{
     AwsCredentialChain, AwsCredentialChainOptions, BedrockAuthMode, BedrockConfig,
     BedrockConverseProvider, BedrockGuardrailConfig, BedrockGuardrailTrace,
-    BedrockModelCapabilities, DynamicAwsCredentialBroker, ImageBlobResolver,
+    BedrockModelCapabilities, DynamicAwsCredentialBroker, ImageBlobResolver, PROVIDER_MODULE_ID,
     extract_aws_regional_bedrock_host_region, resolve_bedrock_region,
 };
 use oms_runtime::SqliteContributionResolver;
 use oms_sdk::{EpochProvider, HttpCredentialBroker};
-use oms_security_runtime::{LiveEpochFence, canonical_origin};
+use oms_security_runtime::{LiveEpochFence, account_tag, canonical_origin};
 use oms_storage_sqlite::{SqliteSessionStore, session_blob_scope};
 use url::Url;
 
 use super::{
     BuiltProvider, ResolvedProviderSpec,
-    credentials::{build_account_affinity, build_http_broker, build_redactor_for_secrets},
+    credentials::{
+        HttpSecret, build_account_affinity, build_http_broker, build_redactor_for_secrets,
+        provider_capabilities,
+    },
     discovery::non_empty_env,
+    replay::session_replay_store,
 };
 use crate::config::OmsResult;
 
@@ -32,6 +38,31 @@ impl ImageBlobResolver for BedrockImageBlobAdapter {
         let scope = session_blob_scope(self.session_id);
         self.store.load_blob_scoped(blob_ref, &scope).ok()
     }
+}
+
+/// Name of the AWS account, so that signed reasoning of one account is not sent to another.
+///
+/// It depends on the region, the profile and the credential in the environment. A replaced
+/// credential counts as another account, which only leaves earlier signed reasoning out.
+fn bedrock_account(
+    region: &str,
+    profile: Option<&str>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> OmsResult<ProviderAccountAffinity> {
+    let credential = [
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_ROLE_ARN",
+    ]
+    .into_iter()
+    .find_map(env)
+    .unwrap_or_default();
+    // The tag covers all parts, because long names are cut.
+    let tag = account_tag(&format!(
+        "{region}\0{}\0{credential}",
+        profile.unwrap_or_default()
+    ));
+    build_account_affinity(&format!("oms-next-bedrock-{tag}"))
 }
 
 pub(super) fn build_bedrock_provider(
@@ -105,7 +136,7 @@ pub(super) fn build_bedrock_provider(
         Some("1" | "true")
     );
 
-    let affinity = build_account_affinity(&format!("oms-next-bedrock-{region}"))?;
+    let affinity = bedrock_account(&region, profile.as_deref(), &non_empty_env)?;
     let epoch_provider: Arc<dyn EpochProvider> = Arc::new(epochs.clone());
     let contrib_store = store.clone();
     let image_adapter: Arc<dyn ImageBlobResolver> =
@@ -142,7 +173,7 @@ pub(super) fn build_bedrock_provider(
         let cfg = configure_common(BedrockConfig::new(
             region,
             spec.model_id.clone(),
-            affinity,
+            affinity.clone(),
             BedrockAuthMode::BearerToken {
                 secret_handle: secret_handle.clone(),
             },
@@ -150,16 +181,27 @@ pub(super) fn build_bedrock_provider(
         let resolved_url = cfg
             .endpoint_url_for_model(&spec.model_id)
             .map_err(|error| format!("invalid Bedrock endpoint configuration: {error}"))?;
+        let parsed = Url::parse(&resolved_url)
+            .map_err(|error| format!("invalid Bedrock endpoint URL `{resolved_url}`: {error}"))?;
+        let capabilities = provider_capabilities(&resolved_url, Some(&secret_handle))?;
         let broker: Arc<dyn HttpCredentialBroker> = build_http_broker(
             epochs,
             &redactor,
-            Some((secret_handle, bearer, &resolved_url, Vec::new())),
+            Some(HttpSecret {
+                handle: secret_handle,
+                value: bearer,
+                target_url: &resolved_url,
+                allowed_paths: vec![parsed.path().to_owned()],
+                provider: PROVIDER_MODULE_ID,
+                account: affinity,
+            }),
         )? as _;
         let provider = BedrockConverseProvider::new_with_bearer(cfg, broker)
             .map_err(|error| {
                 format!("failed to construct BedrockConverseProvider (bearer): {error}")
             })?
             .with_epoch_provider(epoch_provider)
+            .with_replay_store(session_replay_store(&contrib_store, session_id, &redactor))
             .with_contribution_resolver(Arc::new(SqliteContributionResolver::new(
                 contrib_store,
                 session_id,
@@ -173,6 +215,7 @@ pub(super) fn build_bedrock_provider(
             spec: resolved_spec,
             provider: Arc::new(provider),
             redactor,
+            capabilities,
         });
     }
 
@@ -195,7 +238,7 @@ pub(super) fn build_bedrock_provider(
     let cfg = configure_common(BedrockConfig::new(
         region,
         spec.model_id.clone(),
-        affinity,
+        affinity.clone(),
         BedrockAuthMode::SigV4 {
             secret_handle: secret_handle.clone(),
         },
@@ -221,11 +264,13 @@ pub(super) fn build_bedrock_provider(
             AwsCredentialChainOptions::default()
                 .with_allow_credential_process(allow_credential_process),
         )
-        .map_err(|error| format!("failed to initialize AWS credential chain: {error}"))?,
+        .map_err(|error| format!("failed to initialize AWS credential chain: {error}"))?
+        .with_secret_redactor(redactor.clone()),
     );
 
     let underlying_http: Arc<dyn HttpCredentialBroker> =
         build_http_broker(epochs.clone(), &redactor, None)? as _;
+    let capabilities = provider_capabilities(&resolved_url, Some(&secret_handle))?;
     let aws_broker = DynamicAwsCredentialBroker::new(
         epochs,
         chain,
@@ -233,13 +278,19 @@ pub(super) fn build_bedrock_provider(
         secret_handle,
         profile,
         vec![origin],
-        Vec::new(),
+        vec![parsed.path().to_owned()],
     )
-    .map_err(|error| format!("failed to construct DynamicAwsCredentialBroker: {error}"))?;
+    .map_err(|error| format!("failed to construct DynamicAwsCredentialBroker: {error}"))?
+    .with_credential_scope(CredentialScope {
+        provider_instance: PROVIDER_MODULE_ID.to_owned(),
+        account: affinity,
+    })
+    .with_allowed_methods(["POST"]);
 
     let provider = BedrockConverseProvider::new_with_sigv4(cfg, Arc::new(aws_broker))
         .map_err(|error| format!("failed to construct BedrockConverseProvider (SigV4): {error}"))?
         .with_epoch_provider(epoch_provider)
+        .with_replay_store(session_replay_store(&contrib_store, session_id, &redactor))
         .with_contribution_resolver(Arc::new(SqliteContributionResolver::new(
             contrib_store,
             session_id,
@@ -255,5 +306,43 @@ pub(super) fn build_bedrock_provider(
         spec: resolved_spec,
         provider: Arc::new(provider),
         redactor,
+        capabilities,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_account_name_depends_on_the_profile_and_the_credential_in_the_environment() {
+        let account = |profile: Option<&str>, vars: &[(&str, &str)]| {
+            bedrock_account("us-east-1", profile, &|name| {
+                vars.iter()
+                    .find(|(known, _)| *known == name)
+                    .map(|(_, value)| (*value).to_owned())
+            })
+            .unwrap()
+        };
+        let long_profile = "a-profile-name-that-is-longer-than-an-account-name-may-be-in-total";
+        let accounts = [
+            account(None, &[]),
+            account(None, &[("AWS_ACCESS_KEY_ID", "AKIAACCOUNTONE000001")]),
+            account(None, &[("AWS_ACCESS_KEY_ID", "AKIAACCOUNTTWO000002")]),
+            account(None, &[("AWS_BEARER_TOKEN_BEDROCK", "bedrock-key-one")]),
+            account(None, &[("AWS_BEARER_TOKEN_BEDROCK", "bedrock-key-two")]),
+            account(Some(&format!("{long_profile}-1")), &[]),
+            account(Some(&format!("{long_profile}-2")), &[]),
+        ];
+        for (index, first) in accounts.iter().enumerate() {
+            for second in accounts.iter().skip(index + 1) {
+                assert_ne!(first, second);
+            }
+            assert!(!first.as_str().contains("AKIA"));
+        }
+        assert_eq!(
+            accounts[1],
+            account(None, &[("AWS_ACCESS_KEY_ID", "AKIAACCOUNTONE000001")])
+        );
+    }
 }

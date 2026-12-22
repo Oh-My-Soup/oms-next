@@ -364,6 +364,51 @@ MODULES_TOML="$(format_toml_modules)"
 ESCAPED_SOURCE_DIR="${SCRIPT_DIR//\\/\\\\}"
 ESCAPED_SOURCE_DIR="${ESCAPED_SOURCE_DIR//\"/\\\"}"
 
+# Print the tool rules of the old config, so that a new install does not drop them.
+kept_tool_rules() {
+  [ -f "$CONFIG_PATH" ] || return 0
+  awk '
+    # The nesting of brackets at the end of `line`, without those in strings and comments.
+    function depth_after(line, depth,    pos, char, quote) {
+      quote = ""
+      for (pos = 1; pos <= length(line); pos++) {
+        char = substr(line, pos, 1)
+        if (quote != "") {
+          if (char == "\\" && quote == "\"") pos++
+          else if (char == quote) quote = ""
+        } else if (char == "\"" || char == "\047") quote = char
+        else if (char == "#") break
+        else if (char == "[") depth++
+        else if (char == "]") depth--
+      }
+      return depth
+    }
+    depth == 0 && /^[ \t]*\[/ {
+      in_table = 1
+      kept = /^[ \t]*\[\[[ \t]*(language_servers|debug_adapters)[ \t]*\]\]/
+    }
+    {
+      if (depth == 0 && !in_table) kept = /^[ \t]*(denied_tools|restricted_paths|shell_sandbox|ssh_hosts|browser_origins|browser_public_subresources)[ \t]*=/
+      if (kept) print
+      depth = depth_after($0, depth)
+    }
+  ' "$CONFIG_PATH"
+}
+
+# Fail if a key is in the file twice, which TOML forbids. Tables at the end may repeat keys.
+check_unique_keys() {
+  local repeated
+  repeated="$(sed -n \
+    -e '/^[[:space:]]*\[\[[[:space:]]*language_servers/q' \
+    -e '/^[[:space:]]*\[\[[[:space:]]*debug_adapters/q' \
+    -e 's/^[[:space:]]*\([A-Za-z0-9_-]\{1,\}\)[[:space:]]*=.*/\1/p' "$1" | sort | uniq -d)"
+  if [ -n "$repeated" ]; then
+    printf 'error: the new config would have a key twice: %s\n' "$repeated" >&2
+    printf 'The old config `%s` is unchanged. Remove the key there and run the installer again.\n' "$CONFIG_PATH" >&2
+    return 1
+  fi
+}
+
 write_config() {
   if [ -L "$CONFIG_PATH" ]; then
     printf 'error: refusing to write through symlink `%s`\n' "$CONFIG_PATH" >&2
@@ -371,7 +416,8 @@ write_config() {
   fi
   mkdir -p "$CONFIG_DIR"
   chmod 700 "$CONFIG_DIR" 2>/dev/null || true
-  local tmp_cfg
+  local tmp_cfg tool_rules
+  tool_rules="$(kept_tool_rules)"
   tmp_cfg="${CONFIG_DIR}/.config.toml.tmp.$$"
   umask 077
   cat > "$tmp_cfg" <<EOF
@@ -386,8 +432,13 @@ mode = "normal"
 theme = "dark"
 composer_shape = "band"
 source_dir = "${ESCAPED_SOURCE_DIR}"
+${tool_rules}
 EOF
   chmod 600 "$tmp_cfg"
+  if ! check_unique_keys "$tmp_cfg"; then
+    rm -f "$tmp_cfg"
+    exit 1
+  fi
   mv -f "$tmp_cfg" "$CONFIG_PATH"
 }
 

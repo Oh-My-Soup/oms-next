@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use oms_contracts::{RedirectPolicy, SecretHandleId, SessionId};
-use oms_provider_openrouter::{OpenRouterConfig, OpenRouterProvider};
+use oms_provider_openrouter::{OpenRouterConfig, OpenRouterProvider, PROVIDER_MODULE_ID};
 use oms_runtime::SqliteContributionResolver;
 use oms_sdk::HttpCredentialBroker;
 use oms_security_runtime::LiveEpochFence;
@@ -12,9 +12,10 @@ use oms_storage_sqlite::SqliteSessionStore;
 use super::{
     BuiltProvider, ResolvedProviderSpec, ThinkingDeltaHook,
     credentials::{
-        build_account_affinity, build_http_broker, build_redactor_for_secrets, require_first_env,
-        wrap_redacted_thinking_hook,
+        HttpSecret, build_http_broker, build_key_affinity, build_redactor_for_secrets,
+        provider_capabilities, require_first_env, wrap_redacted_thinking_hook,
     },
+    replay::session_replay_store,
 };
 use crate::config::OmsResult;
 
@@ -30,12 +31,12 @@ pub(super) fn build_openrouter_provider(
     let redactor = build_redactor_for_secrets(&[("openrouter_api_key", &api_key)])?;
     let secret_handle = SecretHandleId::new("openrouter-api-key")
         .map_err(|error| format!("invalid secret handle: {error}"))?;
-    let affinity = build_account_affinity("oms-next-openrouter")?;
+    let affinity = build_key_affinity("oms-next-openrouter", &api_key)?;
 
     let mut cfg = OpenRouterConfig::with_endpoint(
         spec.endpoint_url.clone(),
         spec.model_id.clone(),
-        affinity,
+        affinity.clone(),
         secret_handle.clone(),
     )
     .with_app_title("oms-next")
@@ -50,15 +51,24 @@ pub(super) fn build_openrouter_provider(
         cfg = cfg.with_reasoning_effort(spec.thinking_effort.clone());
     }
 
+    let capabilities = provider_capabilities(&cfg.endpoint_url, Some(&secret_handle))?;
     let broker: Arc<dyn HttpCredentialBroker> = build_http_broker(
         epochs.clone(),
         &redactor,
-        Some((secret_handle, api_key, &cfg.endpoint_url, Vec::new())),
+        Some(HttpSecret {
+            handle: secret_handle,
+            value: api_key,
+            target_url: &cfg.endpoint_url,
+            allowed_paths: Vec::new(),
+            provider: PROVIDER_MODULE_ID,
+            account: affinity,
+        }),
     )? as _;
 
     let mut provider = OpenRouterProvider::new(cfg, broker)
         .map_err(|error| format!("failed to construct OpenRouterProvider: {error}"))?
         .with_epoch_provider(Arc::new(epochs))
+        .with_replay_store(session_replay_store(&store, session_id, &redactor))
         .with_contribution_resolver(Arc::new(SqliteContributionResolver::new(
             store,
             session_id,
@@ -73,5 +83,6 @@ pub(super) fn build_openrouter_provider(
         spec: spec.clone(),
         provider: Arc::new(provider),
         redactor,
+        capabilities,
     })
 }

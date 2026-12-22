@@ -1211,6 +1211,9 @@ async fn phase2_03_anthropic_and_google_with_mnemopi_and_observational_ws() {
         );
     }
 
+    // The next session of the profile also recalls this one, once the exchange is stored.
+    coord_anth.drain_pending_retention().await.unwrap();
+
     // Run Google Gemini session turn backed by Mnemopi + ObservationalObserver!
     let mut goog_tools = ToolRegistry::new();
     goog_tools
@@ -1265,7 +1268,8 @@ async fn phase2_03_anthropic_and_google_with_mnemopi_and_observational_ws() {
         goog_summary.final_text,
         "Gemini confirmed AURORA port 9443 for /home/alice_dev."
     );
-    assert_eq!(goog_summary.frozen_receipts.len(), 1);
+    // The seeded memory, and the question and the answer of the Anthropic session.
+    assert_eq!(goog_summary.frozen_receipts.len(), 3);
 
     let _ = goog_server.await;
     {
@@ -1345,6 +1349,8 @@ async fn phase2_03_anthropic_and_google_with_mnemopi_and_observational_ws() {
     );
 
     // Confirm Mnemopi retention outbox records were delivered!
+    coord_anth.drain_pending_retention().await.unwrap();
+    coord_goog.drain_pending_retention().await.unwrap();
     assert!(mnemopi.retention_count(SessionId::new(301)).unwrap() >= 2);
     assert!(mnemopi.retention_count(SessionId::new(302)).unwrap() >= 2);
 

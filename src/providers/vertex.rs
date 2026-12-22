@@ -4,23 +4,33 @@ use std::sync::Arc;
 
 use oms_contracts::{RedirectPolicy, SecretHandleId, SessionId};
 use oms_provider_vertex::{
-    VertexGeminiConfig, VertexGeminiProvider, VertexLocation, VertexThinkingConfig,
-    VertexThinkingLevel,
+    PROVIDER_MODULE_ID, VertexGeminiConfig, VertexGeminiProvider, VertexLocation,
+    VertexThinkingConfig, VertexThinkingLevel,
 };
 use oms_runtime::SqliteContributionResolver;
 use oms_sdk::HttpCredentialBroker;
 use oms_security_runtime::LiveEpochFence;
 use oms_storage_sqlite::SqliteSessionStore;
+use url::Url;
 
 use super::{
     BuiltProvider, ResolvedProviderSpec,
     credentials::{
-        build_account_affinity, build_http_broker, build_redactor_for_secrets, require_first_env,
+        HttpSecret, build_account_affinity, build_http_broker, build_redactor_for_secrets,
+        provider_capabilities, require_first_env,
     },
     discovery::non_empty_env,
     endpoints::normalize_vertex_base_url,
+    replay::session_replay_store,
 };
 use crate::config::OmsResult;
+
+/// Path prefix that the token may be sent to: the publisher models of the project and location.
+fn token_path(endpoint: &Url) -> String {
+    let path = endpoint.path();
+    path.rsplit_once("/models/")
+        .map_or_else(|| path.to_owned(), |(parent, _)| format!("{parent}/models"))
+}
 
 pub(super) fn build_vertex_provider(
     spec: &ResolvedProviderSpec,
@@ -48,7 +58,7 @@ pub(super) fn build_vertex_provider(
         project_id,
         location.clone(),
         spec.model_id.clone(),
-        affinity,
+        affinity.clone(),
         secret_handle.clone(),
     )
     .with_redirect_policy(RedirectPolicy::DenyAll);
@@ -87,20 +97,24 @@ pub(super) fn build_vertex_provider(
     let resolved_url = cfg
         .endpoint_url_for_model(&spec.model_id)
         .map_err(|error| format!("invalid Vertex AI endpoint configuration: {error}"))?;
+    let capabilities = provider_capabilities(resolved_url.as_str(), Some(&secret_handle))?;
     let broker: Arc<dyn HttpCredentialBroker> = build_http_broker(
         epochs.clone(),
         &redactor,
-        Some((
-            secret_handle,
-            access_token,
-            resolved_url.as_str(),
-            Vec::new(),
-        )),
+        Some(HttpSecret {
+            handle: secret_handle,
+            value: access_token,
+            target_url: resolved_url.as_str(),
+            allowed_paths: vec![token_path(&resolved_url)],
+            provider: PROVIDER_MODULE_ID,
+            account: affinity,
+        }),
     )? as _;
 
     let provider = VertexGeminiProvider::new(cfg, broker)
         .map_err(|error| format!("failed to construct VertexGeminiProvider: {error}"))?
         .with_epoch_provider(Arc::new(epochs))
+        .with_replay_store(session_replay_store(&store, session_id, &redactor))
         .with_contribution_resolver(Arc::new(SqliteContributionResolver::new(
             store,
             session_id,
@@ -111,5 +125,27 @@ pub(super) fn build_vertex_provider(
         spec: spec.clone(),
         provider: Arc::new(provider),
         redactor,
+        capabilities,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_token_is_limited_to_the_models_of_the_project() {
+        let config = VertexGeminiConfig::new(
+            "my-project",
+            VertexLocation::Global,
+            "gemini-3-pro",
+            build_account_affinity("account").unwrap(),
+            SecretHandleId::new("vertex-oauth-token").unwrap(),
+        )
+        .with_endpoint_override("https://gateway.example/vertex/v1");
+        assert_eq!(
+            token_path(&config.endpoint_url_for_model("gemini-3-pro").unwrap()),
+            "/vertex/v1/projects/my-project/locations/global/publishers/google/models"
+        );
+    }
 }

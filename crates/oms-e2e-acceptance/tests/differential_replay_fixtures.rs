@@ -2,7 +2,7 @@
 //! (§4.4 Slot 1, §6.2, Astra 6.3 R9–R11 & R25).
 //!
 //! Exercises the real `oms-provider-anthropic`, `oms-provider-openai`, `oms-provider-google`,
-//! and `oms-kernel` implementations side-by-side across 5 conformance fixtures:
+//! and `oms-kernel` implementations side-by-side across 6 conformance fixtures:
 //!
 //! 1. `fixture_1_anthropic_signed_replay_and_cross_provider_switch`:
 //!    Anthropic SSE capture with empty-text signed `thinking` + non-empty signed `thinking` +
@@ -34,6 +34,10 @@
 //!    `AuthorizationDomain`, secret handles, and session mutation leases, and proving that
 //!    changing model, tool schemas, system instructions, or account affinity changes
 //!    `PromptPrefixFingerprint` and recomputes cache eligibility across all three providers.
+//! 6. `fixture_6_a_call_without_a_native_id_is_replayed_through_providers_that_need_one`:
+//!    Google leaves out the call ID. A later request to `OpenAI`, Anthropic or Bedrock carries
+//!    one derived ID in the call and in its result, while a batch that such a provider itself
+//!    returns without IDs is still refused.
 
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test code")]
@@ -63,7 +67,7 @@ use oms_kernel::{
     delegate_capabilities, delegate_strict_attenuate, plan_compaction,
 };
 use oms_provider_anthropic::{
-    AnthropicCacheTtl, AnthropicMessagesConfig, AnthropicMessagesProvider,
+    AnthropicCacheTtl, AnthropicMessagesConfig, AnthropicMessagesProvider, AnthropicReplyBlock,
     AnthropicSignedBlockKind, AnthropicSignedBlocksPayload, AnthropicThinkingConfig,
     BreakpointTarget, CACHE_LOOKBACK_BLOCKS, COMPACTION_BETA, DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT,
     EncodeOptions as AnthropicEncodeOptions, FixedClock as AnthropicFixedClock,
@@ -71,6 +75,10 @@ use oms_provider_anthropic::{
     VerbatimJson, VerbatimSignedBlock,
     compute_projection_digest as compute_anthropic_projection_digest,
     encode_messages_request_with_options, store_verified_payload as store_anthropic_payload,
+};
+use oms_provider_bedrock::{
+    BedrockAuthMode, BedrockConfig, EncodeOptions as BedrockEncodeOptions,
+    encode_converse_request_with_options,
 };
 use oms_provider_google::{
     DEFAULT_GOOGLE_API_BASE_URL, EncodeOptions as GoogleEncodeOptions,
@@ -942,6 +950,12 @@ async fn fixture_2_anthropic_cache_breakpoint_exhaustion_and_20_block_lookback()
         }
     }
 
+    let tools = vec![
+        sample_tool("read_file", "path"),
+        sample_tool("list_dir", "dir"),
+        sample_tool("grep_code", "pattern"),
+    ];
+
     // Store a verified SignedBlock ReplayAttachment for Turn 4 (`signed_assistant_entry`)
     // containing 2 non-cacheable blocks (`thinking` + `redacted_thinking`).
     let signed_payload = AnthropicSignedBlocksPayload {
@@ -966,18 +980,40 @@ async fn fixture_2_anthropic_cache_breakpoint_exhaustion_and_20_block_lookback()
                 .unwrap(),
             },
         ],
+        layout: vec![AnthropicReplyBlock::Signed, AnthropicReplyBlock::Signed],
     };
     let signed_blob_ref = store_anthropic_payload(
         Some(provider.replay_store().as_ref()),
         serde_json::to_vec(&signed_payload).unwrap(),
     )
     .unwrap();
+    // The blocks are valid only after the request that they answered.
+    let request_messages = messages
+        .iter()
+        .take_while(|message| message.entry_id < signed_assistant_entry)
+        .cloned()
+        .collect();
+    let turn4_request = make_plan(
+        2,
+        4,
+        "claude-sonnet-4-5",
+        "domain-fixture-2",
+        request_messages,
+        tools.clone(),
+    );
+    let turn4_prefix = encode_messages_request_with_options(
+        provider.config(),
+        &turn4_request,
+        &AnthropicEncodeOptions::new(),
+    )
+    .unwrap()
+    .prefix_digest;
     let turn4_signed_attachment = ReplayAttachment {
         owner: ModuleId::new(ANTHROPIC_PROVIDER_ID).unwrap(),
         format_version: semver::Version::parse(PROVIDER_ATTACHMENT_VERSION).unwrap(),
         scope: "turn:4:signed_blocks".to_owned(),
         covered_entries: vec![signed_assistant_entry],
-        base_projection_digest: ContentDigest::sha256_of(b"turn4-base"),
+        base_projection_digest: turn4_prefix,
         compatibility_key: config.compatibility_key(),
         payload_ref: signed_blob_ref,
         replay_mode: ReplayMode::SignedBlock,
@@ -1073,11 +1109,6 @@ async fn fixture_2_anthropic_cache_breakpoint_exhaustion_and_20_block_lookback()
         batch_results_first_half,
     ));
 
-    let tools = vec![
-        sample_tool("read_file", "path"),
-        sample_tool("list_dir", "dir"),
-        sample_tool("grep_code", "pattern"),
-    ];
     let mut plan = make_plan(
         2,
         15,
@@ -1125,15 +1156,20 @@ async fn fixture_2_anthropic_cache_breakpoint_exhaustion_and_20_block_lookback()
         batch16_tool_entry_b,
     ]));
 
-    // Protected spans MUST cover leading System entry 1, signed Turn 4 entry, and trailing 16-tool exchange.
+    // Protected spans MUST cover leading System entry 1 and the trailing 16-tool exchange.
     let covers_entry = |spans: &[SpanRange], id: u64| {
         spans
             .iter()
             .any(|span| span.start_entry <= id && id <= span.end_entry)
     };
     assert!(covers_entry(&constraints.protected_spans, 1));
-    assert!(covers_entry(
+    // The request of Turn 4 is finished: compaction may drop its signed reply, but not rewrite it.
+    assert!(!covers_entry(
         &constraints.protected_spans,
+        signed_assistant_entry
+    ));
+    assert!(!covers_entry(
+        &constraints.permitted_rewrite_regions,
         signed_assistant_entry
     ));
     assert!(covers_entry(
@@ -1729,19 +1765,25 @@ async fn fixture_3_openai_native_compaction_replace_prefix_vs_append_delta() {
     );
 
     // Request #5 (index 4): Expired continuation fallback -> ZERO `previous_response_id`,
-    // ZERO pruned prefix turns, ZERO duplicate entries, ZERO encrypted reasoning plaintext leakage!
+    // ZERO pruned prefix turns, ZERO duplicate entries. Only the encrypted reasoning item of the
+    // retained reply goes back, verbatim.
     let expired_raw = std::str::from_utf8(&all_captured[4].body).unwrap();
     let expired_wire: Value = serde_json::from_slice(&all_captured[4].body).unwrap();
     assert!(expired_wire.get("previous_response_id").is_none());
 
     let fallback_inputs = expired_wire["input"].as_array().unwrap();
-    // Exact 5 non-duplicated canonical messages:
+    // Exact 6 non-duplicated input items:
     // [0] system (entry 1)
     // [1] developer compaction checkpoint (entry 10)
     // [2] retained user message (entry 6)
-    // [3] assistant visible text from entry 11 (reasoning stripped!)
-    // [4] delta user message (entry 12)
-    assert_eq!(fallback_inputs.len(), 5);
+    // [3] encrypted reasoning item of entry 11
+    // [4] its visible text
+    // [5] delta user message (entry 12)
+    assert_eq!(fallback_inputs.len(), 6);
+    assert_eq!(
+        fallback_inputs[3]["encrypted_content"],
+        "gAAAAAB_OPENAI_ENCRYPTED_REASONING_T3_CIPHERTEXT"
+    );
     assert_eq!(
         expired_raw
             .matches("RETAINED_USER_TURN: Design module v2 cleanly.")
@@ -1763,14 +1805,12 @@ async fn fixture_3_openai_native_compaction_replace_prefix_vs_append_delta() {
         "call_oa_prefix_1",
         "ENCRYPTED_REASONING_T1_SUMMARY_DO_NOT_LEAK",
         "gAAAAAB_OPENAI_ENCRYPTED_REASONING_T1_CIPHERTEXT",
-        "ENCRYPTED_REASONING_T3_POST_COMPACT_SECRET",
-        "gAAAAAB_OPENAI_ENCRYPTED_REASONING_T3_CIPHERTEXT",
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     ] {
         assert!(
             !expired_raw.contains(forbidden),
-            "OpenAI expired fallback leaked pruned prefix or encrypted reasoning `{forbidden}`!\nbody={expired_raw}"
+            "OpenAI expired fallback leaked pruned prefix `{forbidden}`!\nbody={expired_raw}"
         );
     }
 }
@@ -2875,4 +2915,205 @@ async fn fixture_5_subagent_six_identity_separation_and_fork_cache_eligibility()
         evaluate_declarative_subagent_cache(catalog_rule, &parent_ident, &fork_other_account),
         SubagentCacheDecision::IsolatedNoCacheSharing
     );
+}
+
+// ============================================================================
+// FIXTURE 6: Calls Without a Native ID in Requests to Providers That Need One
+// ============================================================================
+
+/// Every string stored under `key` anywhere in `body`.
+fn strings_under(body: &Value, key: &str) -> Vec<String> {
+    match body {
+        Value::Object(map) => map
+            .iter()
+            .flat_map(|(name, value)| match value {
+                Value::String(text) if name == key => vec![text.clone()],
+                _ => strings_under(value, key),
+            })
+            .collect(),
+        Value::Array(items) => items
+            .iter()
+            .flat_map(|item| strings_under(item, key))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn fixture_6_a_call_without_a_native_id_is_replayed_through_providers_that_need_one() {
+    let tools = vec![sample_tool("read_file", "path")];
+    let account = || ProviderAccountAffinity::new("acct-fixture-6").unwrap();
+    let secret = || SecretHandleId::new("secret-fixture-6").unwrap();
+
+    // 1. Google answers with a call that has no ID.
+    let google_url = format!(
+        "{DEFAULT_GOOGLE_API_BASE_URL}/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+    );
+    let google_sse = "data: {\"responseId\":\"gem_no_id\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"read_file\",\"args\":{\"path\":\"Cargo.toml\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":3,\"totalTokenCount\":12}}\n\n";
+    let google = GoogleGeminiProvider::new(
+        GoogleGeminiConfig::new(
+            DEFAULT_GOOGLE_API_BASE_URL,
+            "gemini-2.5-pro",
+            account(),
+            secret(),
+        ),
+        Arc::new(RecordingHttpBroker::new(vec![sse_response(
+            &google_url,
+            google_sse,
+        )])),
+    )
+    .unwrap();
+    let user = canonical_msg(
+        1,
+        None,
+        1,
+        MessageRole::User,
+        vec![ContentBlock::Text {
+            text: "Inspect Cargo.toml".to_owned(),
+        }],
+    );
+    let first_plan = make_plan(
+        6,
+        1,
+        "gemini-2.5-pro",
+        "domain-fixture-6",
+        vec![user.clone()],
+        tools.clone(),
+    );
+    let (event_tx, _event_rx) = mpsc::channel(32);
+    let answer = google.stream_turn(first_plan, event_tx).await.unwrap();
+    assert_eq!(answer.tool_calls.len(), 1);
+    let call = &answer.tool_calls[0];
+    assert_eq!(call.provider_call_id, None);
+
+    let messages = vec![
+        user,
+        canonical_msg(
+            2,
+            Some(1),
+            1,
+            MessageRole::Assistant,
+            answer.assistant_content.clone(),
+        ),
+        canonical_msg(
+            3,
+            Some(2),
+            1,
+            MessageRole::Tool,
+            vec![ContentBlock::ToolResult(ToolResultBlock {
+                logical_call_id: call.logical_call_id,
+                provider_call_id: None,
+                provider_item_id: None,
+                tool_name: "read_file".to_owned(),
+                outcome: ToolOutcome::Completed {
+                    output: ToolOutput::text("[package]"),
+                },
+            })],
+        ),
+    ];
+    let plan_for = |model: &str| {
+        let mut plan = make_plan(
+            6,
+            2,
+            model,
+            "domain-fixture-6",
+            messages.clone(),
+            tools.clone(),
+        );
+        plan.replay_attachments
+            .clone_from(&answer.replay_attachments);
+        plan
+    };
+    let derived_id = format!("oms_call_{}", call.logical_call_id.as_u64());
+
+    // 2. Each request names the call and its result with the same derived ID.
+    let openai_config = OpenAiResponsesConfig::new(
+        DEFAULT_OPENAI_RESPONSES_ENDPOINT,
+        "gpt-5.4",
+        account(),
+        secret(),
+    );
+    let openai_body = encode_responses_request_with_options(
+        &openai_config,
+        &plan_for("gpt-5.4"),
+        &OpenAiEncodeOptions::new(1_760_000_600_000),
+    )
+    .unwrap()
+    .body;
+    assert_eq!(
+        strings_under(&openai_body, "call_id"),
+        [derived_id.as_str(), derived_id.as_str()],
+        "{openai_body}"
+    );
+
+    let anthropic_config = AnthropicMessagesConfig::new(
+        DEFAULT_ANTHROPIC_MESSAGES_ENDPOINT,
+        "claude-sonnet-4-5",
+        account(),
+        secret(),
+    );
+    let anthropic_body = encode_messages_request_with_options(
+        &anthropic_config,
+        &plan_for("claude-sonnet-4-5"),
+        &AnthropicEncodeOptions::new(),
+    )
+    .unwrap()
+    .body;
+    assert_eq!(
+        strings_under(&anthropic_body, "id"),
+        [derived_id.as_str()],
+        "{anthropic_body}"
+    );
+    assert_eq!(
+        strings_under(&anthropic_body, "tool_use_id"),
+        [derived_id.as_str()],
+        "{anthropic_body}"
+    );
+
+    let bedrock_model = "us.anthropic.claude-sonnet-4-20250514-v1:0";
+    let bedrock_config = BedrockConfig::new(
+        "us-east-1",
+        bedrock_model,
+        account(),
+        BedrockAuthMode::BearerToken {
+            secret_handle: secret(),
+        },
+    );
+    let bedrock_body = encode_converse_request_with_options(
+        &bedrock_config,
+        &plan_for(bedrock_model),
+        &BedrockEncodeOptions::default(),
+    )
+    .unwrap()
+    .body;
+    assert_eq!(
+        strings_under(&bedrock_body, "toolUseId"),
+        [derived_id.as_str(), derived_id.as_str()],
+        "{bedrock_body}"
+    );
+
+    // 3. OpenAI must send IDs itself, so its own call without one is refused before execution.
+    let malformed_sse = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_no_id\",\"status\":\"in_progress\"}}\n\n",
+        "event: response.output_item.done\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"Cargo.toml\\\"}\"}}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_no_id\",\"status\":\"completed\",\"usage\":{\"input_tokens\":9,\"output_tokens\":3}}}\n\n"
+    );
+    let openai = OpenAiResponsesProvider::new(
+        openai_config,
+        Arc::new(RecordingHttpBroker::new(vec![sse_response(
+            DEFAULT_OPENAI_RESPONSES_ENDPOINT,
+            malformed_sse,
+        )])),
+    )
+    .unwrap();
+    let (event_tx, _event_rx) = mpsc::channel(32);
+    let refused = openai
+        .stream_turn(plan_for("gpt-5.4"), event_tx)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("call_id"), "{refused}");
 }

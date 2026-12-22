@@ -16,7 +16,9 @@ mod session_list;
 
 use std::{
     io::Write,
+    pin::pin,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 pub use oms_admin::{
@@ -30,22 +32,32 @@ use oms_admin::{
 };
 use oms_contracts::{EngineEvent, TokenUsage};
 use oms_runtime::{AutoApproveTrustedChannel, DenyAllApprovalChannel};
-use oms_sdk::TrustedApprovalChannel;
+use oms_sdk::{CancelSignal, TrustedApprovalChannel};
 use serde::Serialize;
 
 pub use self::{
     admin_commands::{
         run_build_profile, run_profile_show, run_session_import_v3, run_session_move,
         run_session_recover_move, run_store_grant, run_store_init_dev, run_store_install,
-        run_store_publish_dev,
+        run_store_publish_dev, run_store_revoke,
     },
     session_list::run_session_list,
 };
 use crate::{
     config::{OmsNextConfig, OmsResult},
     providers::ThinkingDeltaHook,
-    runtime_stack::{RuntimeLaunchOptions, build_runtime_stack, scrub_with_redactor},
+    runtime_stack::{
+        RuntimeLaunchOptions, SESSION_FLUSH_LIMIT, ShutdownReport, build_runtime_stack,
+        scrub_with_redactor,
+    },
+    termination::interrupted,
 };
+
+/// Longest wait for the turn to end after a signal. A tool that ignores its cancel signal is
+/// then dropped, which kills its processes.
+const CANCELLED_TURN_TIMEOUT: Duration = Duration::from_secs(3);
+/// Longest wait for the tools of the session to stop after a signal.
+const CANCELLED_TOOLS_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Serialize)]
 struct RunTurnOutput {
@@ -92,6 +104,9 @@ pub(crate) fn print_notices(notices: &[String]) {
 }
 
 /// Execute a single durable turn via `build_runtime_stack`, streaming live text deltas to stdout.
+///
+/// SIGINT, SIGTERM and SIGHUP cancel the turn, so that the session records how it ended. A second
+/// signal ends the turn at once.
 pub async fn run_single_turn(
     cfg: &OmsNextConfig,
     opts: RuntimeLaunchOptions,
@@ -109,15 +124,20 @@ pub async fn run_single_turn(
         }
     });
 
-    let approval_channel: Arc<dyn TrustedApprovalChannel> = if opts.auto_approve || opts.yolo {
+    // With `--yolo` only a restricted path still asks, and nobody can answer here.
+    let approval_channel: Arc<dyn TrustedApprovalChannel> = if opts.auto_approve {
         Arc::new(AutoApproveTrustedChannel)
     } else {
         Arc::new(DenyAllApprovalChannel::default())
     };
 
-    let mut stack = build_runtime_stack(cfg, &opts, approval_channel, None, Some(thinking_hook))
-        .await
-        .map_err(|error| clean_terminal_text(&error))?;
+    let mut signal = pin!(interrupted());
+    let built = tokio::select! {
+        biased;
+        message = &mut signal => return Err(message),
+        built = build_runtime_stack(cfg, &opts, approval_channel, None, Some(thinking_hook)) => built,
+    };
+    let mut stack = built.map_err(|error| clean_terminal_text(&error))?;
     print_notices(&stack.skipped_notices);
 
     let mut event_rx = stack.coordinator.subscribe_events();
@@ -235,8 +255,43 @@ pub async fn run_single_turn(
         stats
     });
 
-    let turn_res = stack.coordinator.run_turn(prompt).await;
-    let shutdown_res = stack.shutdown_gracefully().await;
+    let (cancel_tx, cancel_signal) = CancelSignal::channel();
+    let turn_end;
+    {
+        let mut turn = pin!(
+            stack
+                .coordinator
+                .run_turn_cancellable(prompt, cancel_signal)
+        );
+        turn_end = tokio::select! {
+            biased;
+            message = &mut signal => {
+                cancel_tx.send_replace(true);
+                tokio::select! {
+                    biased;
+                    _ = &mut turn => {}
+                    _ = interrupted() => {}
+                    () = tokio::time::sleep(CANCELLED_TURN_TIMEOUT) => {}
+                }
+                Err(message)
+            }
+            result = &mut turn => Ok(result),
+        };
+    }
+    let shutdown_report = if turn_end.is_ok() {
+        tokio::select! {
+            biased;
+            _ = &mut signal => ShutdownReport::default(),
+            result = stack.shutdown_gracefully() => result,
+        }
+    } else {
+        tokio::time::timeout(
+            SESSION_FLUSH_LIMIT + CANCELLED_TOOLS_TIMEOUT,
+            stack.shutdown_gracefully(),
+        )
+        .await
+        .unwrap_or_default()
+    };
 
     let session_id = stack.session_id.as_u64();
     let branch_id = stack.branch_id.as_u64();
@@ -248,12 +303,18 @@ pub async fn run_single_turn(
     drop(stack);
     let stream_stats = event_task.await.unwrap_or_default();
 
-    if let Err(err) = shutdown_res {
-        let scrubbed = scrub_with_redactor(&redactor, &err);
+    for error in &shutdown_report.errors {
+        let scrubbed = scrub_with_redactor(&redactor, error);
         eprintln!("[warning:shutdown] {}", clean_terminal_text(&scrubbed));
     }
+    if let Some(notice) = shutdown_report
+        .observer_losses
+        .and_then(|report| report.notice())
+    {
+        print_notices(&[notice]);
+    }
 
-    let summary = turn_res.map_err(|error| {
+    let summary = turn_end?.map_err(|error| {
         let raw = format!("turn execution failed: {error}");
         clean_terminal_text(&scrub_with_redactor(&redactor, &raw))
     })?;

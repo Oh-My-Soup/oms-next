@@ -22,7 +22,9 @@ pub mod provider_listing;
 pub mod providers;
 pub mod runtime_stack;
 pub mod termination;
+pub mod tool_config;
 pub mod tool_listing;
+pub mod tool_processes;
 pub mod tools;
 
 #[cfg(feature = "frontend-tui")]

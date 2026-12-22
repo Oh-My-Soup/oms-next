@@ -19,7 +19,9 @@ use crate::{
     },
     provider_listing::format_provider_line,
     providers::{ProviderStatus, discover_provider_statuses},
-    runtime_stack::{is_wss_url, resolve_observer_ws_url},
+    runtime_stack::{
+        ObserverLossReport, is_wss_url, last_observer_losses, resolve_observer_ws_url,
+    },
     tool_listing::format_tool_line,
     tools::{ToolPackInfo, all_tool_infos},
 };
@@ -28,7 +30,7 @@ use crate::{
 const TOTAL_VERUS_KERNELS: usize = 8;
 
 /// Total machine-checked Verus proofs across all 8 kernels.
-pub(crate) const TOTAL_VERUS_PROOFS: usize = 1_315;
+pub(crate) const TOTAL_VERUS_PROOFS: usize = 1_329;
 
 #[derive(Debug, Serialize)]
 struct VerusKernelStatus {
@@ -83,6 +85,16 @@ struct ObserverSlotReport {
     ws_url_configured: bool,
     /// `None` when no address is configured.
     ws_url_supported: Option<bool>,
+    /// What the observer lost in the last session that had an address.
+    last_session_losses: Option<ObserverLossReport>,
+}
+
+/// Rules of the user config that limit what tools may do.
+#[derive(Debug, Serialize)]
+struct ToolRulesReport {
+    denied_tools: Vec<String>,
+    restricted_paths: Vec<String>,
+    shell_sandbox: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -117,11 +129,20 @@ struct DoctorReport {
     modules: ModulesSummary,
     providers: Vec<ProviderStatus>,
     tools: Vec<ToolPackInfo>,
+    tool_rules: ToolRulesReport,
     memory: MemorySlotReport,
     observer: ObserverSlotReport,
     middleware: MiddlewareSlotReport,
     frontends: FrontendsSlotReport,
     paths: PathsReport,
+}
+
+fn list_or_none(items: &[String]) -> String {
+    if items.is_empty() {
+        "none".to_owned()
+    } else {
+        items.join(", ")
+    }
 }
 
 fn verus_kernel_statuses() -> VerusSummary {
@@ -297,6 +318,13 @@ pub fn run_doctor(
         observational_compiled: cfg!(feature = "observer-observational"),
         ws_url_configured: observer_ws_url.is_some(),
         ws_url_supported: observer_ws_url.as_deref().map(|url| !is_wss_url(url)),
+        last_session_losses: last_observer_losses(data_dir),
+    };
+
+    let tool_rules = ToolRulesReport {
+        denied_tools: cfg.denied_tools.clone(),
+        restricted_paths: cfg.restricted_paths.clone(),
+        shell_sandbox: cfg.shell_sandbox.as_str(),
     };
 
     let middleware = MiddlewareSlotReport {
@@ -322,6 +350,7 @@ pub fn run_doctor(
         modules,
         providers,
         tools,
+        tool_rules,
         memory,
         observer,
         middleware,
@@ -427,6 +456,17 @@ pub fn run_doctor(
         println!("{}", format_tool_line(tool));
     }
 
+    println!("\n◆ Tool Rules:");
+    println!("  shell_sandbox    : {}", report.tool_rules.shell_sandbox);
+    println!(
+        "  denied_tools     : {}",
+        list_or_none(&report.tool_rules.denied_tools)
+    );
+    println!(
+        "  restricted_paths : {}",
+        list_or_none(&report.tool_rules.restricted_paths)
+    );
+
     println!("\n◆ Memory, Observer, Middleware & Frontends:");
     println!(
         "  {} memory     : configured={}  active={}  mnemopi_compiled={}",
@@ -454,6 +494,9 @@ pub fn run_doctor(
             None => "local-outbox",
         }
     );
+    if let Some(losses) = &report.observer.last_session_losses {
+        println!("               : session #{}: {losses}", losses.session_id);
+    }
     println!(
         "  {} middleware : compiled={}  mode={}",
         if report.middleware.compiled {

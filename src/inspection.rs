@@ -54,7 +54,7 @@ pub struct BoardSummaryReport {
     pub hint: Option<String>,
 }
 
-fn format_scope_label(scope: &ExecutionContextScope) -> String {
+pub(crate) fn format_scope_label(scope: &ExecutionContextScope) -> String {
     match scope {
         ExecutionContextScope::UserGlobal => "user_global".to_owned(),
         ExecutionContextScope::Profile { profile_id } => format!("profile:{profile_id}"),

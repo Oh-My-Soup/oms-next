@@ -1,12 +1,14 @@
 //! Runs one user prompt as a turn.
 
 use std::{
-    sync::{Arc, atomic::Ordering},
+    future::pending,
+    sync::{Arc, Mutex, PoisonError, atomic::Ordering},
     time::Instant,
 };
 
 use oms_contracts::{EngineEvent, RunId, SessionId, TurnId};
 use oms_frontend_tui::{InteractiveRuntimeUpdate, NoticeLevel};
+use oms_runtime::{ActiveRunHandle, RuntimeError};
 use oms_sdk::CancelSignal;
 use tokio::sync::watch;
 
@@ -17,6 +19,25 @@ use super::{
     wait_for_shutdown,
 };
 use crate::runtime_stack::scrub_with_redactor;
+
+/// Waits until the user cancels the run that is active at that time.
+async fn wait_for_turn_cancel(
+    cancel_rx: &mut watch::Receiver<Option<RunId>>,
+    active_run: &Mutex<Option<ActiveRunHandle>>,
+) {
+    while cancel_rx.changed().await.is_ok() {
+        let requested = *cancel_rx.borrow_and_update();
+        let active = active_run
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map(|run| run.run_id);
+        // A request can arrive after its run ended and the next one started.
+        if requested.is_some() && requested == active {
+            return;
+        }
+    }
+    pending::<()>().await;
+}
 
 /// Returns `true` if shutdown was signaled while processing the prompt.
 #[expect(
@@ -61,12 +82,18 @@ pub(super) async fn handle_user_prompt(
     let metrics = Arc::clone(&live.metrics);
     metrics.reset_for_turn();
 
-    // Wire cooperative `CancelSignal` so shutdown cancels cleanly without dropping
+    // Wire cooperative `CancelSignal` so `Esc` and shutdown cancel cleanly without dropping
     // `coordinator.run_turn_cancellable` mid-flight across SQLite commits.
     let (cancel_tx, cancel_signal) = CancelSignal::channel();
     let mut cancel_shutdown_rx = shutdown_rx.clone();
+    let mut turn_cancel_rx = state.turn_cancel_rx.clone();
+    turn_cancel_rx.mark_unchanged();
+    let active_run = live.stack.coordinator.active_run_tracker();
     let cancel_watcher = tokio::spawn(async move {
-        wait_for_shutdown(&mut cancel_shutdown_rx).await;
+        tokio::select! {
+            () = wait_for_shutdown(&mut cancel_shutdown_rx) => {}
+            () = wait_for_turn_cancel(&mut turn_cancel_rx, &active_run) => {}
+        }
         let _ = cancel_tx.send(true);
     });
 
@@ -167,13 +194,18 @@ pub(super) async fn handle_user_prompt(
             let saw_terminal = metrics.last_terminal_run_id.load(Ordering::Acquire) != 0;
             if !saw_terminal {
                 let msg = scrub_with_redactor(&redactor, &err.to_string());
+                let code = if matches!(err, RuntimeError::Cancelled) {
+                    "CANCELLED"
+                } else {
+                    "TURN_ERROR"
+                };
                 let _ = state
                     .update_tx
                     .send(InteractiveRuntimeUpdate::Engine(EngineEvent::TurnFailed {
                         session_id: sid,
                         run_id: RunId::initial(),
                         turn_id: TurnId::initial(),
-                        code: "TURN_ERROR".to_owned(),
+                        code: code.to_owned(),
                         message: msg,
                     }))
                     .await;
@@ -182,4 +214,37 @@ pub(super) async fn handle_user_prompt(
     }
 
     *shutdown_rx.borrow()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::time::timeout;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn only_a_request_for_the_active_run_cancels_it() {
+        let (cancel_tx, mut cancel_rx) = watch::channel(None);
+        let active_run = Mutex::new(Some(ActiveRunHandle {
+            run_id: RunId::new(2),
+            turn_id: TurnId::new(5),
+        }));
+
+        cancel_tx.send(Some(RunId::new(1))).unwrap();
+        let stale = timeout(
+            Duration::from_millis(20),
+            wait_for_turn_cancel(&mut cancel_rx, &active_run),
+        );
+        assert!(stale.await.is_err(), "run 1 has already ended");
+
+        cancel_tx.send(Some(RunId::new(2))).unwrap();
+        timeout(
+            Duration::from_secs(5),
+            wait_for_turn_cancel(&mut cancel_rx, &active_run),
+        )
+        .await
+        .unwrap();
+    }
 }

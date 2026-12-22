@@ -18,7 +18,7 @@ mod reports;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use oms_contracts::{BranchId, EngineEvent, LeaseEpoch, SessionId};
+use oms_contracts::{BranchId, EngineEvent, LeaseEpoch, RunId, SessionId};
 use oms_frontend_tui::{
     ComposerShapeId, InteractiveRuntimeUpdate, InteractiveTuiSession, NoticeLevel, OmsTheme,
     ThinkingEffort, TrustedTuiApprovalChannel, UiChromeConfig, WorkerRequest,
@@ -36,14 +36,16 @@ use self::{
 use crate::{
     config::{OmsNextConfig, OmsResult, detect_git_status},
     modules::{all_module_entries, compiled_module_features},
-    runtime_stack::RuntimeLaunchOptions,
+    ops::print_notices,
+    runtime_stack::{RuntimeLaunchOptions, SESSION_FLUSH_LIMIT},
     termination::interrupted,
 };
 
 const LEAN_CORE_MODEL_LABEL: &str = "lean core (run /provider or oms-next init)";
 const OFFLINE_MODEL_LABEL: &str = "offline";
 const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 131_072;
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+/// Longest wait for the running turn to end when the UI closes.
+const TURN_END_LIMIT: Duration = Duration::from_secs(3);
 
 struct TuiWorkerState {
     cfg: OmsNextConfig,
@@ -51,6 +53,8 @@ struct TuiWorkerState {
     opts: RuntimeLaunchOptions,
     approval_impl: Arc<dyn TrustedApprovalChannel>,
     update_tx: mpsc::Sender<InteractiveRuntimeUpdate>,
+    /// The run that the user cancels with `Esc`.
+    turn_cancel_rx: watch::Receiver<Option<RunId>>,
     active: Option<LiveStackHandle>,
     current_effort: ThinkingEffort,
     current_goal: Option<String>,
@@ -102,6 +106,8 @@ pub async fn run_interactive_tui(
     let (req_tx, mut req_rx) = mpsc::channel::<WorkerRequest>(32);
     let (unused_prompt_tx, _unused_prompt_rx) = mpsc::channel::<String>(1);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    // The worker is busy while a turn runs, so a request to cancel it has its own channel.
+    let (turn_cancel_tx, turn_cancel_rx) = watch::channel(None);
 
     let (git_branch, git_dirty) = detect_git_status(&opts.workspace).await;
     let home_dir = std::env::var("HOME").ok();
@@ -228,6 +234,7 @@ pub async fn run_interactive_tui(
         opts,
         approval_impl,
         update_tx,
+        turn_cancel_rx,
         active: initial_active,
         current_effort: thinking_effort,
         current_goal: initial_goal,
@@ -250,7 +257,7 @@ pub async fn run_interactive_tui(
                             }
                         }
                         Some(WorkerRequest::Command(cmd)) => {
-                            if handle_runtime_command(&mut worker_state, &cmd, &mut shutdown_rx).await {
+                            if Box::pin(handle_runtime_command(&mut worker_state, &cmd, &mut shutdown_rx)).await {
                                 break;
                             }
                         }
@@ -260,12 +267,13 @@ pub async fn run_interactive_tui(
             }
         }
 
-        teardown_live_stack(worker_state.active.take(), None).await;
+        teardown_live_stack(worker_state.active.take()).await
     });
 
     let mut tui_session =
         InteractiveTuiSession::new(chrome, approval_driver, update_rx, unused_prompt_tx)
-            .with_worker_request_tx(req_tx);
+            .with_worker_request_tx(req_tx)
+            .with_turn_cancel_tx(turn_cancel_tx);
     tui_session.state.dock.status_label = initial_status_label;
 
     // Dropping `run_terminal` restores the terminal. Ctrl-C is a key press here, so SIGINT only
@@ -283,11 +291,10 @@ pub async fn run_interactive_tui(
     drop(tui_session);
     let _ = shutdown_tx.send(true);
     let abort_handle = worker_handle.abort_handle();
-    if tokio::time::timeout(SHUTDOWN_TIMEOUT, worker_handle)
-        .await
-        .is_err()
-    {
-        abort_handle.abort();
+    match tokio::time::timeout(TURN_END_LIMIT + SESSION_FLUSH_LIMIT, worker_handle).await {
+        Ok(Ok(notice)) => print_notices(notice.as_slice()),
+        Ok(Err(_)) => {}
+        Err(_) => abort_handle.abort(),
     }
 
     run_res
