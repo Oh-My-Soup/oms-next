@@ -16,7 +16,8 @@ use std::{collections::BTreeSet, path::Path, sync::Arc};
 use oms_contracts::{AuthorizationDomain, ExecutionContextScope, PolicyEpoch, ResourceHandleId};
 use oms_kernel::{AuthorityLayers, CapFlags, CapabilitySet, ResourceScope};
 use oms_runtime::{
-    ToolHost, ToolRegistry, WasmComponentConfig, readonly_workspace_authority_layers,
+    ToolHost, ToolRegistry, WasmComponentConfig, canonical_resource_id,
+    readonly_workspace_authority_layers,
 };
 use oms_security_runtime::ConfinedFsCapBroker;
 use oms_store::StoreManager;
@@ -36,7 +37,7 @@ use crate::{
 };
 
 /// Names of the tools that the packs below can register.
-pub(crate) const BUILT_IN_TOOL_IDS: [&str; 12] = [
+pub(crate) const BUILT_IN_TOOL_IDS: [&str; 13] = [
     "beads",
     "board",
     "browser",
@@ -44,6 +45,7 @@ pub(crate) const BUILT_IN_TOOL_IDS: [&str; 12] = [
     "desktop",
     "desktop_observe",
     "disasm",
+    "edit",
     "list_dir",
     "lsp",
     "read_file",
@@ -65,7 +67,7 @@ pub struct ToolPackInfo {
     pub description: &'static str,
 }
 
-/// Complete catalog of all 10 opt-in tool packs with compile-time presence flags.
+/// Complete catalog of all 11 opt-in tool packs with compile-time presence flags.
 pub fn all_tool_infos() -> Vec<ToolPackInfo> {
     vec![
         ToolPackInfo {
@@ -74,6 +76,13 @@ pub fn all_tool_infos() -> Vec<ToolPackInfo> {
             store_module_id: Some("oms/tool-files"),
             compiled: cfg!(feature = "tool-files"),
             description: "Workspace file read/list mediated via ConfinedFsCapBroker",
+        },
+        ToolPackInfo {
+            short_name: "edit",
+            feature: "tool-edit",
+            store_module_id: Some("oms/tool-edit"),
+            compiled: cfg!(feature = "tool-edit"),
+            description: "Hashline anchored code editing tool (PUT/CUT/REM/MV, 4-hex XXH32 tags)",
         },
         ToolPackInfo {
             short_name: "shell",
@@ -154,6 +163,7 @@ pub struct AssembledTools {
 fn normalize_tool_pack_name(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "files" | "tool-files" | "oms/tool-files" => Some("files"),
+        "edit" | "hashline" | "hashline-edit" | "tool-edit" | "oms/tool-edit" => Some("edit"),
         "shell" | "tool-shell" | "oms/tool-shell" => Some("shell"),
         "board" | "beads" | "tool-board" | "oms/tool-board" => Some("board"),
         "mcp" | "mcp-bridge" | "tool-mcp-bridge" | "oms/tool-mcp-bridge" => Some("mcp"),
@@ -174,9 +184,10 @@ fn requested_tool_packs(
     match preset {
         ToolPackPreset::None => Vec::new(),
         ToolPackPreset::Safe => vec!["files", "board"],
-        ToolPackPreset::Standard => vec!["files", "board", "shell"],
+        ToolPackPreset::Standard => vec!["files", "edit", "board", "shell"],
         ToolPackPreset::Full => vec![
             "files",
+            "edit",
             "board",
             "shell",
             "lsp",
@@ -241,6 +252,10 @@ pub async fn assemble_tools(
     let mut skipped_notices = Vec::new();
 
     let requested = requested_tool_packs(preset, &mut skipped_notices);
+    #[cfg(feature = "tool-edit")]
+    let edit_requested = requested.contains(&"edit") && expose_workspace_root;
+    #[cfg(feature = "tool-edit")]
+    let shared_edit_store = edit_requested.then(oms_tool_edit::EditStore::new);
 
     for pack in requested {
         match pack {
@@ -248,13 +263,28 @@ pub async fn assemble_tools(
                 #[cfg(feature = "tool-files")]
                 {
                     if expose_workspace_root {
-                        registry
-                            .register_static(
-                                Arc::new(oms_tool_files::ReadFileTool) as Arc<dyn oms_sdk::Tool>
+                        #[cfg(feature = "tool-edit")]
+                        let read_tool: Arc<dyn oms_sdk::Tool> = if let Some(ref edit_store) =
+                            shared_edit_store
+                        {
+                            let store_for_obs = edit_store.clone();
+                            Arc::new(
+                                oms_tool_files::ObservableReadFileTool::new()
+                                    .with_default_hashline(true)
+                                    .with_observer(Arc::new(move |path, lf_text, displayed| {
+                                        store_for_obs.record_read(path, lf_text, displayed);
+                                    })),
                             )
-                            .map_err(|error| {
-                                format!("failed registering read_file tool: {error}")
-                            })?;
+                        } else {
+                            Arc::new(oms_tool_files::ReadFileTool)
+                        };
+                        #[cfg(not(feature = "tool-edit"))]
+                        let read_tool: Arc<dyn oms_sdk::Tool> =
+                            Arc::new(oms_tool_files::ReadFileTool);
+
+                        registry.register_static(read_tool).map_err(|error| {
+                            format!("failed registering read_file tool: {error}")
+                        })?;
                         registry
                             .register_static(
                                 Arc::new(oms_tool_files::ListDirTool) as Arc<dyn oms_sdk::Tool>
@@ -274,6 +304,34 @@ pub async fn assemble_tools(
                     skipped_notices.push(crate::modules::format_enable_hint(
                         "tool-files",
                         Some("oms/tool-files"),
+                    ));
+                }
+            }
+            "edit" => {
+                #[cfg(feature = "tool-edit")]
+                {
+                    if expose_workspace_root {
+                        let edit_tool = match &shared_edit_store {
+                            Some(store) => {
+                                oms_tool_edit::HashlineEditTool::with_store(store.clone())
+                            }
+                            None => oms_tool_edit::HashlineEditTool::new(),
+                        };
+                        registry
+                            .register_static(Arc::new(edit_tool) as Arc<dyn oms_sdk::Tool>)
+                            .map_err(|error| format!("failed registering edit tool: {error}"))?;
+                    } else {
+                        skipped_notices.push(
+                            "Skipped `edit` (hashline): launched from `$HOME`, which is protected from workspace file writes; launch inside a project directory to enable `edit`."
+                                .to_owned(),
+                        );
+                    }
+                }
+                #[cfg(not(feature = "tool-edit"))]
+                {
+                    skipped_notices.push(crate::modules::format_enable_hint(
+                        "tool-edit",
+                        Some("oms/tool-edit"),
                     ));
                 }
             }
@@ -661,6 +719,7 @@ pub fn build_authority_layers(
             let mut needs_any_resource = false;
             let mut needs_secret_scope = false;
             let mut only_files = !items.is_empty();
+            let mut only_workspace_fs = !items.is_empty();
 
             for raw in items {
                 match normalize_tool_pack_name(raw) {
@@ -669,8 +728,16 @@ pub fn build_authority_layers(
                             flags.fs_read = true;
                         }
                     }
+                    Some("edit") => {
+                        only_files = false;
+                        if expose_workspace_root {
+                            flags.fs_read = true;
+                            flags.fs_write = true;
+                        }
+                    }
                     Some("board") => {
                         only_files = false;
+                        only_workspace_fs = false;
                         flags.fs_read = true;
                         flags.fs_write = true;
                         flags.session_read = true;
@@ -679,6 +746,7 @@ pub fn build_authority_layers(
                     }
                     Some("shell") => {
                         only_files = false;
+                        only_workspace_fs = false;
                         if expose_workspace_root {
                             flags.fs_read = true;
                             flags.fs_write = true;
@@ -689,6 +757,7 @@ pub fn build_authority_layers(
                     }
                     Some(pack @ ("lsp" | "dap")) => {
                         only_files = false;
+                        only_workspace_fs = false;
                         if expose_workspace_root {
                             flags.fs_read = true;
                             flags.process_spawn = true;
@@ -702,6 +771,7 @@ pub fn build_authority_layers(
                     }
                     Some("re-disasm") => {
                         only_files = false;
+                        only_workspace_fs = false;
                         if expose_workspace_root {
                             flags.fs_read = true;
                             flags.fs_write = true;
@@ -712,6 +782,7 @@ pub fn build_authority_layers(
                     }
                     Some("ssh") => {
                         only_files = false;
+                        only_workspace_fs = false;
                         flags.process_spawn = true;
                         flags.network_connect = true;
                         flags.secret_use = true;
@@ -720,18 +791,21 @@ pub fn build_authority_layers(
                     }
                     Some("browser" | "mcp") => {
                         only_files = false;
+                        only_workspace_fs = false;
                         flags.process_spawn = true;
                         flags.network_connect = true;
                         needs_any_resource = true;
                     }
                     Some("desktop") => {
                         only_files = false;
+                        only_workspace_fs = false;
                         flags.process_spawn = true;
                         flags.artifact_read = true;
                         needs_any_resource = true;
                     }
                     _ => {
                         only_files = false;
+                        only_workspace_fs = false;
                     }
                 }
             }
@@ -744,6 +818,8 @@ pub fn build_authority_layers(
                 flags,
                 resource_scope: if needs_any_resource {
                     ResourceScope::Any
+                } else if only_workspace_fs && expose_workspace_root {
+                    ResourceScope::Single(canonical_resource_id(ws_handle.as_str(), ""))
                 } else {
                     ResourceScope::Empty
                 },
@@ -770,12 +846,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_tool_infos_lists_ten_packs() {
+    fn all_tool_infos_lists_eleven_packs() {
         let infos = all_tool_infos();
-        assert_eq!(infos.len(), 10);
+        assert_eq!(infos.len(), 11);
         assert!(infos.iter().any(|info| info.short_name == "files"));
+        assert!(infos.iter().any(|info| info.short_name == "edit"));
         assert!(infos.iter().any(|info| info.short_name == "board"));
         assert!(infos.iter().any(|info| info.short_name == "desktop"));
+    }
+
+    #[test]
+    fn custom_files_and_edit_scopes_strictly_to_workspace_without_exec() {
+        let ws = ResourceHandleId::new("workspace").unwrap();
+        let custom = build_authority_layers(
+            &ws,
+            &ToolPackPreset::Custom(vec!["files".to_owned(), "edit".to_owned()]),
+            true,
+        );
+        let eff = custom.effective();
+        assert!(eff.flags.fs_read);
+        assert!(eff.flags.fs_write);
+        assert!(!eff.flags.process_spawn);
+        assert!(!eff.flags.network_connect);
+        assert_eq!(
+            eff.resource_scope,
+            ResourceScope::Single(canonical_resource_id("workspace", ""))
+        );
     }
 
     #[test]
@@ -793,6 +889,8 @@ mod tests {
             oms_tool_desktop::DESKTOP_OBSERVE_TOOL_ID,
             #[cfg(feature = "tool-desktop")]
             oms_tool_desktop::DESKTOP_TOOL_ID,
+            #[cfg(feature = "tool-edit")]
+            oms_tool_edit::EDIT_TOOL_ID,
             #[cfg(feature = "tool-lsp")]
             oms_tool_lsp::LSP_TOOL_ID,
             #[cfg(feature = "tool-re-disasm")]

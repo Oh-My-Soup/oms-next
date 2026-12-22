@@ -58,7 +58,7 @@ pub struct ModuleCatalogEntry {
     pub compiled: bool,
 }
 
-/// Complete catalog of all 24 optional `Oh-My-Soup/oms-*` modules with compile-time status.
+/// Complete catalog of all 25 optional `Oh-My-Soup/oms-*` modules with compile-time status.
 pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
     vec![
         // --- Slot 1: Providers (9 independent repos) ---
@@ -143,7 +143,7 @@ pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
             description: "xAI Grok API (regional endpoints, conversation affinity)",
             compiled: cfg!(feature = "provider-xai"),
         },
-        // --- Slot 3: Tools (10 independent repos; all but `mcp` also dynamically loadable from stores) ---
+        // --- Slot 3: Tools (11 independent repos; all but `mcp` also dynamically loadable from stores) ---
         ModuleCatalogEntry {
             feature: "tool-files",
             short_name: "files",
@@ -152,6 +152,15 @@ pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
             store_module_id: Some("oms/tool-files"),
             description: "Workspace file read/list mediated via ConfinedFsCapBroker",
             compiled: cfg!(feature = "tool-files"),
+        },
+        ModuleCatalogEntry {
+            feature: "tool-edit",
+            short_name: "edit",
+            repo: "oms-tool-edit",
+            slot: ModuleSlot::Tool,
+            store_module_id: Some("oms/tool-edit"),
+            description: "Hashline anchored code editing tool (PUT/CUT/REM/MV, 4-hex XXH32 tags, atomic writes)",
+            compiled: cfg!(feature = "tool-edit"),
         },
         ModuleCatalogEntry {
             feature: "tool-shell",
@@ -315,6 +324,7 @@ pub fn resolve_module_features(input: &str) -> OmsResult<Vec<&'static str>> {
             .map(|entry| entry.feature)
             .collect()),
         "beads" => Ok(vec!["tool-board"]),
+        "hashline" | "hashline-edit" => Ok(vec!["tool-edit"]),
         "mcp-bridge" | "oms/tool-mcp-bridge" => Ok(vec!["tool-mcp-bridge"]),
         "gemini" => Ok(vec!["provider-google"]),
         "grok" => Ok(vec!["provider-xai"]),

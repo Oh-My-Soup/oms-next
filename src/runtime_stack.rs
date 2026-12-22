@@ -35,8 +35,8 @@ use oms_runtime::{
 };
 use oms_sdk::{SessionStore, TrustedApprovalChannel};
 use oms_security_runtime::{
-    BrokeredRoot, ConfinedFsCapBroker, DEFAULT_MAX_PATTERN_BYTES, LiveEpochFence, LiveEpochs,
-    MIN_REDACTED_KEY_BYTES, ProtectedSecret, StreamingLiteralRedactor,
+    BrokeredRoot, ConfinedFsCapBroker, DEFAULT_MAX_PATTERN_BYTES, DEFAULT_MAX_WRITE_BYTES,
+    LiveEpochFence, LiveEpochs, MIN_REDACTED_KEY_BYTES, ProtectedSecret, StreamingLiteralRedactor,
 };
 use oms_storage_sqlite::SqliteSessionStore;
 use oms_store::{HostGrantStore, StoreManager};
@@ -389,7 +389,7 @@ fn render_system_instructions(
         .map_or_default(|goal| format!("\nActive session goal: {goal}"));
     if expose_workspace_root {
         format!(
-            "You are OMS v2 (oms-next), a formally verified modular Rust coding assistant. Authorized workspace filesystem root_handle is \"{}\"; pass root_handle: \"{}\" when invoking filesystem tools such as read_file or list_dir.{mode_clause}{goal_clause}",
+            "You are OMS v2 (oms-next), a formally verified modular Rust coding assistant. Authorized workspace filesystem root_handle is \"{}\"; pass root_handle: \"{}\" when invoking filesystem tools such as read_file, list_dir, or edit.{mode_clause}{goal_clause}",
             ws_handle.as_str(),
             ws_handle.as_str()
         )
@@ -467,18 +467,40 @@ pub async fn build_runtime_stack(
         epochs,
     } = open_stores(opts, expose_workspace_root)?;
 
-    // 3. Configure confined filesystem capability broker (`"workspace"` handle).
+    // 3. Determine execution mode, tool preset, and least-privilege authority layers BEFORE
+    //    registering the confined workspace root so the broker enforces read-only vs write-enabled
+    //    defense-in-depth at the OS capability boundary too.
+    let mode = opts.mode_override.unwrap_or(cfg.mode);
+    let preset = opts
+        .tools_override
+        .clone()
+        .unwrap_or_else(|| cfg.tool_pack());
     let ws_handle = ResourceHandleId::new("workspace")
         .map_err(|error| format!("invalid workspace handle: {error}"))?;
+    let authority_layers = match mode {
+        ExecutionModeChoice::Plan | ExecutionModeChoice::Explore => {
+            readonly_workspace_authority_layers(&ws_handle)
+        }
+        ExecutionModeChoice::Normal => {
+            tools::build_authority_layers(&ws_handle, &preset, expose_workspace_root)
+        }
+    };
+    let allow_broker_write = expose_workspace_root
+        && mode == ExecutionModeChoice::Normal
+        && authority_layers.effective().flags.fs_write;
+
     let fs_broker = Arc::new(ConfinedFsCapBroker::new(epochs.clone()));
     if expose_workspace_root {
-        let workspace_root = BrokeredRoot::open_default(ws_handle.clone(), &opts.workspace)
+        let mut workspace_root = BrokeredRoot::open_default(ws_handle.clone(), &opts.workspace)
             .map_err(|error| {
                 format!(
                     "failed opening confined workspace root `{}`: {error}",
                     opts.workspace.display()
                 )
             })?;
+        if allow_broker_write {
+            workspace_root = workspace_root.with_write_enabled(DEFAULT_MAX_WRITE_BYTES);
+        }
         fs_broker.register_root(workspace_root);
     }
 
@@ -486,7 +508,6 @@ pub async fn build_runtime_stack(
     let (session_id, branch_id, should_recover) = choose_session(&session_store, opts).await?;
 
     // 5. Resolve & construct active Slot 1 provider behind scoped credential broker.
-    let mode = opts.mode_override.unwrap_or(cfg.mode);
     let effective_agent_dir = opts
         .oms_agent_dir
         .as_deref()
@@ -519,10 +540,6 @@ pub async fn build_runtime_stack(
     )?;
 
     // 6. Assemble Slot 3 static + dynamic store tools.
-    let preset = opts
-        .tools_override
-        .clone()
-        .unwrap_or_else(|| cfg.tool_pack());
     let auth_domain = AuthorizationDomain::new(format!(
         "oms-next:session:{}:branch:{}",
         session_id.as_u64(),
@@ -570,16 +587,6 @@ pub async fn build_runtime_stack(
         Arc::new(AutoApproveTrustedChannel)
     } else {
         approval_channel
-    };
-
-    // Tighten authority layers to read-only when running in Plan/Explore mode for defense-in-depth.
-    let authority_layers = match mode {
-        ExecutionModeChoice::Plan | ExecutionModeChoice::Explore => {
-            readonly_workspace_authority_layers(&ws_handle)
-        }
-        ExecutionModeChoice::Normal => {
-            tools::build_authority_layers(&ws_handle, &preset, expose_workspace_root)
-        }
     };
 
     #[cfg(feature = "middleware-core")]

@@ -170,7 +170,7 @@ pub(crate) struct InitArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ModuleCommands {
-    /// List all 24 opt-in modules with compile-time and profile status.
+    /// List all 25 opt-in modules with compile-time and profile status.
     List,
     /// Enable one or more opt-in modules in your profile.
     Enable {

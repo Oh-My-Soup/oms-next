@@ -53,12 +53,12 @@ fn oms_next_bin() -> PathBuf {
 }
 
 #[test]
-fn module_catalog_covers_all_24_opt_in_repos_and_resolves_aliases() {
+fn module_catalog_covers_all_25_opt_in_repos_and_resolves_aliases() {
     let entries = all_module_entries();
     assert_eq!(
         entries.len(),
-        24,
-        "expected 9 providers + 10 tools + 5 other modules"
+        25,
+        "expected 9 providers + 11 tools + 5 other modules"
     );
 
     assert_eq!(
@@ -81,6 +81,11 @@ fn module_catalog_covers_all_24_opt_in_repos_and_resolves_aliases() {
         resolve_module_features("beads").unwrap(),
         vec!["tool-board"]
     );
+    assert_eq!(resolve_module_features("edit").unwrap(), vec!["tool-edit"]);
+    assert_eq!(
+        resolve_module_features("hashline").unwrap(),
+        vec!["tool-edit"]
+    );
     assert_eq!(
         resolve_module_features("mnemopi").unwrap(),
         vec!["memory-mnemopi"]
@@ -90,7 +95,7 @@ fn module_catalog_covers_all_24_opt_in_repos_and_resolves_aliases() {
         vec!["frontend-acp"]
     );
     assert_eq!(resolve_module_features("all-providers").unwrap().len(), 9);
-    assert_eq!(resolve_module_features("all-tools").unwrap().len(), 10);
+    assert_eq!(resolve_module_features("all-tools").unwrap().len(), 11);
     assert!(resolve_module_features("nonexistent-widget").is_err());
 
     let normalized = normalize_feature_list(&[
@@ -337,7 +342,7 @@ fn cli_doctor_init_module_toggle_providers_tools_and_memory_json_roundtrip() {
             >= 5
     );
     assert_eq!(doc_json["providers"].as_array().unwrap().len(), 9);
-    assert_eq!(doc_json["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(doc_json["tools"].as_array().unwrap().len(), 11);
     assert_eq!(
         doc_json["modules"]["compiled_features"]
             .as_array()
@@ -1068,6 +1073,220 @@ async fn cli_run_bedrock_executes_dynamic_aws_profile_sigv4_with_guardrail_again
     );
     let json: Value = serde_json::from_slice(&out.stdout).expect("valid json output");
     assert_eq!(json["final_text"], "Bedrock E2E verified!");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(
+    feature = "provider-openai",
+    feature = "tool-files",
+    feature = "tool-edit"
+))]
+#[tokio::test]
+async fn cli_run_hashline_read_and_edit_via_confined_broker() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let dir = temp_dir("hashline-e2e");
+    let ws = dir.join("proj");
+    let data_dir = dir.join("data");
+    let cfg_path = dir.join("config.toml");
+    fs::create_dir_all(&ws).unwrap();
+    let initial_src = "fn greet() {\n    println!(\"old\");\n}\n";
+    fs::write(ws.join("hello.rs"), initial_src).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        for turn in 0..3_usize {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut tmp = [0_u8; 8192];
+            let mut content_length: Option<usize> = None;
+            let mut header_end: Option<usize> = None;
+            loop {
+                let read_len = sock.read(&mut tmp).await.unwrap();
+                if read_len == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&tmp[..read_len]);
+                if header_end.is_none() {
+                    if let Some(pos) = req_buf.windows(4).position(|win| win == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&req_buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((key, value)) = line.split_once(':') {
+                                if key.eq_ignore_ascii_case("content-length") {
+                                    content_length = value.trim().parse().ok();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let (Some(hend), Some(clen)) = (header_end, content_length) {
+                    if req_buf.len() >= hend + clen {
+                        break;
+                    }
+                }
+            }
+            let body_str =
+                String::from_utf8_lossy(&req_buf[header_end.unwrap_or(0)..]).into_owned();
+
+            let sse = match turn {
+                0 => {
+                    let args = serde_json::json!({
+                        "root_handle": "workspace",
+                        "path": "hello.rs"
+                    })
+                    .to_string();
+                    let ev_add = serde_json::json!({
+                        "type": "response.output_item.added",
+                        "output_index": 0,
+                        "item": {
+                            "type": "function_call",
+                            "id": "fc_1",
+                            "call_id": "call_read_1",
+                            "name": "read_file",
+                            "arguments": ""
+                        }
+                    });
+                    let ev_done = serde_json::json!({
+                        "type": "response.function_call_arguments.done",
+                        "output_index": 0,
+                        "call_id": "call_read_1",
+                        "name": "read_file",
+                        "arguments": args
+                    });
+                    let ev_comp = serde_json::json!({
+                        "type": "response.completed",
+                        "response": { "id": "resp_1", "status": "completed" }
+                    });
+                    format!(
+                        "event: response.output_item.added\ndata: {ev_add}\n\nevent: response.function_call_arguments.done\ndata: {ev_done}\n\nevent: response.completed\ndata: {ev_comp}\n\n"
+                    )
+                }
+                1 => {
+                    let after_marker = body_str
+                        .split_once("[hello.rs#")
+                        .expect("read_file must return hashline [hello.rs#TAG] when edit is active")
+                        .1;
+                    let tag = after_marker
+                        .get(..4)
+                        .expect("hashline tag must have 4 hex chars");
+                    let patch = format!(
+                        "[hello.rs#{tag}]\nPUT 1*:\n+fn greet() {{\n+    println!(\"hashline-ok\");\n+}}\n"
+                    );
+                    let args = serde_json::json!({
+                        "root_handle": "workspace",
+                        "patch": patch
+                    })
+                    .to_string();
+                    let ev_add = serde_json::json!({
+                        "type": "response.output_item.added",
+                        "output_index": 0,
+                        "item": {
+                            "type": "function_call",
+                            "id": "fc_2",
+                            "call_id": "call_edit_2",
+                            "name": "edit",
+                            "arguments": ""
+                        }
+                    });
+                    let ev_done = serde_json::json!({
+                        "type": "response.function_call_arguments.done",
+                        "output_index": 0,
+                        "call_id": "call_edit_2",
+                        "name": "edit",
+                        "arguments": args
+                    });
+                    let ev_comp = serde_json::json!({
+                        "type": "response.completed",
+                        "response": { "id": "resp_2", "status": "completed" }
+                    });
+                    format!(
+                        "event: response.output_item.added\ndata: {ev_add}\n\nevent: response.function_call_arguments.done\ndata: {ev_done}\n\nevent: response.completed\ndata: {ev_comp}\n\n"
+                    )
+                }
+                _ => {
+                    assert!(
+                        body_str.contains("Updated `hello.rs`"),
+                        "edit tool summary must reach model: {body_str}"
+                    );
+                    let ev_delta = serde_json::json!({
+                        "type": "response.output_text.delta",
+                        "delta": "Hashline edit complete!"
+                    });
+                    let ev_comp = serde_json::json!({
+                        "type": "response.completed",
+                        "response": { "id": "resp_3", "status": "completed" }
+                    });
+                    format!(
+                        "event: response.output_text.delta\ndata: {ev_delta}\n\nevent: response.completed\ndata: {ev_comp}\n\n"
+                    )
+                }
+            };
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let endpoint = format!("http://{addr}/v1/responses");
+    let bin = oms_next_bin();
+    let ws_clone = ws.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .env("OPENAI_API_KEY", "sk-test-hashline-e2e")
+            .args([
+                "--json",
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "run",
+                "Update hello.rs using hashline edit",
+                "--workspace",
+                ws_clone.to_str().unwrap(),
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+                "--provider",
+                "openai",
+                "--model",
+                "gpt-5.4",
+                "--endpoint",
+                &endpoint,
+                "--tools",
+                "files,edit",
+                "--auto-approve",
+                "--memory",
+                "local",
+                "--observer",
+                "off",
+            ])
+            .output()
+            .expect("run oms-next hashline e2e")
+    })
+    .await
+    .unwrap();
+
+    server_task.await.unwrap();
+    assert!(
+        out.status.success(),
+        "oms-next hashline e2e failed: stderr={} stdout={}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).expect("valid json output");
+    assert_eq!(json["final_text"], "Hashline edit complete!");
+    assert_eq!(
+        fs::read_to_string(ws.join("hello.rs")).unwrap(),
+        "fn greet() {\n    println!(\"hashline-ok\");\n}\n"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

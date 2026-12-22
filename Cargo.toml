@@ -25,11 +25,18 @@ path = "src/lib.rs"
 default = ["frontend-tui"]
 
 # Optional convenience presets (strictly opt-in; never enabled by default)
-preset-openai = ["frontend-tui", "provider-openai", "tool-files"]
-preset-anthropic = ["frontend-tui", "provider-anthropic", "tool-files", "tool-shell"]
-preset-google = ["frontend-tui", "provider-google", "tool-files"]
-preset-bedrock = ["frontend-tui", "provider-bedrock", "tool-files", "tool-shell"]
-preset-local = ["frontend-tui", "memory-mnemopi", "provider-ollama", "tool-board", "tool-files"]
+preset-openai = ["frontend-tui", "provider-openai", "tool-edit", "tool-files"]
+preset-anthropic = ["frontend-tui", "provider-anthropic", "tool-edit", "tool-files", "tool-shell"]
+preset-google = ["frontend-tui", "provider-google", "tool-edit", "tool-files"]
+preset-bedrock = ["frontend-tui", "provider-bedrock", "tool-edit", "tool-files", "tool-shell"]
+preset-local = [
+    "frontend-tui",
+    "memory-mnemopi",
+    "provider-ollama",
+    "tool-board",
+    "tool-edit",
+    "tool-files",
+]
 full = [
     "all-providers",
     "all-tools",
@@ -68,6 +75,7 @@ all-tools = [
     "tool-browser",
     "tool-dap",
     "tool-desktop",
+    "tool-edit",
     "tool-files",
     "tool-lsp",
     "tool-mcp-bridge",
@@ -76,6 +84,7 @@ all-tools = [
     "tool-ssh",
 ]
 tool-files = ["dep:oms-tool-files"]
+tool-edit = ["dep:oms-tool-edit"]
 tool-shell = ["dep:oms-tool-shell"]
 tool-board = ["dep:oms-tool-board"]
 tool-mcp-bridge = ["dep:oms-tool-mcp-bridge"]
@@ -119,8 +128,9 @@ oms-provider-vertex = { path = "../oms-provider-vertex", optional = true }
 oms-provider-openrouter = { path = "../oms-provider-openrouter", optional = true }
 oms-provider-xai = { path = "../oms-provider-xai", optional = true }
 
-# Optional Tools (10 independent tool repos)
+# Optional Tools (11 independent tool repos)
 oms-tool-files = { path = "../oms-tool-files", optional = true }
+oms-tool-edit = { path = "../oms-tool-edit", optional = true }
 oms-tool-shell = { path = "../oms-tool-shell", optional = true }
 oms-tool-board = { path = "../oms-tool-board", optional = true }
 oms-tool-mcp-bridge = { path = "../oms-tool-mcp-bridge", optional = true }

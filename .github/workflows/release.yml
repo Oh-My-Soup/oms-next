@@ -51,7 +51,7 @@ jobs:
             oms-provider-anthropic oms-provider-azure oms-provider-bedrock oms-provider-google
             oms-provider-ollama oms-provider-openai oms-provider-openrouter oms-provider-vertex
             oms-provider-xai
-            oms-tool-board oms-tool-browser oms-tool-dap oms-tool-desktop oms-tool-files oms-tool-lsp
+            oms-tool-board oms-tool-browser oms-tool-dap oms-tool-desktop oms-tool-edit oms-tool-files oms-tool-lsp
             oms-tool-mcp-bridge oms-tool-re-disasm oms-tool-shell oms-tool-ssh
 
       - name: Build

@@ -1717,6 +1717,7 @@ dependencies = [
  "oms-tool-browser",
  "oms-tool-dap",
  "oms-tool-desktop",
+ "oms-tool-edit",
  "oms-tool-files",
  "oms-tool-lsp",
  "oms-tool-mcp-bridge",
@@ -2145,6 +2146,19 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "oms-tool-edit"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "oms-contracts",
+ "oms-sdk",
+ "oms-wire",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
