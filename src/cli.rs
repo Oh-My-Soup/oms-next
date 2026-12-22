@@ -78,7 +78,7 @@ pub(crate) enum Commands {
 #[derive(Debug, Clone, Args, Default)]
 #[cfg_attr(
     not(feature = "frontend-tui"),
-    allow(
+    expect(
         dead_code,
         reason = "the options are read only when the terminal UI is compiled in"
     )
@@ -387,7 +387,7 @@ pub(crate) enum BeadsSubcommands {
 #[derive(Debug, Args)]
 #[cfg_attr(
     not(feature = "frontend-acp"),
-    allow(
+    expect(
         dead_code,
         reason = "the options are read only when the ACP server is compiled in"
     )

@@ -187,17 +187,8 @@ pub fn run_module_list(cfg: &OmsNextConfig, json_out: bool) -> OmsResult<()> {
 }
 
 /// Enable one or more opt-in modules in config (and optionally rebuild immediately).
-pub fn run_module_enable(
-    cfg: &mut OmsNextConfig,
-    names: &[String],
-    apply: bool,
-    release: bool,
-    json_out: bool,
-) -> OmsResult<()> {
-    run_module_enable_with_path(cfg, None, names, apply, release, json_out)
-}
-
-/// Internal variant supporting `--config <path>`.
+///
+/// Saves to `config_path`, or to the default path if it is `None`.
 pub fn run_module_enable_with_path(
     cfg: &mut OmsNextConfig,
     config_path: Option<&Path>,
@@ -280,17 +271,8 @@ pub fn run_module_enable_with_path(
 }
 
 /// Disable one or more opt-in modules in config (and optionally rebuild immediately).
-pub fn run_module_disable(
-    cfg: &mut OmsNextConfig,
-    names: &[String],
-    apply: bool,
-    release: bool,
-    json_out: bool,
-) -> OmsResult<()> {
-    run_module_disable_with_path(cfg, None, names, apply, release, json_out)
-}
-
-/// Internal variant supporting `--config <path>`.
+///
+/// Saves to `config_path`, or to the default path if it is `None`.
 pub fn run_module_disable_with_path(
     cfg: &mut OmsNextConfig,
     config_path: Option<&Path>,

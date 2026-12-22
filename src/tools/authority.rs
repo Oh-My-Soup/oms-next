@@ -9,7 +9,7 @@ use crate::config::ToolPackPreset;
 
 /// Build Verus-verified 6-layer [`AuthorityLayers`] matching `preset` and workspace exposure,
 /// while preserving `ApprovalPolicyConfig` interactive approval gating for mutating/exec tools.
-pub fn build_authority_layers(
+pub(crate) fn build_authority_layers(
     ws_handle: &ResourceHandleId,
     preset: &ToolPackPreset,
     expose_workspace_root: bool,

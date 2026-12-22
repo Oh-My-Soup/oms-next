@@ -4,10 +4,23 @@ use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use oms_contracts::{AuthorizationDomain, ExecutionContextScope, PolicyEpoch};
 use oms_runtime::{ToolHost, ToolRegistry, WasmComponentConfig};
+#[cfg(any(
+    feature = "tool-board",
+    feature = "tool-browser",
+    feature = "tool-dap",
+    feature = "tool-desktop",
+    feature = "tool-edit",
+    feature = "tool-files",
+    feature = "tool-lsp",
+    feature = "tool-re-disasm",
+    feature = "tool-shell",
+    feature = "tool-ssh"
+))]
+use oms_sdk::Tool;
 use oms_security_runtime::ConfinedFsCapBroker;
 use oms_store::StoreManager;
 
-use super::normalize_tool_pack_name;
+use super::{all_tool_infos, normalize_tool_pack_name};
 #[cfg(any(
     feature = "tool-browser",
     feature = "tool-dap",
@@ -18,6 +31,7 @@ use super::normalize_tool_pack_name;
 use crate::tool_config;
 use crate::{
     config::{OmsNextConfig, OmsResult, ToolPackPreset},
+    modules::format_enable_hint,
     tool_processes::ToolProcesses,
 };
 
@@ -25,7 +39,7 @@ use crate::{
 const BUILD_IDENTITY: &str = concat!("oms-next ", env!("CARGO_PKG_VERSION"));
 
 /// Assembled static + dynamic confined tool registry and supervisor host.
-pub struct AssembledTools {
+pub(crate) struct AssembledTools {
     pub registry: ToolRegistry,
     pub host: ToolHost,
     /// Must be ended together with the session.
@@ -77,17 +91,69 @@ fn requested_tool_packs(
     }
 }
 
+/// Why `pack` is left out when the workspace is the home directory, or `None` if it does not work on
+/// the files of the workspace.
+fn home_directory_notice(pack: &str) -> Option<&'static str> {
+    match pack {
+        "files" => Some(
+            "Skipped `files` (`read_file`, `list_dir`): launched from `$HOME`, which is protected from exposure as an unrestricted workspace root; launch inside a project directory to enable workspace file tools.",
+        ),
+        "edit" => Some(
+            "Skipped `edit` (hashline): launched from `$HOME`, which is protected from workspace file writes; launch inside a project directory to enable `edit`.",
+        ),
+        "shell" => Some(
+            "Skipped `shell`: launched from `$HOME`, which is protected from workspace shell execution; launch inside a project directory to enable `shell`.",
+        ),
+        "lsp" => Some("Skipped `lsp`: disabled while launched from `$HOME`."),
+        "dap" => Some("Skipped `dap`: disabled while launched from `$HOME`."),
+        "re-disasm" => Some("Skipped `re-disasm`: disabled while launched from `$HOME`."),
+        _ => None,
+    }
+}
+
+#[cfg(any(
+    feature = "tool-board",
+    feature = "tool-browser",
+    feature = "tool-dap",
+    feature = "tool-desktop",
+    feature = "tool-edit",
+    feature = "tool-files",
+    feature = "tool-lsp",
+    feature = "tool-re-disasm",
+    feature = "tool-shell",
+    feature = "tool-ssh"
+))]
+fn register(registry: &mut ToolRegistry, name: &str, tool: Arc<dyn Tool>) -> OmsResult<()> {
+    registry
+        .register_static(tool)
+        .map_err(|error| format!("failed registering {name} tool: {error}"))
+}
+
 /// Assemble compiled static tools matching `preset` plus any explicit and authorized active
 /// OS-confined modules installed in `store_mgr`.
 ///
 /// `automatic_approval` says that nobody is asked before a call runs.
-#[allow(
-    unused_variables,
-    unused_mut,
+#[expect(
     clippy::too_many_arguments,
-    reason = "some parameters are used only by feature-gated tool packs; the public signature takes each assembly input separately"
+    reason = "the only caller has each of these values on its own, and passes each once"
 )]
-pub async fn assemble_tools(
+#[cfg_attr(
+    not(all(
+        feature = "tool-board",
+        any(
+            feature = "tool-browser",
+            feature = "tool-dap",
+            feature = "tool-lsp",
+            feature = "tool-shell",
+            feature = "tool-ssh"
+        )
+    )),
+    expect(
+        unused_variables,
+        reason = "only `board` needs the data directory, and only tools with settings need the config"
+    )
+)]
+pub(crate) async fn assemble_tools(
     preset: &ToolPackPreset,
     workspace: &Path,
     expose_workspace_root: bool,
@@ -105,336 +171,175 @@ pub async fn assemble_tools(
     registry.watch_grants(store_mgr.grant_store().clone());
     registry.set_build_identity(BUILD_IDENTITY);
     let mut host = ToolHost::new();
+    #[cfg_attr(
+        not(any(feature = "tool-dap", feature = "tool-lsp")),
+        expect(unused_mut, reason = "only these tools keep processes running")
+    )]
     let mut processes = ToolProcesses::default();
     let mut skipped_notices = Vec::new();
 
     let requested = requested_tool_packs(preset, &mut skipped_notices);
+    #[cfg(all(feature = "tool-edit", feature = "tool-files"))]
+    let edit_requested = requested.contains(&"edit");
     #[cfg(feature = "tool-edit")]
-    let edit_requested = requested.contains(&"edit") && expose_workspace_root;
-    #[cfg(feature = "tool-edit")]
-    let shared_edit_store = edit_requested.then(oms_tool_edit::EditStore::new);
+    let edit_store = oms_tool_edit::EditStore::new();
 
+    let catalog = all_tool_infos();
     for pack in requested {
+        if let Some(missing) = catalog
+            .iter()
+            .find(|info| info.short_name == pack && !info.compiled)
+        {
+            skipped_notices.push(format_enable_hint(missing.feature, missing.store_module_id));
+            continue;
+        }
+        if !expose_workspace_root {
+            if let Some(notice) = home_directory_notice(pack) {
+                skipped_notices.push(notice.to_owned());
+                continue;
+            }
+        }
         match pack {
+            #[cfg(feature = "tool-files")]
             "files" => {
-                #[cfg(feature = "tool-files")]
-                {
-                    if expose_workspace_root {
-                        #[cfg(feature = "tool-edit")]
-                        let read_tool: Arc<dyn oms_sdk::Tool> = if let Some(ref edit_store) =
-                            shared_edit_store
-                        {
-                            let store_for_obs = edit_store.clone();
-                            Arc::new(
-                                oms_tool_files::ObservableReadFileTool::new()
-                                    .with_default_hashline(true)
-                                    .with_observer(Arc::new(move |path, lf_text, displayed| {
-                                        store_for_obs.record_read(path, lf_text, displayed);
-                                    })),
-                            )
-                        } else {
-                            Arc::new(oms_tool_files::ReadFileTool)
-                        };
-                        #[cfg(not(feature = "tool-edit"))]
-                        let read_tool: Arc<dyn oms_sdk::Tool> =
-                            Arc::new(oms_tool_files::ReadFileTool);
-
-                        registry.register_static(read_tool).map_err(|error| {
-                            format!("failed registering read_file tool: {error}")
-                        })?;
-                        registry
-                            .register_static(
-                                Arc::new(oms_tool_files::ListDirTool) as Arc<dyn oms_sdk::Tool>
-                            )
-                            .map_err(|error| {
-                                format!("failed registering list_dir tool: {error}")
-                            })?;
-                    } else {
-                        skipped_notices.push(
-                            "Skipped `files` (`read_file`, `list_dir`): launched from `$HOME`, which is protected from exposure as an unrestricted workspace root; launch inside a project directory to enable workspace file tools."
-                                .to_owned(),
-                        );
-                    }
-                }
-                #[cfg(not(feature = "tool-files"))]
-                {
-                    skipped_notices.push(crate::modules::format_enable_hint(
-                        "tool-files",
-                        Some("oms/tool-files"),
-                    ));
-                }
-            }
-            "edit" => {
                 #[cfg(feature = "tool-edit")]
-                {
-                    if expose_workspace_root {
-                        let edit_tool = match &shared_edit_store {
-                            Some(store) => {
-                                oms_tool_edit::HashlineEditTool::with_store(store.clone())
-                            }
-                            None => oms_tool_edit::HashlineEditTool::new(),
-                        };
-                        registry
-                            .register_static(Arc::new(edit_tool) as Arc<dyn oms_sdk::Tool>)
-                            .map_err(|error| format!("failed registering edit tool: {error}"))?;
-                    } else {
-                        skipped_notices.push(
-                            "Skipped `edit` (hashline): launched from `$HOME`, which is protected from workspace file writes; launch inside a project directory to enable `edit`."
-                                .to_owned(),
-                        );
-                    }
-                }
+                let read_tool: Arc<dyn Tool> = if edit_requested {
+                    // An edit must name lines that the model has read.
+                    let reads = edit_store.clone();
+                    Arc::new(
+                        oms_tool_files::ObservableReadFileTool::new()
+                            .with_default_hashline(true)
+                            .with_observer(Arc::new(move |path, lf_text, displayed| {
+                                reads.record_read(path, lf_text, displayed);
+                            })),
+                    )
+                } else {
+                    Arc::new(oms_tool_files::ReadFileTool)
+                };
                 #[cfg(not(feature = "tool-edit"))]
-                {
-                    skipped_notices.push(crate::modules::format_enable_hint(
-                        "tool-edit",
-                        Some("oms/tool-edit"),
-                    ));
-                }
+                let read_tool: Arc<dyn Tool> = Arc::new(oms_tool_files::ReadFileTool);
+                register(&mut registry, "read_file", read_tool)?;
+                register(
+                    &mut registry,
+                    "list_dir",
+                    Arc::new(oms_tool_files::ListDirTool),
+                )?;
             }
+            #[cfg(feature = "tool-edit")]
+            "edit" => {
+                let edit_tool = oms_tool_edit::HashlineEditTool::with_store(edit_store.clone());
+                register(&mut registry, "edit", Arc::new(edit_tool))?;
+            }
+            #[cfg(feature = "tool-board")]
             "board" => {
-                #[cfg(feature = "tool-board")]
-                {
-                    let beads_tool = oms_tool_board::BeadsToolExecutor::new(workspace);
-                    registry
-                        .register_static(Arc::new(beads_tool) as Arc<dyn oms_sdk::Tool>)
-                        .map_err(|error| format!("failed registering beads tool: {error}"))?;
+                let beads_tool = oms_tool_board::BeadsToolExecutor::new(workspace);
+                register(&mut registry, "beads", Arc::new(beads_tool))?;
 
-                    let mut board_cfg =
-                        oms_tool_board::BoardStoreConfig::new(data_dir.join("board.sqlite"));
-                    if expose_workspace_root {
-                        board_cfg = board_cfg.with_workspace_root(workspace);
-                    }
-                    let board_store =
-                        oms_tool_board::BoardStore::open(board_cfg).map_err(|error| {
-                            format!(
-                                "failed opening board store `{}`: {error}",
-                                data_dir.join("board.sqlite").display()
-                            )
-                        })?;
-                    let board_tool = oms_tool_board::BoardToolExecutor::new(board_store);
-                    registry
-                        .register_static(Arc::new(board_tool) as Arc<dyn oms_sdk::Tool>)
-                        .map_err(|error| format!("failed registering board tool: {error}"))?;
+                let board_path = data_dir.join("board.sqlite");
+                let mut board_cfg = oms_tool_board::BoardStoreConfig::new(board_path.clone());
+                if expose_workspace_root {
+                    board_cfg = board_cfg.with_workspace_root(workspace);
                 }
-                #[cfg(not(feature = "tool-board"))]
-                {
-                    skipped_notices.push(crate::modules::format_enable_hint(
-                        "tool-board",
-                        Some("oms/tool-board"),
-                    ));
-                }
+                let board_store = oms_tool_board::BoardStore::open(board_cfg).map_err(|error| {
+                    format!(
+                        "failed opening board store `{}`: {error}",
+                        board_path.display()
+                    )
+                })?;
+                let board_tool = oms_tool_board::BoardToolExecutor::new(board_store);
+                register(&mut registry, "board", Arc::new(board_tool))?;
             }
+            #[cfg(feature = "tool-shell")]
             "shell" => {
-                #[cfg(feature = "tool-shell")]
-                {
-                    if expose_workspace_root {
-                        let config = tool_config::shell_config(cfg, workspace, automatic_approval);
-                        // The tool stays, so that a call tells the model the reason too.
-                        if let Err(problem) = config.check_shell() {
-                            skipped_notices.push(problem);
-                        } else if let Some(notice) = cfg.missing_shell_sandbox_notice() {
-                            skipped_notices.push(notice.to_owned());
-                        }
-                        let shell_tool = oms_tool_shell::ShellTool::new(config);
-                        registry
-                            .register_static(Arc::new(shell_tool) as Arc<dyn oms_sdk::Tool>)
-                            .map_err(|error| format!("failed registering shell tool: {error}"))?;
-                    } else {
-                        skipped_notices.push(
-                            "Skipped `shell`: launched from `$HOME`, which is protected from workspace shell execution; launch inside a project directory to enable `shell`."
-                                .to_owned(),
-                        );
-                    }
+                let config = tool_config::shell_config(cfg, workspace, automatic_approval);
+                // The tool stays, so that a call tells the model the reason too.
+                if let Err(problem) = config.check_shell() {
+                    skipped_notices.push(problem);
+                } else if let Some(notice) = cfg.missing_shell_sandbox_notice() {
+                    skipped_notices.push(notice.to_owned());
                 }
-                #[cfg(not(feature = "tool-shell"))]
-                {
-                    skipped_notices.push(crate::modules::format_enable_hint(
-                        "tool-shell",
-                        Some("oms/tool-shell"),
-                    ));
-                }
+                let shell_tool = oms_tool_shell::ShellTool::new(config);
+                register(&mut registry, "shell", Arc::new(shell_tool))?;
             }
+            #[cfg(feature = "tool-lsp")]
             "lsp" => {
-                #[cfg(feature = "tool-lsp")]
-                {
-                    if expose_workspace_root {
-                        let lsp_tool =
-                            Arc::new(oms_tool_lsp::LspTool::new(tool_config::lsp_config(
-                                cfg,
-                                workspace,
-                                automatic_approval,
-                                &mut skipped_notices,
-                            )));
-                        processes.watch_language_servers(Arc::clone(&lsp_tool));
-                        registry
-                            .register_static(lsp_tool as Arc<dyn oms_sdk::Tool>)
-                            .map_err(|error| format!("failed registering lsp tool: {error}"))?;
-                    } else {
-                        skipped_notices.push(
-                            "Skipped `lsp`: disabled while launched from `$HOME`.".to_owned(),
-                        );
-                    }
-                }
-                #[cfg(not(feature = "tool-lsp"))]
-                {
-                    skipped_notices.push(crate::modules::format_enable_hint(
-                        "tool-lsp",
-                        Some("oms/tool-lsp"),
-                    ));
-                }
+                let lsp_tool = Arc::new(oms_tool_lsp::LspTool::new(tool_config::lsp_config(
+                    cfg,
+                    workspace,
+                    automatic_approval,
+                    &mut skipped_notices,
+                )));
+                processes.watch_language_servers(Arc::clone(&lsp_tool));
+                register(&mut registry, "lsp", lsp_tool)?;
             }
+            #[cfg(feature = "tool-dap")]
             "dap" => {
-                #[cfg(feature = "tool-dap")]
-                {
-                    if expose_workspace_root {
-                        let dap_tool =
-                            Arc::new(oms_tool_dap::DapTool::new(tool_config::dap_config(
-                                cfg,
-                                workspace,
-                                automatic_approval,
-                                &mut skipped_notices,
-                            )));
-                        processes.watch_debug_adapters(Arc::clone(&dap_tool));
-                        registry
-                            .register_static(dap_tool as Arc<dyn oms_sdk::Tool>)
-                            .map_err(|error| format!("failed registering dap tool: {error}"))?;
-                    } else {
-                        skipped_notices.push(
-                            "Skipped `dap`: disabled while launched from `$HOME`.".to_owned(),
-                        );
-                    }
-                }
-                #[cfg(not(feature = "tool-dap"))]
-                {
-                    skipped_notices.push(crate::modules::format_enable_hint(
-                        "tool-dap",
-                        Some("oms/tool-dap"),
-                    ));
-                }
+                let dap_tool = Arc::new(oms_tool_dap::DapTool::new(tool_config::dap_config(
+                    cfg,
+                    workspace,
+                    automatic_approval,
+                    &mut skipped_notices,
+                )));
+                processes.watch_debug_adapters(Arc::clone(&dap_tool));
+                register(&mut registry, "dap", dap_tool)?;
             }
+            #[cfg(feature = "tool-re-disasm")]
             "re-disasm" => {
-                #[cfg(feature = "tool-re-disasm")]
-                {
-                    if expose_workspace_root {
-                        let disasm_tool = oms_tool_re_disasm::DisasmTool::new(
-                            oms_tool_re_disasm::DisasmToolConfig::new(workspace),
-                        );
-                        registry
-                            .register_static(Arc::new(disasm_tool) as Arc<dyn oms_sdk::Tool>)
-                            .map_err(|error| format!("failed registering disasm tool: {error}"))?;
-                    } else {
-                        skipped_notices.push(
-                            "Skipped `re-disasm`: disabled while launched from `$HOME`.".to_owned(),
-                        );
-                    }
-                }
-                #[cfg(not(feature = "tool-re-disasm"))]
-                {
-                    skipped_notices.push(crate::modules::format_enable_hint(
-                        "tool-re-disasm",
-                        Some("oms/tool-re-disasm"),
-                    ));
-                }
+                let config = oms_tool_re_disasm::DisasmToolConfig::new(workspace);
+                let disasm_tool = oms_tool_re_disasm::DisasmTool::new(config);
+                register(&mut registry, "disasm", Arc::new(disasm_tool))?;
             }
+            #[cfg(feature = "tool-ssh")]
             "ssh" => {
-                #[cfg(feature = "tool-ssh")]
-                {
-                    let ssh_tool = oms_tool_ssh::SshTool::new(tool_config::ssh_config(
-                        cfg,
-                        workspace,
-                        automatic_approval,
-                        &mut skipped_notices,
-                    ));
-                    registry
-                        .register_static(Arc::new(ssh_tool) as Arc<dyn oms_sdk::Tool>)
-                        .map_err(|error| format!("failed registering ssh tool: {error}"))?;
-                }
-                #[cfg(not(feature = "tool-ssh"))]
-                {
-                    skipped_notices.push(crate::modules::format_enable_hint(
-                        "tool-ssh",
-                        Some("oms/tool-ssh"),
-                    ));
-                }
+                let ssh_tool = oms_tool_ssh::SshTool::new(tool_config::ssh_config(
+                    cfg,
+                    workspace,
+                    automatic_approval,
+                    &mut skipped_notices,
+                ));
+                register(&mut registry, "ssh", Arc::new(ssh_tool))?;
             }
+            #[cfg(feature = "tool-browser")]
             "browser" => {
-                #[cfg(feature = "tool-browser")]
-                {
-                    let cdp_url = std::env::var("OMS_BROWSER_CDP_URL")
-                        .ok()
-                        .map(|value| value.trim().to_owned())
-                        .filter(|value| !value.is_empty());
-                    if let Some(url) = cdp_url {
-                        let browser_tool =
-                            oms_tool_browser::BrowserTool::new(tool_config::browser_config(
-                                cfg,
-                                url,
-                                automatic_approval,
-                                &mut skipped_notices,
-                            ));
-                        registry
-                            .register_static(Arc::new(browser_tool) as Arc<dyn oms_sdk::Tool>)
-                            .map_err(|error| format!("failed registering browser tool: {error}"))?;
-                    } else {
-                        skipped_notices.push(
-                            "Skipped `browser` tool: set `OMS_BROWSER_CDP_URL` (e.g. `ws://127.0.0.1:9222/devtools/browser`) to attach a CDP browser."
-                                .to_owned(),
-                        );
-                    }
-                }
-                #[cfg(not(feature = "tool-browser"))]
-                {
-                    skipped_notices.push(crate::modules::format_enable_hint(
-                        "tool-browser",
-                        Some("oms/tool-browser"),
-                    ));
+                let cdp_url = std::env::var("OMS_BROWSER_CDP_URL")
+                    .ok()
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty());
+                if let Some(url) = cdp_url {
+                    let browser_tool =
+                        oms_tool_browser::BrowserTool::new(tool_config::browser_config(
+                            cfg,
+                            url,
+                            automatic_approval,
+                            &mut skipped_notices,
+                        ));
+                    register(&mut registry, "browser", Arc::new(browser_tool))?;
+                } else {
+                    skipped_notices.push(
+                        "Skipped `browser` tool: set `OMS_BROWSER_CDP_URL` (e.g. `ws://127.0.0.1:9222/devtools/browser`) to attach a CDP browser."
+                            .to_owned(),
+                    );
                 }
             }
+            #[cfg(feature = "tool-desktop")]
             "desktop" => {
-                #[cfg(feature = "tool-desktop")]
-                {
-                    let supervisor = Arc::new(std::sync::Mutex::new(
-                        oms_tool_desktop::DesktopSupervisor::new(
-                            oms_tool_desktop::VirtualLinuxDesktopBackend::default(),
-                        ),
-                    ));
-                    let observe_tool =
-                        oms_tool_desktop::DesktopObserveTool::new(Arc::clone(&supervisor));
-                    let desktop_tool = oms_tool_desktop::DesktopTool::from_supervisor(supervisor);
-                    registry
-                        .register_static(Arc::new(observe_tool) as Arc<dyn oms_sdk::Tool>)
-                        .map_err(|error| {
-                            format!("failed registering desktop_observe tool: {error}")
-                        })?;
-                    registry
-                        .register_static(Arc::new(desktop_tool) as Arc<dyn oms_sdk::Tool>)
-                        .map_err(|error| format!("failed registering desktop tool: {error}"))?;
-                }
-                #[cfg(not(feature = "tool-desktop"))]
-                {
-                    skipped_notices.push(crate::modules::format_enable_hint(
-                        "tool-desktop",
-                        Some("oms/tool-desktop"),
-                    ));
-                }
+                let supervisor = Arc::new(std::sync::Mutex::new(
+                    oms_tool_desktop::DesktopSupervisor::new(
+                        oms_tool_desktop::VirtualLinuxDesktopBackend::default(),
+                    ),
+                ));
+                let observe_tool =
+                    oms_tool_desktop::DesktopObserveTool::new(Arc::clone(&supervisor));
+                let desktop_tool = oms_tool_desktop::DesktopTool::from_supervisor(supervisor);
+                register(&mut registry, "desktop_observe", Arc::new(observe_tool))?;
+                register(&mut registry, "desktop", Arc::new(desktop_tool))?;
             }
-            "mcp" => {
-                #[cfg(feature = "tool-mcp-bridge")]
-                {
-                    let _mcp_registry = oms_tool_mcp_bridge::McpSessionRegistry::new();
-                    skipped_notices.push(format!(
-                        "MCP bridge `{}` (protocol {}) is compiled and ready; attach external MCP servers per session via confined store/MCP manifests.",
-                        oms_tool_mcp_bridge::MODULE_ID,
-                        oms_tool_mcp_bridge::MCP_PROTOCOL_VERSION,
-                    ));
-                }
-                #[cfg(not(feature = "tool-mcp-bridge"))]
-                {
-                    skipped_notices
-                        .push(crate::modules::format_enable_hint("tool-mcp-bridge", None));
-                }
-            }
+            #[cfg(feature = "tool-mcp-bridge")]
+            "mcp" => skipped_notices.push(format!(
+                "MCP bridge `{}` (protocol {}) is compiled and ready; attach external MCP servers per session via confined store/MCP manifests.",
+                oms_tool_mcp_bridge::MODULE_ID,
+                oms_tool_mcp_bridge::MCP_PROTOCOL_VERSION,
+            )),
             _ => {}
         }
     }

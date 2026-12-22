@@ -47,7 +47,7 @@ fn search_path_with(dir: &Path) -> Option<OsString> {
     env::join_paths(env::split_paths(&old).chain([dir.to_path_buf()])).ok()
 }
 
-/// Rebuild & install [`INSTALLED_PROGRAM`] with ONLY `cfg.enabled_modules`.
+/// Rebuild & install `oms-next` in the program folder of the user with ONLY `cfg.enabled_modules`.
 pub fn apply_module_selection(cfg: &OmsNextConfig, release: bool) -> OmsResult<()> {
     let source_dir = detect_source_dir(cfg).ok_or_else(|| {
         let config = default_config_path().map_or_else(

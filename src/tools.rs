@@ -16,10 +16,7 @@ mod authority;
 
 use serde::Serialize;
 
-pub use self::{
-    assembly::{AssembledTools, assemble_tools},
-    authority::build_authority_layers,
-};
+pub(crate) use self::{assembly::assemble_tools, authority::build_authority_layers};
 
 /// Names of the tools that the packs below can register.
 pub(crate) const BUILT_IN_TOOL_IDS: [&str; 13] = [

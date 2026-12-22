@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::tool_config::{DebugAdapterConfig, LanguageServerConfig};
 
 /// Whether shell commands can run in a sandbox on this system.
-pub const SHELL_SANDBOX_AVAILABLE: bool = !cfg!(windows);
+pub(crate) const SHELL_SANDBOX_AVAILABLE: bool = !cfg!(windows);
 
 /// Why the default config directory can be unknown.
 pub(crate) const CONFIG_HOME_UNKNOWN: &str = if cfg!(windows) {
@@ -188,26 +188,6 @@ impl ToolPackPreset {
                     Self::Custom(items)
                 }
             }
-        }
-    }
-
-    pub fn display_label(&self) -> String {
-        match self {
-            Self::Standard => "standard (files, board, shell)".to_owned(),
-            Self::Safe => "safe (files, board)".to_owned(),
-            Self::Full => "full (all compiled tools)".to_owned(),
-            Self::None => "none".to_owned(),
-            Self::Custom(list) => format!("custom ({})", list.join(", ")),
-        }
-    }
-
-    pub fn serialize_value(&self) -> String {
-        match self {
-            Self::Standard => "standard".to_owned(),
-            Self::Safe => "safe".to_owned(),
-            Self::Full => "full".to_owned(),
-            Self::None => "none".to_owned(),
-            Self::Custom(list) => list.join(","),
         }
     }
 }
@@ -428,7 +408,7 @@ impl OmsNextConfig {
 fn resolve_config_dir(path: &Path) -> PathBuf {
     if let (Some(dir), Some(file_name)) = (path.parent(), path.file_name()) {
         if dir.is_symlink() {
-            if let Ok(real_dir) = fs::canonicalize(dir) {
+            if let Ok(real_dir) = canonicalize(dir) {
                 return real_dir.join(file_name);
             }
         }
@@ -438,7 +418,7 @@ fn resolve_config_dir(path: &Path) -> PathBuf {
 
 /// Default config file path (`$XDG_CONFIG_HOME/oms-next/config.toml` or
 /// `~/.config/oms-next/config.toml`, on Windows `%APPDATA%\oms-next\config.toml`).
-pub fn default_config_path() -> Option<PathBuf> {
+pub(crate) fn default_config_path() -> Option<PathBuf> {
     config_home().map(|dir| dir.join("oms-next").join("config.toml"))
 }
 

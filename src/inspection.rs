@@ -10,9 +10,9 @@ use serde_json::json;
 
 use crate::config::{MemoryBackendChoice, OmsResult};
 
-/// Typed memory status & recall report shared across CLI, doctor, and TUI (`M12`, `L3`).
+/// Typed memory status & recall report shared across CLI, doctor, and TUI.
 #[derive(Debug, Clone, Serialize)]
-pub struct MemoryInspectionReport {
+pub(crate) struct MemoryInspectionReport {
     pub backend: String,
     pub compiled: bool,
     pub initialized: bool,
@@ -25,9 +25,10 @@ pub struct MemoryInspectionReport {
     pub hint: Option<String>,
 }
 
-/// Typed Beads DAG summary report preserving true `stats.ready` counts (`M13`).
+/// Typed Beads DAG summary report preserving true `stats.ready` counts.
+#[cfg(feature = "frontend-tui")]
 #[derive(Debug, Clone, Serialize)]
-pub struct BeadsSummaryReport {
+pub(crate) struct BeadsSummaryReport {
     pub compiled: bool,
     pub initialized: bool,
     pub total: usize,
@@ -40,9 +41,10 @@ pub struct BeadsSummaryReport {
     pub hint: Option<String>,
 }
 
-/// Typed governed Board store inspection report for `/board` & diagnostics (`M13`).
+/// Typed governed Board store inspection report for `/board` & diagnostics.
+#[cfg(feature = "frontend-tui")]
 #[derive(Debug, Clone, Serialize)]
-pub struct BoardSummaryReport {
+pub(crate) struct BoardSummaryReport {
     pub compiled: bool,
     pub initialized: bool,
     pub db_path: String,
@@ -81,8 +83,8 @@ pub(crate) fn format_scope_label(scope: &ExecutionContextScope) -> String {
 }
 
 /// Inspect persistent memory status and optionally execute a bounded recall query
-/// strictly scoped to `scope` (`M12`, `L3`).
-pub fn query_memory_status_and_recall(
+/// strictly scoped to `scope`.
+pub(crate) fn query_memory_status_and_recall(
     data_dir: &Path,
     choice: MemoryBackendChoice,
     scope: &ExecutionContextScope,
@@ -262,11 +264,19 @@ pub fn query_memory_status_and_recall(
     }
 }
 
-/// Inspect the native Verus-verified Beads issue DAG summary for `workspace` (`M13`).
+/// Inspect the native Verus-verified Beads issue DAG summary for `workspace`.
 ///
 /// Always reports true total counts from `repo.stats()` (never confusing the 10-item
 /// `ready_preview` slice with `ready_count`).
-pub fn inspect_beads_summary(workspace: &Path) -> OmsResult<BeadsSummaryReport> {
+#[cfg(feature = "frontend-tui")]
+#[cfg_attr(
+    not(feature = "tool-board"),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "only a compiled tool has a store that can fail to open"
+    )
+)]
+pub(crate) fn inspect_beads_summary(workspace: &Path) -> OmsResult<BeadsSummaryReport> {
     let db_path = workspace.join(".beads").join("oms-beads.sqlite");
     #[cfg(feature = "tool-board")]
     {
@@ -339,8 +349,16 @@ pub fn inspect_beads_summary(workspace: &Path) -> OmsResult<BeadsSummaryReport> 
     }
 }
 
-/// Inspect the governed multi-agent Board store (`<data_dir>/board.sqlite`) (`M13`).
-pub fn inspect_board_summary(data_dir: &Path) -> OmsResult<BoardSummaryReport> {
+/// Inspect the governed multi-agent Board store (`<data_dir>/board.sqlite`).
+#[cfg(feature = "frontend-tui")]
+#[cfg_attr(
+    not(feature = "tool-board"),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "only a compiled tool has a store that can fail to open"
+    )
+)]
+pub(crate) fn inspect_board_summary(data_dir: &Path) -> OmsResult<BoardSummaryReport> {
     let db_path = data_dir.join("board.sqlite");
     let db_path_str = db_path.display().to_string();
     #[cfg(feature = "tool-board")]
