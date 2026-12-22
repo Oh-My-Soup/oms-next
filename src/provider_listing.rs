@@ -10,6 +10,8 @@
 use std::path::Path;
 
 use oms_admin::json_output::print_json;
+#[cfg(feature = "provider-bedrock")]
+use oms_admin::terminal_text::clean_terminal_text;
 use serde::Serialize;
 
 use crate::{
@@ -143,7 +145,7 @@ pub async fn run_bedrock_models_cmd(
             }
         );
         for warning in &discovered.warnings {
-            eprintln!("warning: {warning}");
+            eprintln!("warning: {}", clean_terminal_text(warning));
         }
         if discovered.models.is_empty() {
             println!("  (none)");
@@ -167,7 +169,9 @@ pub async fn run_bedrock_models_cmd(
             };
             println!(
                 "  [{kind_tag}] {:<52} {:<26} reasoning={:?} {cache_tag}/{stream_tag}",
-                model.id, model.name, model.capabilities.reasoning_api
+                clean_terminal_text(&model.id),
+                clean_terminal_text(&model.name),
+                model.capabilities.reasoning_api
             );
         }
         Ok(())

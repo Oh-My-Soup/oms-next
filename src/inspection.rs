@@ -128,9 +128,15 @@ pub fn query_memory_status_and_recall(
 
                 let mem = oms_memory_mnemopi::MnemopiMemorySystem::open(&db_path)
                     .map_err(|error| format!("failed opening `{}`: {error}", db_path.display()))?;
+                let count_error = |error: oms_memory_mnemopi::MnemopiError| {
+                    format!(
+                        "failed counting entries in `{}`: {error}",
+                        db_path.display()
+                    )
+                };
                 let fts_total =
-                    u64::try_from(mem.fts_total_count().unwrap_or(0)).unwrap_or(u64::MAX);
-                let counts = mem.scope_counts(scope).unwrap_or_default();
+                    u64::try_from(mem.fts_total_count().map_err(count_error)?).unwrap_or(u64::MAX);
+                let counts = mem.scope_counts(scope).map_err(count_error)?;
                 let entry_count = u64::try_from(
                     counts
                         .working_memory
@@ -296,8 +302,9 @@ pub fn inspect_beads_summary(workspace: &Path) -> OmsResult<BeadsSummaryReport> 
             .map_err(|error| format!("failed listing ready beads: {error}"))?;
         let ready_preview: Vec<serde_json::Value> = ready
             .into_iter()
-            .filter_map(|issue| serde_json::to_value(issue).ok())
-            .collect();
+            .map(serde_json::to_value)
+            .collect::<Result<_, _>>()
+            .map_err(|error| format!("failed formatting ready beads: {error}"))?;
 
         Ok(BeadsSummaryReport {
             compiled: true,

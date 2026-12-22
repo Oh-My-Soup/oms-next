@@ -4,7 +4,7 @@
 
 use std::{path::Path, sync::Arc};
 
-use oms_admin::json_output::print_json;
+use oms_admin::{json_output::print_json, terminal_text::clean_terminal_text};
 use oms_contracts::ExecutionContextScope;
 use oms_memory_local::LocalMemorySystem;
 use oms_runtime::erase_memory_scope;
@@ -45,59 +45,46 @@ pub fn run_memory_cmd(
         return print_json(&report);
     }
 
-    let report_val = serde_json::to_value(&report)
-        .map_err(|error| format!("failed formatting memory inspection report: {error}"))?;
-
     println!("oms-next Memory ({}):", report.backend);
     println!("  compiled    : {}", report.compiled);
     println!("  initialized : {}", report.initialized);
-    println!("  scope       : {}", report.scope_label);
-    if let Some(db_path) = json_str_field(&report_val, &["db_path"]) {
+    println!(
+        "  scope       : {}",
+        clean_terminal_text(&report.scope_label)
+    );
+    if let Some(db_path) = &report.db_path {
         println!("  db_path     : {db_path}");
     }
-    if let Some(entry_count) = report_val.get("entry_count").and_then(Value::as_u64) {
-        println!("  entry_count : {entry_count}");
-    }
-    if let Some(notes_count) = report_val.get("notes_count").and_then(Value::as_u64) {
-        println!("  notes_count : {notes_count}");
-    }
-    if let Some(fts_total) = report_val.get("fts_total_count").and_then(Value::as_u64) {
-        println!("  fts_total   : {fts_total}");
-    }
-    if let Some(hint) = json_str_field(&report_val, &["hint"]) {
+    println!("  entry_count : {}", report.entry_count);
+    println!("  notes_count : {}", report.notes_count);
+    println!("  fts_total   : {}", report.fts_total_count);
+    if let Some(hint) = &report.hint {
         println!("\n{hint}");
     }
 
     if let Some(needle) = query.map(str::trim).filter(|value| !value.is_empty()) {
         println!("  query       : {needle}");
-        let hits = report_val
-            .get("hits")
-            .or_else(|| report_val.get("results"))
-            .and_then(Value::as_array);
-        match hits {
-            Some(arr) if !arr.is_empty() => {
-                println!("  matches     : {}", arr.len());
-                for (idx, item) in arr.iter().enumerate() {
-                    let key = json_str_field(item, &["key", "id", "title", "label"]).unwrap_or("");
-                    let body = json_str_field(item, &["content", "value", "text", "snippet"])
-                        .unwrap_or("");
-                    let score_suffix = item
-                        .get("score")
-                        .and_then(Value::as_f64)
-                        .map_or_default(|score| format!(" (score={score:.3})"));
-                    if !key.is_empty() && !body.is_empty() {
-                        println!("    {}. [{}]{} {}", idx + 1, key, score_suffix, body);
-                    } else if !body.is_empty() {
-                        println!("    {}.{} {}", idx + 1, score_suffix, body);
-                    } else {
-                        println!("    {}. {}", idx + 1, item);
-                    }
-                }
-            }
-            _ => println!("  matches     : 0"),
+        println!("  matches     : {}", report.hits.len());
+        for (number, hit) in (1..).zip(&report.hits) {
+            println!("{}", clean_terminal_text(&format_hit(number, hit)));
         }
     }
     Ok(())
+}
+
+/// One recalled entry. Mnemopi entries have an `id` and a `score`, local notes have a `key`.
+fn format_hit(number: usize, hit: &Value) -> String {
+    let key = json_str_field(hit, &["key", "id"]).unwrap_or("");
+    let body = json_str_field(hit, &["content"]).unwrap_or("");
+    let score = hit
+        .get("score")
+        .and_then(Value::as_f64)
+        .map_or_default(|score| format!(" (score={score:.3})"));
+    match (key.is_empty(), body.is_empty()) {
+        (false, false) => format!("    {number}. [{key}]{score} {body}"),
+        (true, false) => format!("    {number}.{score} {body}"),
+        (_, true) => format!("    {number}. {hit}"),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -190,7 +177,10 @@ pub async fn run_memory_forget(
     if json_out {
         return print_json(&output);
     }
-    println!("Deleted the memory of {}:", output.scope);
+    println!(
+        "Deleted the memory of {}:",
+        clean_terminal_text(&output.scope)
+    );
     println!("  backends          : {}", output.backends.join(", "));
     println!("  prompt records    : {}", output.erased_receipts);
     println!("  pending records   : {}", output.removed_outbox_records);

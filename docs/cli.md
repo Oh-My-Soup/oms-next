@@ -7,7 +7,7 @@ Run `oms-next <command> --help` for the full help of any command. With no comman
 | Option | Description |
 | --- | --- |
 | `--json` | Print JSON. `init`, `module apply`, `tui` and `acp` ignore it |
-| `--config <path>` | Use this config file instead of the default |
+| `--config <path>` | Use this config file instead of the default. If it does not exist, `tui`, `run` and `acp` print a note and use the defaults |
 
 ## Files
 

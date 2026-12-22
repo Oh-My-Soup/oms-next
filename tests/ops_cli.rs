@@ -210,6 +210,75 @@ fn publish_dev_refuses_a_store_with_only_one_index_file() {
     assert_eq!(summary["total_targets_in_index"], 2);
 }
 
+#[test]
+fn errors_are_printed_without_control_sequences() {
+    let dir = TempDir::new();
+    let config = dir.path("config.toml");
+    fs::write(&config, "theme = \u{1b}]52;c;eA==\u{7}\u{9b}2J").unwrap();
+    let config = config.to_str().unwrap();
+    for json_output in [false, true] {
+        let mut args = vec!["--config", config, "tools"];
+        if json_output {
+            args.push("--json");
+        }
+        let output = oms_next(&dir.0, args);
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("failed parsing config"), "{stderr:?}");
+        assert!(
+            !stderr.contains(['\u{1b}', '\u{7}', '\u{9b}']),
+            "{stderr:?}"
+        );
+    }
+}
+
+/// The home directory holds provider keys, and tools can read the whole workspace.
+#[test]
+fn a_workspace_around_the_home_directory_is_refused() {
+    let dir = TempDir::new();
+    let outside = TempDir::new();
+    let home = dir.path("home");
+    fs::create_dir_all(&home).unwrap();
+    let refused = oms_next(
+        &home,
+        [
+            OsStr::new("memory"),
+            OsStr::new("status"),
+            OsStr::new("--workspace"),
+            dir.0.as_os_str(),
+            OsStr::new("--data-dir"),
+            outside.path("data").as_os_str(),
+        ],
+    );
+    assert_eq!(refused.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("contains the home directory"), "{stderr}");
+}
+
+/// The issues are in the workspace, so a stranger can have written them.
+#[cfg(feature = "tool-board")]
+#[test]
+fn beads_are_printed_without_control_sequences() {
+    let dir = TempDir::new();
+    let workspace = dir.path("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let beads = |args: &[&str]| {
+        let output = oms_next(
+            &dir.0,
+            ["beads", "--workspace", workspace.to_str().unwrap()]
+                .iter()
+                .chain(args),
+        );
+        assert_success(&output);
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let title = "first\u{1b}]52;c;eA==\u{7} issue";
+    for stdout in [beads(&["add", title]), beads(&["list"]), beads(&["ready"])] {
+        assert!(stdout.contains("first issue"), "{stdout:?}");
+        assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
+    }
+}
+
 #[cfg(feature = "provider-openai")]
 mod run {
     use std::{
