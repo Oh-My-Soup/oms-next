@@ -14,6 +14,7 @@ use std::{
 };
 
 use clap::Parser;
+use oms_admin::terminal_text::{clean_terminal_text, escape_json_controls};
 use oms_contracts::ExecutionContextScope;
 use oms_next::{
     beads_command::{BeadsAction, run_beads_cmd},
@@ -248,16 +249,21 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
     let report = if json_out {
-        serde_json::json!({ "error": msg }).to_string()
+        escape_json_controls(&serde_json::json!({ "error": msg }).to_string())
     } else {
-        format!("error: {msg}")
+        // The text can quote a file from the workspace or the answer of a server.
+        format!("error: {}", clean_terminal_text(&msg))
     };
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "the terminal may be closed, and the exit code still reports the failure"
-    )]
-    let _ = writeln!(io::stderr(), "{report}");
+    print_to_stderr(&report);
     ExitCode::FAILURE
+}
+
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "the terminal may be closed, and the exit code still reports a failure"
+)]
+fn print_to_stderr(line: &str) {
+    let _ = writeln!(io::stderr(), "{line}");
 }
 
 async fn dispatch(cli: Cli) -> OmsResult<()> {
@@ -267,6 +273,20 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
         Some(path) => OmsNextConfig::load_from_path(path)?,
         None => OmsNextConfig::load_default()?,
     };
+
+    let runs_a_session = matches!(
+        cli.command,
+        None | Some(Commands::Tui(_) | Commands::Run(_) | Commands::Acp(_))
+    );
+    if let Some(path) = config_override.as_ref().filter(|path| !path.exists()) {
+        // Otherwise a mistyped path would silently turn off the tool rules in the config.
+        if runs_a_session {
+            print_to_stderr(&format!(
+                "note: the config `{}` does not exist, so the defaults apply",
+                clean_terminal_text(&path.display().to_string())
+            ));
+        }
+    }
 
     match cli.command {
         None => dispatch_bare_default(cfg, config_override, json_out).await,

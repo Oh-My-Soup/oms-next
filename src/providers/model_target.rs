@@ -19,14 +19,14 @@ pub fn parse_model_target(raw: &str) -> (Option<ProviderKind>, String, Option<St
 }
 
 /// Parse a target string of the form `[provider/]model[:effort]` with an optional explicitly
-/// selected provider (`M14`).
+/// selected provider.
 ///
 /// When `explicit_provider` is `Some(exp)` (e.g. `--provider openrouter` or
 /// `default_provider = "openrouter"`), a leading `<prefix>/` is stripped ONLY when `prefix`
 /// parses to `exp` (so `openrouter/anthropic/claude-sonnet-4` strips only `openrouter/` ->
 /// `anthropic/claude-sonnet-4`, while `anthropic/claude-sonnet-4` keeps `anthropic/claude-sonnet-4`
 /// intact instead of stripping a different provider's prefix!).
-pub fn parse_model_target_for_provider(
+pub(crate) fn parse_model_target_for_provider(
     raw: &str,
     explicit_provider: Option<ProviderKind>,
 ) -> (Option<ProviderKind>, String, Option<String>) {
@@ -113,7 +113,7 @@ mod tests {
     }
 
     #[test]
-    fn m14_explicit_provider_preserves_distinct_vendor_prefix_and_strips_matching_outer() {
+    fn explicit_provider_preserves_distinct_vendor_prefix_and_strips_matching_outer() {
         assert_eq!(
             parse_model_target_for_provider(
                 "anthropic/claude-sonnet-4",

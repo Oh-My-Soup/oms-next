@@ -56,7 +56,6 @@ struct TuiWorkerState {
     turn_cancel_rx: watch::Receiver<Option<RunId>>,
     active: Option<LiveStackHandle>,
     current_effort: ThinkingEffort,
-    current_goal: Option<String>,
     offline: bool,
     offline_reason: Option<String>,
 }
@@ -100,7 +99,7 @@ pub async fn run_interactive_tui(
     };
 
     let (update_tx, update_rx) = mpsc::channel::<InteractiveRuntimeUpdate>(1024);
-    // `H5` & `H6`: Single FIFO `WorkerRequest` channel preserving exact submission order
+    // Single FIFO `WorkerRequest` channel preserving exact submission order
     // between user prompts and slash commands without ever blocking the UI event loop.
     let (req_tx, mut req_rx) = mpsc::channel::<WorkerRequest>(32);
     let (unused_prompt_tx, _unused_prompt_rx) = mpsc::channel::<String>(1);
@@ -226,7 +225,6 @@ pub async fn run_interactive_tui(
         ..UiChromeConfig::default()
     };
 
-    let initial_goal = opts.goal_override.clone();
     let mut worker_state = TuiWorkerState {
         cfg,
         config_path,
@@ -236,7 +234,6 @@ pub async fn run_interactive_tui(
         turn_cancel_rx,
         active: initial_active,
         current_effort: thinking_effort,
-        current_goal: initial_goal,
         offline,
         offline_reason: initial_offline_reason,
     };

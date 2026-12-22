@@ -7,7 +7,7 @@ Run `oms-next <command> --help` for the full help of any command. With no comman
 | Option | Description |
 | --- | --- |
 | `--json` | Print JSON. `init`, `module apply`, `tui` and `acp` ignore it |
-| `--config <path>` | Use this config file instead of the default |
+| `--config <path>` | Use this config file instead of the default. If it does not exist, `tui`, `run` and `acp` print a note and use the defaults |
 
 ## Files
 
@@ -20,7 +20,7 @@ Run `oms-next <command> --help` for the full help of any command. With no comman
 
 On Linux and macOS, the config follows `XDG_CONFIG_HOME` and the data `XDG_DATA_HOME`. `~` is your home directory, on Windows the profile directory such as `C:\Users\you`.
 
-Commands that use the data directory accept `--data-dir <dir>`. That directory then also holds the grants. It must be outside the workspace. Without the variables that name the default directory (`HOME` and `XDG_DATA_HOME`, or `LOCALAPPDATA`), `--data-dir` is required. When the workspace is your home directory, file, shell, `lsp`, `dap` and `re-disasm` tools are disabled.
+Commands that use the data directory accept `--data-dir <dir>`. That directory then also holds the grants. It must be outside the workspace. Without the variables that name the default directory (`HOME` and `XDG_DATA_HOME`, or `LOCALAPPDATA`), `--data-dir` is required. When the workspace is your home directory, file, shell, `lsp`, `dap` and `re-disasm` tools are disabled. A workspace that contains your home directory, such as `/home`, is refused.
 
 ## Setup
 
@@ -231,6 +231,8 @@ oms-next store profile --context "project:$PWD"
 ```
 
 Run these in the project where you will use the tool. The default context, `user`, applies only when you start `oms-next` in your home directory.
+
+An installed module cannot replace a built-in tool. If one of its tools has the name of a built-in tool, `oms-next` skips the whole module and says so, or does not start if you asked for the module with `--module`. To use the module, leave the built-in tool out with `--tools`, or build without it.
 
 | Command | Description |
 | --- | --- |

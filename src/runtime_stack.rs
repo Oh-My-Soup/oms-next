@@ -29,22 +29,24 @@ use oms_contracts::{
 };
 use oms_platform_user::private::create_dir_all;
 use oms_runtime::{
-    AutoApproveTrustedChannel, ContributionBlobLoader, SessionCoordinator,
+    AutoApproveTrustedChannel, ContributionBlobLoader, RuntimeError, SessionCoordinator,
     SessionCoordinatorBuilder, SessionCoordinatorConfig, ToolHost,
     readonly_workspace_authority_layers,
 };
 use oms_sdk::{SessionStore, TrustedApprovalChannel};
 use oms_security_runtime::{
-    BrokeredRoot, ConfinedFsCapBroker, DEFAULT_MAX_PATTERN_BYTES, DEFAULT_MAX_WRITE_BYTES,
-    LiveEpochFence, LiveEpochs, MIN_REDACTED_KEY_BYTES, ProtectedSecret, StreamingLiteralRedactor,
+    BrokeredRoot, ConfinedFsCapBroker, DEFAULT_MAX_WRITE_BYTES, LiveEpochFence, LiveEpochs,
+    StreamingLiteralRedactor,
 };
 use oms_storage_sqlite::SqliteSessionStore;
 use oms_store::{HostGrantStore, StoreManager};
+use tokio::sync::broadcast;
 
 #[cfg(feature = "middleware-core")]
 use self::mode_gate::connect_mode_gate;
-pub(crate) use self::observer::is_wss_url;
-pub use self::observer::{ObserverLossReport, last_observer_losses, resolve_observer_ws_url};
+pub(crate) use self::observer::{
+    ObserverLossReport, is_wss_url, last_observer_losses, resolve_observer_ws_url,
+};
 use self::{
     approval_rules::{approval_policy, unknown_denied_tools},
     memory::{CompositeContributionBlobLoader, connect_memory},
@@ -71,9 +73,42 @@ const LATE_ANSWER_LIMIT: Duration = Duration::from_secs(if cfg!(windows) { 1 } e
 pub(crate) const SESSION_SAVE_LIMIT: Duration =
     LATE_ANSWER_LIMIT.saturating_add(SESSION_FLUSH_LIMIT);
 
+/// How often a new session picks another ID after a program that started at the same time took its
+/// ID.
+const NEW_SESSION_ID_ATTEMPTS: u32 = 16;
+
+/// Why a session did not start.
+#[derive(Debug)]
+pub(crate) enum StackError {
+    /// The session that was asked for does not exist.
+    SessionNotFound(String),
+    /// The session exists, but has nothing on the branch that was asked for.
+    BranchNotFound(String),
+    /// The ID was free when this session chose it, and is now in use.
+    SessionIdTaken(String),
+    Other(String),
+}
+
+impl From<String> for StackError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<StackError> for String {
+    fn from(error: StackError) -> Self {
+        match error {
+            StackError::SessionNotFound(message)
+            | StackError::BranchNotFound(message)
+            | StackError::SessionIdTaken(message)
+            | StackError::Other(message) => message,
+        }
+    }
+}
+
 /// What went wrong while a session was closed.
 #[derive(Debug, Default)]
-pub struct ShutdownReport {
+pub(crate) struct ShutdownReport {
     /// What the observer lost. `None` if it has no server to send events to.
     pub observer_losses: Option<ObserverLossReport>,
     /// The steps that failed. All other steps still ran.
@@ -82,7 +117,8 @@ pub struct ShutdownReport {
 
 impl ShutdownReport {
     /// Texts for the user, empty if there is nothing to tell.
-    pub fn notices(&self) -> Vec<String> {
+    #[cfg(any(feature = "frontend-acp", feature = "frontend-tui"))]
+    pub(crate) fn notices(&self) -> Vec<String> {
         self.errors
             .iter()
             .map(|error| format!("Cleanup warning: {error}"))
@@ -95,30 +131,7 @@ impl ShutdownReport {
     }
 }
 
-/// Explicit session creation vs resumption mode for [`RuntimeLaunchOptions`] (`H21`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SessionLaunchMode {
-    CreateOrResume {
-        session_id: Option<u64>,
-        branch_id: Option<u64>,
-    },
-    CreateNew,
-    LoadExisting {
-        session_id: u64,
-        branch_id: Option<u64>,
-    },
-}
-
-impl Default for SessionLaunchMode {
-    fn default() -> Self {
-        Self::CreateOrResume {
-            session_id: None,
-            branch_id: None,
-        }
-    }
-}
-
-/// Options controlling how [`build_runtime_stack`] constructs or resumes a durable session.
+/// Options controlling how a durable session is started or resumed.
 #[derive(Debug, Clone)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -146,25 +159,8 @@ pub struct RuntimeLaunchOptions {
     pub oms_agent_dir: Option<PathBuf>,
 }
 
-impl RuntimeLaunchOptions {
-    /// Derive the normalized [`SessionLaunchMode`] represented by these launch options.
-    pub fn launch_mode(&self) -> SessionLaunchMode {
-        match (self.require_existing_session, self.session_id) {
-            (true, Some(session_id)) => SessionLaunchMode::LoadExisting {
-                session_id,
-                branch_id: self.branch_id,
-            },
-            (false, None) => SessionLaunchMode::CreateNew,
-            _ => SessionLaunchMode::CreateOrResume {
-                session_id: self.session_id,
-                branch_id: self.branch_id,
-            },
-        }
-    }
-}
-
 /// Live wired runtime stack ready for CLI, TUI, or ACP turn execution.
-pub struct ActiveRuntimeStack {
+pub(crate) struct ActiveRuntimeStack {
     pub coordinator: SessionCoordinator,
     pub tool_host: ToolHost,
     tool_processes: ToolProcesses,
@@ -173,33 +169,44 @@ pub struct ActiveRuntimeStack {
     pub redactor: StreamingLiteralRedactor,
     pub active_tool_ids: Vec<String>,
     pub skipped_notices: Vec<String>,
+    #[cfg_attr(
+        not(feature = "frontend-tui"),
+        expect(dead_code, reason = "only the terminal UI shows it")
+    )]
     pub memory_label: String,
+    #[cfg_attr(
+        not(feature = "frontend-tui"),
+        expect(dead_code, reason = "only the terminal UI shows it")
+    )]
     pub observer_label: String,
+    #[cfg_attr(
+        not(feature = "frontend-tui"),
+        expect(dead_code, reason = "only the terminal UI shows it")
+    )]
     pub mode: ExecutionModeChoice,
     pub session_id: SessionId,
     pub branch_id: BranchId,
-    pub workspace: PathBuf,
     pub data_dir: PathBuf,
 }
 
 impl ActiveRuntimeStack {
     /// The events that the trajectory observer lost so far, or `None` if it has no server to
     /// send them to.
-    pub fn observer_losses(&self) -> Option<ObserverLossReport> {
+    pub(crate) fn observer_losses(&self) -> Option<ObserverLossReport> {
         self.observer
             .losses(self.session_id, self.coordinator.observer_losses())
     }
 
     /// Record late answers of tools, deliver finished exchanges to the memory backend, then
-    /// gracefully shut down the
-    /// trajectory observer worker (`H26`), every confined RPC tool handle registered in the
-    /// coordinator, and all supervised processes in `tool_host` (`L5`).
+    /// gracefully shut down the trajectory observer worker, every confined RPC tool handle
+    /// registered in the coordinator, and all supervised processes in `tool_host`.
     ///
     /// What the observer lost is also saved for `oms-next doctor`.
     ///
     /// Always runs every teardown step even if an earlier step returns an error, collecting all
     /// errors so no child process or background task leaks.
-    pub async fn shutdown_gracefully(&mut self) -> ShutdownReport {
+    #[cfg(any(feature = "frontend-acp", feature = "frontend-tui"))]
+    pub(crate) async fn shutdown_gracefully(&mut self) -> ShutdownReport {
         let mut report = ShutdownReport::default();
         self.shut_down(&mut report).await;
         report
@@ -251,7 +258,7 @@ impl ActiveRuntimeStack {
 
 /// Allocate a fresh unused numeric [`SessionId`] strictly greater than all existing sessions
 /// in `store`.
-pub fn allocate_next_session_id(store: &SqliteSessionStore) -> OmsResult<SessionId> {
+pub(crate) fn allocate_next_session_id(store: &SqliteSessionStore) -> OmsResult<SessionId> {
     const PAGE_SIZE: usize = 10_000;
     let mut offset = 0usize;
     let mut max_id = 0u64;
@@ -274,28 +281,8 @@ pub fn allocate_next_session_id(store: &SqliteSessionStore) -> OmsResult<Session
     Ok(SessionId::new(next))
 }
 
-/// Construct a bounded-literal [`StreamingLiteralRedactor`] protecting `secret` (safely
-/// permitting arbitrarily long JWTs/tokens, and returning an empty redactor when `secret`
-/// is shorter than [`MIN_REDACTED_KEY_BYTES`]).
-pub fn build_cli_redactor(secret: &str) -> OmsResult<StreamingLiteralRedactor> {
-    if secret.len() < MIN_REDACTED_KEY_BYTES {
-        return StreamingLiteralRedactor::with_default_limit(Vec::new())
-            .map_err(|error| format!("failed to construct empty streaming redactor: {error}"));
-    }
-    let max_pattern_bytes = secret.len().max(DEFAULT_MAX_PATTERN_BYTES);
-    StreamingLiteralRedactor::new(
-        vec![ProtectedSecret::new(
-            "provider_api_key",
-            secret.as_bytes().to_vec(),
-            b"[REDACTED]".to_vec(),
-        )],
-        max_pattern_bytes,
-    )
-    .map_err(|error| format!("failed to build streaming secret redactor: {error}"))
-}
-
 /// Scrub `text` through `redactor`, replacing any registered secret literals with `[REDACTED]`.
-pub fn scrub_with_redactor(redactor: &StreamingLiteralRedactor, text: &str) -> String {
+pub(crate) fn scrub_with_redactor(redactor: &StreamingLiteralRedactor, text: &str) -> String {
     String::from_utf8_lossy(&redactor.redact_bytes(text.as_bytes())).into_owned()
 }
 
@@ -338,11 +325,11 @@ fn open_stores(opts: &RuntimeLaunchOptions, expose_workspace_root: bool) -> OmsR
     })
 }
 
-/// Choose the durable `(session_id, branch_id)`, and whether that session already exists (`H21`).
+/// Choose the durable `(session_id, branch_id)`, and whether that session already exists.
 async fn choose_session(
     session_store: &SqliteSessionStore,
     opts: &RuntimeLaunchOptions,
-) -> OmsResult<(SessionId, BranchId, bool)> {
+) -> Result<(SessionId, BranchId, bool), StackError> {
     if let Some(explicit_id) = opts.session_id {
         let sid = SessionId::new(explicit_id);
         let existing_header = session_store
@@ -353,10 +340,25 @@ async fn choose_session(
             let bid = opts
                 .branch_id
                 .map_or(header.active_branch_id, BranchId::new);
+            // The store returns an empty transcript for a branch that does not exist, and the
+            // session would go on without its history.
+            if opts.require_existing_session && bid != header.active_branch_id {
+                let transcript = session_store
+                    .load_transcript(sid, bid)
+                    .await
+                    .map_err(|error| format!("failed checking branch {bid}: {error}"))?;
+                if transcript.is_empty() {
+                    return Err(StackError::BranchNotFound(format!(
+                        "session {explicit_id} has no branch {bid}"
+                    )));
+                }
+            }
             Ok((sid, bid, true))
         } else {
             if opts.require_existing_session {
-                return Err(format!("session not found: {explicit_id}"));
+                return Err(StackError::SessionNotFound(format!(
+                    "session not found: {explicit_id}"
+                )));
             }
             let bid = opts.branch_id.map_or_else(BranchId::initial, BranchId::new);
             Ok((sid, bid, false))
@@ -406,7 +408,7 @@ async fn start_session(
     session_id: SessionId,
     should_recover: bool,
     redactor: &StreamingLiteralRedactor,
-) -> OmsResult<SessionCoordinator> {
+) -> Result<SessionCoordinator, StackError> {
     let (action, started) = if should_recover {
         let recovered = builder.recover_session(true).await;
         (
@@ -417,31 +419,69 @@ async fn start_session(
         ("create", builder.create_session().await)
     };
     started.map_err(|error| {
-        format!(
+        let message = format!(
             "failed to {action} session {}: {}",
             session_id.as_u64(),
             scrub_with_redactor(redactor, &error.to_string())
-        )
+        );
+        match error {
+            RuntimeError::SessionNotFound(_) => StackError::SessionNotFound(message),
+            RuntimeError::FenceConflict(_) if !should_recover => {
+                StackError::SessionIdTaken(message)
+            }
+            _ => StackError::Other(message),
+        }
     })
 }
 
 /// Assemble and initialize a complete durable [`ActiveRuntimeStack`] from persistent config
 /// and launch overrides.
-pub async fn build_runtime_stack(
+pub(crate) async fn build_runtime_stack(
     cfg: &OmsNextConfig,
     opts: &RuntimeLaunchOptions,
     approval_channel: Arc<dyn TrustedApprovalChannel>,
-    event_tx: Option<tokio::sync::broadcast::Sender<EngineEvent>>,
+    event_tx: Option<broadcast::Sender<EngineEvent>>,
     thinking_hook: Option<ThinkingDeltaHook>,
-) -> OmsResult<ActiveRuntimeStack> {
+) -> Result<ActiveRuntimeStack, StackError> {
+    let mut attempt = 1;
+    loop {
+        let built = Box::pin(try_build_runtime_stack(
+            cfg,
+            opts,
+            Arc::clone(&approval_channel),
+            event_tx.clone(),
+            thinking_hook.clone(),
+        ))
+        .await;
+        match built {
+            // The ID is part of the provider and the tools, so a new one needs a new stack.
+            Err(StackError::SessionIdTaken(_))
+                if opts.session_id.is_none() && attempt < NEW_SESSION_ID_ATTEMPTS =>
+            {
+                attempt += 1;
+            }
+            built => return built,
+        }
+    }
+}
+
+async fn try_build_runtime_stack(
+    cfg: &OmsNextConfig,
+    opts: &RuntimeLaunchOptions,
+    approval_channel: Arc<dyn TrustedApprovalChannel>,
+    event_tx: Option<broadcast::Sender<EngineEvent>>,
+    thinking_hook: Option<ThinkingDeltaHook>,
+) -> Result<ActiveRuntimeStack, StackError> {
     if matches!(opts.session_id, Some(0)) {
-        return Err("--session-id must be >= 1".to_owned());
+        return Err("--session-id must be >= 1".to_owned().into());
     }
     if matches!(opts.branch_id, Some(0)) {
-        return Err("--branch-id must be >= 1".to_owned());
+        return Err("--branch-id must be >= 1".to_owned().into());
     }
     if opts.require_existing_session && opts.session_id.is_none() {
-        return Err("session not found: missing session_id for existing session load".to_owned());
+        return Err(StackError::SessionNotFound(
+            "session not found: missing session_id for existing session load".to_owned(),
+        ));
     }
 
     // 1. Resolve workspace confinement policy ($HOME protection + fail-closed data_dir check).
@@ -504,7 +544,7 @@ pub async fn build_runtime_stack(
         fs_broker.register_root(workspace_root);
     }
 
-    // 4. Allocate or resume durable `(session_id, branch_id)` (`H21`).
+    // 4. Allocate or resume durable `(session_id, branch_id)`.
     let (session_id, branch_id, should_recover) = choose_session(&session_store, opts).await?;
 
     // 5. Resolve & construct active Slot 1 provider behind scoped credential broker.
@@ -621,7 +661,7 @@ pub async fn build_runtime_stack(
         });
     let builder = memory.builder.with_contribution_loader(composite_loader);
 
-    // 9. Wire Slot 2 Companion Trajectory Observer (`observational` or `off`) (`H26`, `L4`).
+    // 9. Wire Slot 2 Companion Trajectory Observer (`observational` or `off`).
     let observer = connect_observer(
         builder,
         opts.observer_override.unwrap_or(cfg.observer),
@@ -653,7 +693,7 @@ pub async fn build_runtime_stack(
     .await;
     let coordinator = match started {
         Ok(coordinator) => coordinator,
-        Err(message) => {
+        Err(error) => {
             observer.connection.shutdown().await;
             #[expect(
                 clippy::let_underscore_must_use,
@@ -663,7 +703,7 @@ pub async fn build_runtime_stack(
                 assembled.host.shutdown_all(),
                 assembled.processes.end_session(session_id)
             );
-            return Err(message);
+            return Err(error);
         }
     };
 
@@ -681,33 +721,21 @@ pub async fn build_runtime_stack(
         mode,
         session_id,
         branch_id,
-        workspace: opts.workspace.clone(),
         data_dir: opts.data_dir.clone(),
     })
 }
 
+#[cfg(all(
+    feature = "frontend-tui",
+    feature = "observer-observational",
+    feature = "provider-ollama"
+))]
 #[cfg(test)]
 mod tests {
-    #[cfg(all(feature = "observer-observational", feature = "provider-ollama"))]
     use std::fs;
 
     use super::*;
 
-    #[test]
-    fn cli_redactor_handles_long_secrets_and_empty_secret() {
-        let empty = build_cli_redactor("").expect("empty secret redactor");
-        assert_eq!(scrub_with_redactor(&empty, "plain text"), "plain text");
-        let short = build_cli_redactor("localxx").expect("short secret redactor");
-        assert_eq!(scrub_with_redactor(&short, "src/localxx"), "src/localxx");
-
-        let long_secret = format!("sk-{}", "x".repeat(320));
-        let redactor = build_cli_redactor(&long_secret).expect("long secret redactor");
-        let scrubbed = scrub_with_redactor(&redactor, &format!("err: {long_secret} leaked"));
-        assert_eq!(scrubbed, "err: [REDACTED] leaked");
-        assert!(!scrubbed.contains(&long_secret));
-    }
-
-    #[cfg(all(feature = "observer-observational", feature = "provider-ollama"))]
     fn observed_session(
         name: &str,
         observer_ws_url: &str,
@@ -743,7 +771,6 @@ mod tests {
         (dir, cfg, opts)
     }
 
-    #[cfg(all(feature = "observer-observational", feature = "provider-ollama"))]
     #[tokio::test]
     async fn observer_losses_are_reported_if_another_step_fails() {
         let (dir, cfg, opts) = observed_session("shutdown", "ws://127.0.0.1:1");
@@ -766,7 +793,6 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[cfg(all(feature = "observer-observational", feature = "provider-ollama"))]
     #[tokio::test]
     async fn observer_losses_are_known_before_the_tools_are_stopped() {
         use std::{
@@ -804,7 +830,6 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[cfg(all(feature = "observer-observational", feature = "provider-ollama"))]
     #[tokio::test]
     async fn wss_observer_address_leaves_the_observer_off_with_a_notice() {
         let (dir, cfg, opts) = observed_session("wss", "wss://127.0.0.1:1");

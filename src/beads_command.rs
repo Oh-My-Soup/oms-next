@@ -8,7 +8,7 @@
 use std::path::Path;
 
 #[cfg(feature = "tool-board")]
-use oms_admin::json_output::print_json;
+use oms_admin::{json_output::print_json, terminal_text::clean_terminal_text};
 #[cfg(feature = "tool-board")]
 use oms_platform_user::user_name;
 
@@ -55,6 +55,12 @@ pub fn run_beads_cmd(workspace: &Path, action: BeadsAction, json_out: bool) -> O
     }
 }
 
+/// Print a line with text from the workspace, which a stranger can have written.
+#[cfg(feature = "tool-board")]
+fn print_line(line: &str) {
+    println!("{}", clean_terminal_text(line));
+}
+
 #[cfg(feature = "tool-board")]
 fn print_beads_issues_human(heading: &str, issues: &[oms_tool_board::BeadsIssue]) {
     println!("{heading} ({}):", issues.len());
@@ -78,7 +84,7 @@ fn print_beads_issues_human(heading: &str, issues: &[oms_tool_board::BeadsIssue]
                 .collect();
             format!(" [blocked by: {}]", ids.join(", "))
         };
-        println!(
+        print_line(&format!(
             "  {} [P{}] [{}] {}{}{}",
             issue.id,
             issue.priority,
@@ -86,7 +92,7 @@ fn print_beads_issues_human(heading: &str, issues: &[oms_tool_board::BeadsIssue]
             issue.title,
             assignee,
             blockers
-        );
+        ));
     }
 }
 
@@ -140,10 +146,10 @@ fn run_beads_cmd_compiled(workspace: &Path, action: BeadsAction, json_out: bool)
             if json_out {
                 print_json(&created)?;
             } else {
-                println!(
+                print_line(&format!(
                     "✓ Created bead {} [P{}] {}",
                     created.id, created.priority, created.title
-                );
+                ));
             }
             Ok(())
         }
@@ -161,13 +167,13 @@ fn run_beads_cmd_compiled(workspace: &Path, action: BeadsAction, json_out: bool)
             if json_out {
                 print_json(&claimed)?;
             } else {
-                println!(
+                print_line(&format!(
                     "✓ Claimed bead {} ({}) -> {} [{}]",
                     claimed.id,
                     claimed.assignee.as_deref().unwrap_or("unassigned"),
                     claimed.title,
                     claimed.status.as_str()
-                );
+                ));
             }
             Ok(())
         }
@@ -181,7 +187,7 @@ fn run_beads_cmd_compiled(workspace: &Path, action: BeadsAction, json_out: bool)
             if json_out {
                 print_json(&closed)?;
             } else if let Some(issue) = closed.first() {
-                println!(
+                print_line(&format!(
                     "✓ Closed bead {} — {}{}",
                     issue.id,
                     issue.title,
@@ -190,7 +196,7 @@ fn run_beads_cmd_compiled(workspace: &Path, action: BeadsAction, json_out: bool)
                         .as_deref()
                         .filter(|text| !text.is_empty())
                         .map_or_default(|text| format!(" ({text})"))
-                );
+                ));
             }
             Ok(())
         }

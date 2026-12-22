@@ -1,0 +1,476 @@
+//! Registers the tools of a session: the packs that are compiled in, and modules from a store.
+
+use std::{collections::BTreeSet, path::Path, sync::Arc};
+
+use oms_contracts::{AuthorizationDomain, ExecutionContextScope, PolicyEpoch};
+use oms_runtime::{ToolHost, ToolRegistry, WasmComponentConfig};
+#[cfg(any(
+    feature = "tool-board",
+    feature = "tool-browser",
+    feature = "tool-dap",
+    feature = "tool-desktop",
+    feature = "tool-edit",
+    feature = "tool-files",
+    feature = "tool-lsp",
+    feature = "tool-re-disasm",
+    feature = "tool-shell",
+    feature = "tool-ssh"
+))]
+use oms_sdk::Tool;
+use oms_security_runtime::ConfinedFsCapBroker;
+use oms_store::StoreManager;
+
+use super::{all_tool_infos, normalize_tool_pack_name};
+#[cfg(any(
+    feature = "tool-browser",
+    feature = "tool-dap",
+    feature = "tool-lsp",
+    feature = "tool-shell",
+    feature = "tool-ssh"
+))]
+use crate::tool_config;
+use crate::{
+    config::{OmsNextConfig, OmsResult, ToolPackPreset},
+    modules::format_enable_hint,
+    tool_processes::ToolProcesses,
+};
+
+/// Goes into the module digest of the tools that are compiled in.
+const BUILD_IDENTITY: &str = concat!("oms-next ", env!("CARGO_PKG_VERSION"));
+
+/// Assembled static + dynamic confined tool registry and supervisor host.
+pub(crate) struct AssembledTools {
+    pub registry: ToolRegistry,
+    pub host: ToolHost,
+    /// Must be ended together with the session.
+    pub processes: ToolProcesses,
+    pub active_tool_ids: Vec<String>,
+    pub skipped_notices: Vec<String>,
+}
+
+fn requested_tool_packs(
+    preset: &ToolPackPreset,
+    skipped_notices: &mut Vec<String>,
+) -> Vec<&'static str> {
+    match preset {
+        ToolPackPreset::None => Vec::new(),
+        ToolPackPreset::Safe => vec!["files", "board"],
+        ToolPackPreset::Standard => vec!["files", "edit", "board", "shell"],
+        ToolPackPreset::Full => vec![
+            "files",
+            "edit",
+            "board",
+            "shell",
+            "lsp",
+            "dap",
+            "re-disasm",
+            "ssh",
+            "browser",
+            "desktop",
+            "mcp",
+        ],
+        ToolPackPreset::Custom(items) => {
+            let mut seen = BTreeSet::new();
+            let mut out = Vec::new();
+            for raw in items {
+                match normalize_tool_pack_name(raw) {
+                    Some(canonical) => {
+                        if seen.insert(canonical) {
+                            out.push(canonical);
+                        }
+                    }
+                    None => {
+                        skipped_notices.push(format!(
+                            "Ignored unknown tool pack `{raw}` in custom tool list."
+                        ));
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Why `pack` is left out when the workspace is the home directory, or `None` if it does not work on
+/// the files of the workspace.
+fn home_directory_notice(pack: &str) -> Option<&'static str> {
+    match pack {
+        "files" => Some(
+            "Skipped `files` (`read_file`, `list_dir`): launched from `$HOME`, which is protected from exposure as an unrestricted workspace root; launch inside a project directory to enable workspace file tools.",
+        ),
+        "edit" => Some(
+            "Skipped `edit` (hashline): launched from `$HOME`, which is protected from workspace file writes; launch inside a project directory to enable `edit`.",
+        ),
+        "shell" => Some(
+            "Skipped `shell`: launched from `$HOME`, which is protected from workspace shell execution; launch inside a project directory to enable `shell`.",
+        ),
+        "lsp" => Some("Skipped `lsp`: disabled while launched from `$HOME`."),
+        "dap" => Some("Skipped `dap`: disabled while launched from `$HOME`."),
+        "re-disasm" => Some("Skipped `re-disasm`: disabled while launched from `$HOME`."),
+        _ => None,
+    }
+}
+
+#[cfg(any(
+    feature = "tool-board",
+    feature = "tool-browser",
+    feature = "tool-dap",
+    feature = "tool-desktop",
+    feature = "tool-edit",
+    feature = "tool-files",
+    feature = "tool-lsp",
+    feature = "tool-re-disasm",
+    feature = "tool-shell",
+    feature = "tool-ssh"
+))]
+fn register(registry: &mut ToolRegistry, name: &str, tool: Arc<dyn Tool>) -> OmsResult<()> {
+    registry
+        .register_static(tool)
+        .map_err(|error| format!("failed registering {name} tool: {error}"))
+}
+
+/// Assemble compiled static tools matching `preset` plus any explicit and authorized active
+/// OS-confined modules installed in `store_mgr`.
+///
+/// `automatic_approval` says that nobody is asked before a call runs.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the only caller has each of these values on its own, and passes each once"
+)]
+#[cfg_attr(
+    not(all(
+        feature = "tool-board",
+        any(
+            feature = "tool-browser",
+            feature = "tool-dap",
+            feature = "tool-lsp",
+            feature = "tool-shell",
+            feature = "tool-ssh"
+        )
+    )),
+    expect(
+        unused_variables,
+        reason = "only `board` needs the data directory, and only tools with settings need the config"
+    )
+)]
+pub(crate) async fn assemble_tools(
+    preset: &ToolPackPreset,
+    workspace: &Path,
+    expose_workspace_root: bool,
+    data_dir: &Path,
+    store_mgr: &StoreManager,
+    context_scope: &ExecutionContextScope,
+    policy_epoch: PolicyEpoch,
+    auth_domain: &AuthorizationDomain,
+    fs_broker: Arc<ConfinedFsCapBroker>,
+    explicit_store_modules: &[String],
+    cfg: &OmsNextConfig,
+    automatic_approval: bool,
+) -> OmsResult<AssembledTools> {
+    let mut registry = ToolRegistry::new();
+    registry.watch_grants(store_mgr.grant_store().clone());
+    registry.set_build_identity(BUILD_IDENTITY);
+    let mut host = ToolHost::new();
+    #[cfg_attr(
+        not(any(feature = "tool-dap", feature = "tool-lsp")),
+        expect(unused_mut, reason = "only these tools keep processes running")
+    )]
+    let mut processes = ToolProcesses::default();
+    let mut skipped_notices = Vec::new();
+
+    let requested = requested_tool_packs(preset, &mut skipped_notices);
+    #[cfg(all(feature = "tool-edit", feature = "tool-files"))]
+    let edit_requested = requested.contains(&"edit");
+    #[cfg(feature = "tool-edit")]
+    let edit_store = oms_tool_edit::EditStore::new();
+
+    let catalog = all_tool_infos();
+    for pack in requested {
+        if let Some(missing) = catalog
+            .iter()
+            .find(|info| info.short_name == pack && !info.compiled)
+        {
+            skipped_notices.push(format_enable_hint(missing.feature, missing.store_module_id));
+            continue;
+        }
+        if !expose_workspace_root {
+            if let Some(notice) = home_directory_notice(pack) {
+                skipped_notices.push(notice.to_owned());
+                continue;
+            }
+        }
+        match pack {
+            #[cfg(feature = "tool-files")]
+            "files" => {
+                #[cfg(feature = "tool-edit")]
+                let read_tool: Arc<dyn Tool> = if edit_requested {
+                    // An edit must name lines that the model has read.
+                    let reads = edit_store.clone();
+                    Arc::new(
+                        oms_tool_files::ObservableReadFileTool::new()
+                            .with_default_hashline(true)
+                            .with_observer(Arc::new(move |path, lf_text, displayed| {
+                                reads.record_read(path, lf_text, displayed);
+                            })),
+                    )
+                } else {
+                    Arc::new(oms_tool_files::ReadFileTool)
+                };
+                #[cfg(not(feature = "tool-edit"))]
+                let read_tool: Arc<dyn Tool> = Arc::new(oms_tool_files::ReadFileTool);
+                register(&mut registry, "read_file", read_tool)?;
+                register(
+                    &mut registry,
+                    "list_dir",
+                    Arc::new(oms_tool_files::ListDirTool),
+                )?;
+            }
+            #[cfg(feature = "tool-edit")]
+            "edit" => {
+                let edit_tool = oms_tool_edit::HashlineEditTool::with_store(edit_store.clone());
+                register(&mut registry, "edit", Arc::new(edit_tool))?;
+            }
+            #[cfg(feature = "tool-board")]
+            "board" => {
+                let beads_tool = oms_tool_board::BeadsToolExecutor::new(workspace);
+                register(&mut registry, "beads", Arc::new(beads_tool))?;
+
+                let board_path = data_dir.join("board.sqlite");
+                let mut board_cfg = oms_tool_board::BoardStoreConfig::new(board_path.clone());
+                if expose_workspace_root {
+                    board_cfg = board_cfg.with_workspace_root(workspace);
+                }
+                let board_store = oms_tool_board::BoardStore::open(board_cfg).map_err(|error| {
+                    format!(
+                        "failed opening board store `{}`: {error}",
+                        board_path.display()
+                    )
+                })?;
+                let board_tool = oms_tool_board::BoardToolExecutor::new(board_store);
+                register(&mut registry, "board", Arc::new(board_tool))?;
+            }
+            #[cfg(feature = "tool-shell")]
+            "shell" => {
+                let config = tool_config::shell_config(cfg, workspace, automatic_approval);
+                // The tool stays, so that a call tells the model the reason too.
+                if let Err(problem) = config.check_shell() {
+                    skipped_notices.push(problem);
+                } else if let Some(notice) = cfg.missing_shell_sandbox_notice() {
+                    skipped_notices.push(notice.to_owned());
+                }
+                let shell_tool = oms_tool_shell::ShellTool::new(config);
+                register(&mut registry, "shell", Arc::new(shell_tool))?;
+            }
+            #[cfg(feature = "tool-lsp")]
+            "lsp" => {
+                let lsp_tool = Arc::new(oms_tool_lsp::LspTool::new(tool_config::lsp_config(
+                    cfg,
+                    workspace,
+                    automatic_approval,
+                    &mut skipped_notices,
+                )));
+                processes.watch_language_servers(Arc::clone(&lsp_tool));
+                register(&mut registry, "lsp", lsp_tool)?;
+            }
+            #[cfg(feature = "tool-dap")]
+            "dap" => {
+                let dap_tool = Arc::new(oms_tool_dap::DapTool::new(tool_config::dap_config(
+                    cfg,
+                    workspace,
+                    automatic_approval,
+                    &mut skipped_notices,
+                )));
+                processes.watch_debug_adapters(Arc::clone(&dap_tool));
+                register(&mut registry, "dap", dap_tool)?;
+            }
+            #[cfg(feature = "tool-re-disasm")]
+            "re-disasm" => {
+                let config = oms_tool_re_disasm::DisasmToolConfig::new(workspace);
+                let disasm_tool = oms_tool_re_disasm::DisasmTool::new(config);
+                register(&mut registry, "disasm", Arc::new(disasm_tool))?;
+            }
+            #[cfg(feature = "tool-ssh")]
+            "ssh" => {
+                let ssh_tool = oms_tool_ssh::SshTool::new(tool_config::ssh_config(
+                    cfg,
+                    workspace,
+                    automatic_approval,
+                    &mut skipped_notices,
+                ));
+                register(&mut registry, "ssh", Arc::new(ssh_tool))?;
+            }
+            #[cfg(feature = "tool-browser")]
+            "browser" => {
+                let cdp_url = std::env::var("OMS_BROWSER_CDP_URL")
+                    .ok()
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty());
+                if let Some(url) = cdp_url {
+                    let browser_tool =
+                        oms_tool_browser::BrowserTool::new(tool_config::browser_config(
+                            cfg,
+                            url,
+                            automatic_approval,
+                            &mut skipped_notices,
+                        ));
+                    register(&mut registry, "browser", Arc::new(browser_tool))?;
+                } else {
+                    skipped_notices.push(
+                        "Skipped `browser` tool: set `OMS_BROWSER_CDP_URL` (e.g. `ws://127.0.0.1:9222/devtools/browser`) to attach a CDP browser."
+                            .to_owned(),
+                    );
+                }
+            }
+            #[cfg(feature = "tool-desktop")]
+            "desktop" => {
+                let supervisor = Arc::new(std::sync::Mutex::new(
+                    oms_tool_desktop::DesktopSupervisor::new(
+                        oms_tool_desktop::VirtualLinuxDesktopBackend::default(),
+                    ),
+                ));
+                let observe_tool =
+                    oms_tool_desktop::DesktopObserveTool::new(Arc::clone(&supervisor));
+                let desktop_tool = oms_tool_desktop::DesktopTool::from_supervisor(supervisor);
+                register(&mut registry, "desktop_observe", Arc::new(observe_tool))?;
+                register(&mut registry, "desktop", Arc::new(desktop_tool))?;
+            }
+            #[cfg(feature = "tool-mcp-bridge")]
+            "mcp" => skipped_notices.push(format!(
+                "MCP bridge `{}` (protocol {}) is compiled and ready; attach external MCP servers per session via confined store/MCP manifests.",
+                oms_tool_mcp_bridge::MODULE_ID,
+                oms_tool_mcp_bridge::MCP_PROTOCOL_VERSION,
+            )),
+            _ => {}
+        }
+    }
+
+    // Load explicit dynamic confined store modules (supports both ConfinedNative RPC and
+    // ConfinedComponent Wasm modules; works even with ZERO static tools compiled).
+    let mut loaded_store_ids = BTreeSet::new();
+    for module_id in explicit_store_modules {
+        let trimmed = module_id.trim();
+        if trimmed.is_empty() || !loaded_store_ids.insert(trimmed.to_owned()) {
+            continue;
+        }
+        if let Err(err) = host
+            .load_active_from_store_any(
+                store_mgr,
+                trimmed,
+                context_scope,
+                policy_epoch,
+                auth_domain,
+                Arc::clone(&fs_broker),
+                WasmComponentConfig::default(),
+                &mut registry,
+            )
+            .await
+        {
+            let shutdown_err = host.shutdown_all().await.err();
+            let mut msg =
+                format!("failed to load verified confined store module `{trimmed}`: {err}");
+            if let Some(se) = shutdown_err {
+                msg.push_str(" (cleanup error: ");
+                msg.push_str(&se.to_string());
+                msg.push(')');
+            }
+            return Err(msg);
+        }
+    }
+
+    // Auto-load any authorized active modules installed in the local store for `context_scope`.
+    let active_modules = match store_mgr.show_profile(context_scope) {
+        Ok(profile) => profile.active_modules,
+        Err(error) => {
+            skipped_notices.push(format!(
+                "Skipped every active store module: the installed profile cannot be read: {error}"
+            ));
+            Vec::new()
+        }
+    };
+    for active in active_modules {
+        let mid = active.identity.module_id.as_str().to_owned();
+        if active.grant_check.is_authorized() && loaded_store_ids.insert(mid.clone()) {
+            if let Err(err) = host
+                .load_active_from_store_any(
+                    store_mgr,
+                    &mid,
+                    context_scope,
+                    policy_epoch,
+                    auth_domain,
+                    Arc::clone(&fs_broker),
+                    WasmComponentConfig::default(),
+                    &mut registry,
+                )
+                .await
+            {
+                skipped_notices.push(format!(
+                    "Skipped auto-loading active store module `{mid}`: {err}"
+                ));
+            }
+        }
+    }
+
+    let active_tool_ids: Vec<String> = registry
+        .descriptors()
+        .into_iter()
+        .map(|descriptor| descriptor.tool_id)
+        .collect();
+
+    Ok(AssembledTools {
+        registry,
+        host,
+        processes,
+        active_tool_ids,
+        skipped_notices,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use oms_security_runtime::LiveEpochFence;
+    use oms_store::HostGrantStore;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn store_modules_are_not_left_out_without_a_notice() {
+        let dir = std::env::temp_dir().join(format!("oms-next-profile-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = StoreManager::new(
+            dir.clone(),
+            HostGrantStore::open_for_data_dir(&dir).unwrap(),
+        );
+        let scope = ExecutionContextScope::UserGlobal;
+        let notices = async || {
+            assemble_tools(
+                &ToolPackPreset::None,
+                &dir,
+                false,
+                &dir,
+                &store,
+                &scope,
+                PolicyEpoch::initial(),
+                &AuthorizationDomain::new("test").unwrap(),
+                Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
+                &[],
+                &OmsNextConfig::default(),
+                false,
+            )
+            .await
+            .unwrap()
+            .skipped_notices
+        };
+        assert_eq!(notices().await, [] as [String; 0]);
+
+        let pointer = store.active_pointer_path("oms/tool-files", &scope);
+        fs::create_dir_all(pointer.parent().unwrap()).unwrap();
+        fs::write(pointer, "not json").unwrap();
+        let notices = notices().await;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("cannot be read"), "{notices:?}");
+        drop(store);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -366,7 +366,7 @@ pub fn normalize_feature_list(features: &[String]) -> Vec<String> {
 }
 
 /// Locate the `oms-next` Cargo package source directory for `oms-next module apply`.
-pub fn detect_source_dir(cfg: &OmsNextConfig) -> Option<PathBuf> {
+pub(crate) fn detect_source_dir(cfg: &OmsNextConfig) -> Option<PathBuf> {
     if let Some(dir) = &cfg.source_dir {
         let path = PathBuf::from(dir);
         if path.join("Cargo.toml").is_file() {
@@ -376,14 +376,6 @@ pub fn detect_source_dir(cfg: &OmsNextConfig) -> Option<PathBuf> {
     let compile_time = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     if compile_time.join("Cargo.toml").is_file() {
         return Some(compile_time);
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        if cwd.join("Cargo.toml").is_file()
-            && std::fs::read_to_string(cwd.join("Cargo.toml"))
-                .is_ok_and(|manifest| manifest.contains("name = \"oms-next\""))
-        {
-            return Some(cwd);
-        }
     }
     None
 }

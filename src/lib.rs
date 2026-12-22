@@ -13,7 +13,7 @@ pub mod beads_command;
 pub mod config;
 pub mod doctor;
 pub mod init_wizard;
-pub mod inspection;
+mod inspection;
 pub mod memory_command;
 pub mod module_selection;
 pub mod modules;
@@ -21,10 +21,10 @@ pub mod ops;
 pub mod provider_listing;
 pub mod providers;
 pub mod runtime_stack;
-pub mod termination;
-pub mod tool_config;
+mod termination;
+mod tool_config;
 pub mod tool_listing;
-pub mod tool_processes;
+mod tool_processes;
 pub mod tools;
 
 #[cfg(feature = "frontend-tui")]

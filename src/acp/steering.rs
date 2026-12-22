@@ -6,13 +6,13 @@ use std::{
 };
 
 use oms_frontend_acp::AcpError;
-use oms_kernel::{KernelError, QueueKind, SteeringQueue};
+use oms_kernel::{KernelError, QueueItemState, QueueKind, SteeringQueue};
 use oms_runtime::{UserMessageState, digest256_from_bytes};
 
 use super::AcpSessionMeta;
 
 /// Verus-verified `oms_kernel::SteeringQueue` paired with an external payload map keyed by
-/// `QueueItemId` (`H20`). Guarantees zero-loss ownership preservation and strict FIFO
+/// `QueueItemId`. Guarantees zero-loss ownership preservation and strict FIFO
 /// restoration (`fifo_frozen`) whenever a turn fails or is cancelled before the session has the
 /// note.
 pub(super) struct AcpSteeringState {
@@ -90,6 +90,21 @@ impl AcpSteeringState {
         Ok(Some((item_id, text)))
     }
 
+    /// Move the notes that no turn holds to the end of `other`, in their order.
+    pub(super) fn move_waiting_to(&mut self, other: &mut Self) -> Result<(), AcpError> {
+        for item in self.queue.items() {
+            if matches!(
+                item.state,
+                QueueItemState::Queued | QueueItemState::Restored
+            ) {
+                if let Some(text) = self.payloads.remove(&item.id.0) {
+                    other.enqueue(text)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// `Submitted -> Accepted -> Recorded`: the session has the note.
     fn mark_accepted_and_recorded(&mut self, item_id: u64) {
         if self.queue.accept_active().is_ok() && self.queue.record_active().is_ok() {
@@ -118,7 +133,7 @@ impl AcpSteeringState {
     }
 }
 
-/// Settles a claimed steering note exactly once, also if `prompt` is dropped (`H20`).
+/// Settles a claimed steering note exactly once, also if `prompt` is dropped.
 ///
 /// The note is part of the user message of the turn. So it returns to the queue only if that
 /// message was not committed. Otherwise the next prompt would send it a second time.
@@ -169,10 +184,7 @@ impl Drop for ActiveSteeringGuard {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        path::PathBuf,
-        sync::{Mutex, atomic::AtomicU64},
-    };
+    use std::sync::{Mutex, atomic::AtomicU64};
 
     use super::*;
 
@@ -186,12 +198,9 @@ mod tests {
             numeric_id: 1,
             branch_id: AtomicU64::new(1),
             lease_epoch: AtomicU64::new(1),
-            cwd: PathBuf::new(),
-            model: String::new(),
             active_run_tracker: Arc::new(Mutex::new(None)),
             cancel_slot: Mutex::new(None),
             steering: Mutex::new(steering),
-            cancelled_runs: Mutex::new(Vec::new()),
             last_run_id: AtomicU64::new(0),
             last_turn_id: AtomicU64::new(0),
             is_stale: std::sync::atomic::AtomicBool::new(false),
@@ -222,6 +231,26 @@ mod tests {
             guard.turn_ended(state);
             assert_eq!(claim(&meta).unwrap().1, next, "{state:?}");
         }
+    }
+
+    #[test]
+    fn a_note_that_a_turn_holds_does_not_move() {
+        let old = session_with_notes(&["first", "second", "third"]);
+        let new = session_with_notes(&["zeroth"]);
+        let (_guard, text) = claim(&old).unwrap();
+        assert_eq!(text, "first");
+        old.steering
+            .lock()
+            .unwrap()
+            .move_waiting_to(&mut new.steering.lock().unwrap())
+            .unwrap();
+        for expected in ["zeroth", "second", "third"] {
+            let (mut guard, text) = claim(&new).unwrap();
+            assert_eq!(text, expected);
+            guard.turn_starts();
+            guard.turn_ended(UserMessageState::Committed);
+        }
+        assert!(claim(&new).is_none());
     }
 
     #[test]

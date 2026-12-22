@@ -16,7 +16,7 @@ pub(crate) const CANCELLED_TURN_LIMIT: Duration =
 ///
 /// A signal that was already ignored at startup, for example under `nohup`, stays ignored. Returns
 /// at once if a signal handler cannot be installed.
-pub async fn interrupted() -> String {
+pub(crate) async fn interrupted() -> String {
     match Termination::listen() {
         Ok(mut termination) => {
             termination.received().await;

@@ -5,9 +5,11 @@ use std::path::Path;
 
 use serde::Serialize;
 
+#[cfg(feature = "provider-openai")]
+use super::kind::is_oms_catalog;
 use super::{
     ProviderKind,
-    discovery::{discover_provider_statuses, oms_catalog_models_file, resolve_oms_agent_dir},
+    discovery::{discover_provider_statuses, has_oms_catalog, resolve_oms_agent_dir},
     endpoints::resolve_endpoint_for_spec,
     model_target::parse_model_target_for_provider,
 };
@@ -18,7 +20,7 @@ use crate::{
 
 /// Secret-free resolved provider specification ready for display or [`super::build_provider`].
 #[derive(Debug, Clone, Serialize)]
-pub struct ResolvedProviderSpec {
+pub(crate) struct ResolvedProviderSpec {
     pub kind: ProviderKind,
     pub provider_id: String,
     pub model_id: String,
@@ -30,6 +32,8 @@ pub struct ResolvedProviderSpec {
     pub from_oms_catalog: bool,
 }
 
+/// Resolve a model of the catalog in `agent_dir`. Returns `None` only if there is no catalog and
+/// nobody asked for it.
 #[cfg(feature = "provider-openai")]
 fn try_resolve_oms_catalog(
     agent_dir: &Path,
@@ -41,7 +45,7 @@ fn try_resolve_oms_catalog(
     explicit_catalog: bool,
 ) -> OmsResult<Option<ResolvedProviderSpec>> {
     let models_path = agent_dir.join("models.yml");
-    if !models_path.is_file() {
+    if !has_oms_catalog(agent_dir) {
         if explicit_catalog {
             return Err(format!(
                 "explicit `oms-catalog` provider requested, but catalog file `{}` does not exist",
@@ -51,19 +55,18 @@ fn try_resolve_oms_catalog(
         return Ok(None);
     }
 
-    let loaded = match oms_model_catalog::load_live_model_from_agent_dir(agent_dir, selector, None)
-    {
-        Ok(loaded) => loaded,
-        Err(err) => {
-            if explicit_catalog {
-                return Err(format!(
-                    "failed resolving model from explicit `oms-catalog` (`{}`): {err}",
-                    models_path.display()
-                ));
-            }
-            return Ok(None);
-        }
-    };
+    let loaded = oms_model_catalog::load_live_model_from_agent_dir(agent_dir, selector, None)
+        .map_err(|error| {
+            let remedy = if explicit_catalog {
+                ""
+            } else {
+                "\nTo use another provider, name it with `--provider` or as `default_provider` in the config."
+            };
+            format!(
+                "failed resolving model from `oms-catalog` (`{}`): {error}{remedy}",
+                models_path.display()
+            )
+        })?;
 
     let endpoint_url = cli_endpoint
         .map(str::trim)
@@ -169,6 +172,9 @@ fn build_spec_for_kind(
 struct Selection<'a> {
     #[cfg(feature = "provider-openai")]
     explicit_catalog: bool,
+    /// The model without the prefix `oms-catalog/`, which the catalog itself does not know.
+    #[cfg(feature = "provider-openai")]
+    catalog_model: Option<&'a str>,
     provider_kind: Option<ProviderKind>,
     model_raw: Option<&'a str>,
     model_kind: Option<ProviderKind>,
@@ -189,23 +195,58 @@ impl<'a> Selection<'a> {
         provider_kind: Option<ProviderKind>,
         model_raw: Option<&'a str>,
     ) -> Self {
-        // `M14`: Preserve different provider prefixes inside model IDs (e.g. `--provider openrouter
+        // Preserve different provider prefixes inside model IDs (e.g. `--provider openrouter
         // --model anthropic/claude-sonnet-4` keeps `anthropic/claude-sonnet-4`), stripping ONLY a
         // matching outer prefix when an explicit provider is supplied.
         let (model_kind, model_id, model_effort) = model_raw
             .map_or((None, String::new(), None), |raw| {
                 parse_model_target_for_provider(raw, provider_kind)
             });
+        #[cfg(feature = "provider-openai")]
+        let catalog_model = model_raw
+            .and_then(|raw| raw.split_once('/'))
+            .filter(|(prefix, model)| is_oms_catalog(prefix) && !model.trim().is_empty())
+            .map(|(_, model)| model.trim());
         Self {
             #[cfg(feature = "provider-openai")]
-            explicit_catalog: provider_raw
-                .is_some_and(|name| name.eq_ignore_ascii_case("oms-catalog")),
+            explicit_catalog: provider_raw.map_or(catalog_model.is_some(), is_oms_catalog),
+            #[cfg(feature = "provider-openai")]
+            catalog_model: catalog_model.or(model_raw),
             provider_kind,
             model_raw,
             model_kind,
             model_id,
             model_effort,
         }
+    }
+
+    /// Whether this choice from the config is about another provider than the one that `chosen`
+    /// led to.
+    #[cfg_attr(
+        not(feature = "provider-openai"),
+        expect(
+            unused_variables,
+            reason = "the raw provider name only matters for the OpenAI catalog"
+        )
+    )]
+    fn is_for_another_provider(&self, chosen: &Selection<'_>, chosen_kind: ProviderKind) -> bool {
+        // The catalog has keys of its own, although its models also run on the OpenAI module.
+        #[cfg(feature = "provider-openai")]
+        if chosen.names_a_provider()
+            && self.names_a_provider()
+            && self.explicit_catalog != chosen.explicit_catalog
+        {
+            return true;
+        }
+        self.provider_kind
+            .or(self.model_kind)
+            .is_some_and(|kind| kind != chosen_kind)
+    }
+
+    /// Whether the provider is part of the choice, also as the prefix of the model.
+    #[cfg(feature = "provider-openai")]
+    const fn names_a_provider(&self) -> bool {
+        self.provider_kind.is_some() || self.model_kind.is_some()
     }
 
     const fn is_present(&self) -> bool {
@@ -288,33 +329,47 @@ fn resolve_selection(
         ));
     }
 
-    // `M15`: Distinguish explicit `oms-catalog` selection (propagates errors) from
-    // implicit auto-discovery (falls through cleanly on error).
+    // The endpoint in the config is for the provider in the config. The key of another provider must
+    // not go there.
+    let cfg_endpoint = options.cfg_endpoint.filter(|_| {
+        !persisted
+            .as_ref()
+            .is_some_and(|config| config.is_for_another_provider(&selection, chosen_kind))
+    });
+
+    // A model without a provider can be one of the catalog.
     #[cfg(feature = "provider-openai")]
     if chosen_kind == ProviderKind::OpenAi
-        && (selection.explicit_catalog
-            || (selection.provider_kind.is_none()
-                && selection.model_kind.is_none()
-                && oms_catalog_models_file(options.agent_dir).is_some()))
+        && (selection.explicit_catalog || !selection.names_a_provider())
     {
+        let configured = persisted
+            .as_ref()
+            .filter(|config| !selection.names_a_provider() && config.names_a_provider());
+        let explicit_catalog =
+            selection.explicit_catalog || configured.is_some_and(|config| config.explicit_catalog);
         match options.agent_dir {
             Some(dir) => {
-                if let Some(spec) = try_resolve_oms_catalog(
+                let resolved = try_resolve_oms_catalog(
                     dir,
-                    selection.model_raw,
+                    selection.catalog_model,
                     options.cli_endpoint,
-                    options.cfg_endpoint,
+                    cfg_endpoint,
                     options
                         .explicit_effort
                         .as_deref()
                         .or(selection.model_effort.as_deref()),
                     &options.default_effort,
-                    selection.explicit_catalog,
-                )? {
-                    return Ok(spec);
+                    explicit_catalog,
+                );
+                match resolved {
+                    Ok(Some(spec)) => return Ok(spec),
+                    Ok(None) => {}
+                    // The config names OpenAI itself, which has more models than the catalog.
+                    Err(_) if configured.is_some() && !explicit_catalog => {}
+                    Err(error) => return Err(error),
                 }
             }
-            None if selection.explicit_catalog => {
+            None if explicit_catalog => {
                 return Err(source.missing_catalog_dir_error().to_owned());
             }
             None => {}
@@ -342,7 +397,7 @@ fn resolve_selection(
         model,
         effort,
         options.cli_endpoint,
-        options.cfg_endpoint,
+        cfg_endpoint,
         source.as_str().to_owned(),
     ))
 }
@@ -350,30 +405,14 @@ fn resolve_selection(
 /// Resolve the active provider specification following strict priority:
 /// 1. CLI `--provider` / `--model`
 /// 2. Persistent `cfg.default_provider` / `cfg.default_model`
-/// 3. `~/.oms/agent/` catalog when `provider-openai` is compiled and `models.yml` exists
+/// 3. `~/.oms/agent/` catalog when `provider-openai` is compiled and `models.yml` exists. If it
+///    cannot be used, that is an error: its prompts must not go to the next provider.
 /// 4. First compiled AND env-configured provider (or local Ollama if compiled and no env keys exist)
 /// 5. Crisp error with [`modules::format_enable_hint`] when no provider is compiled or configured.
-pub fn resolve_active_provider_spec(
-    cfg: &OmsNextConfig,
-    cli_provider: Option<&str>,
-    cli_model: Option<&str>,
-    cli_endpoint: Option<&str>,
-    oms_agent_dir: Option<&Path>,
-) -> OmsResult<ResolvedProviderSpec> {
-    resolve_active_provider_spec_with_effort(
-        cfg,
-        cli_provider,
-        cli_model,
-        cli_endpoint,
-        None,
-        oms_agent_dir,
-    )
-}
-
-/// Variant of [`resolve_active_provider_spec`] honoring an explicit `thinking_effort_override`
-/// (`--thinking-effort`, `/model <effort>`, or `Shift+Tab`) across direct providers and
-/// `oms-catalog` entries (`H31`, `M14`, `M15`, `M16`).
-pub fn resolve_active_provider_spec_with_effort(
+///
+/// `thinking_effort_override` (`--effort`, `/model <effort>`, or `Shift+Tab`) applies to direct
+/// providers and to `oms-catalog` entries.
+pub(crate) fn resolve_active_provider_spec_with_effort(
     cfg: &OmsNextConfig,
     cli_provider: Option<&str>,
     cli_model: Option<&str>,
@@ -503,7 +542,7 @@ pub fn resolve_active_provider_spec_with_effort(
 
     // Priority 5: No compiled providers vs compiled-but-unconfigured providers
     if !any_compiled {
-        if oms_catalog_models_file(options.agent_dir).is_some() {
+        if options.agent_dir.is_some_and(has_oms_catalog) {
             return Err(format!(
                 "Detected `~/.oms/agent/models.yml`, but `provider-openai` is not enabled in this lean build.\n{}",
                 modules::format_enable_hint("provider-openai", None)
@@ -527,4 +566,134 @@ pub fn resolve_active_provider_spec_with_effort(
         "No configured provider credentials found for compiled provider(s):\n{}\nRun `oms-next init` or export one of the environment variables above.",
         compiled_hints.join("\n")
     ))
+}
+
+#[cfg(any(feature = "provider-anthropic", feature = "provider-openai"))]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "provider-anthropic")]
+    fn endpoint(cfg: &OmsNextConfig, provider: Option<&str>, model: Option<&str>) -> String {
+        resolve_active_provider_spec_with_effort(cfg, provider, model, None, None, None)
+            .unwrap()
+            .endpoint_url
+    }
+
+    #[cfg(feature = "provider-anthropic")]
+    #[test]
+    fn the_configured_endpoint_gets_only_requests_of_the_configured_provider() {
+        const PROXY: &str = "proxy.example";
+        let cfg = |provider: Option<&str>, model: Option<&str>| OmsNextConfig {
+            default_provider: provider.map(str::to_owned),
+            default_model: model.map(str::to_owned),
+            endpoint_override: Some(format!("https://{PROXY}")),
+            ..OmsNextConfig::default()
+        };
+
+        for other in [
+            cfg(Some("ollama"), None),
+            cfg(Some("oms-catalog"), None),
+            cfg(None, Some("xai/grok-4")),
+        ] {
+            for (provider, model) in [
+                (Some("anthropic"), None),
+                (None, Some("anthropic/claude-sonnet-4-6")),
+            ] {
+                let url = endpoint(&other, provider, model);
+                assert!(!url.contains(PROXY), "{url}");
+            }
+        }
+
+        #[cfg(feature = "provider-openai")]
+        {
+            // Both run on the OpenAI module, but the catalog has keys of its own.
+            let catalog = cfg(Some("oms-catalog"), None);
+            for (provider, model) in [(Some("openai"), None), (None, Some("openai/gpt-5"))] {
+                let url = endpoint(&catalog, provider, model);
+                assert!(!url.contains(PROXY), "{url}");
+            }
+        }
+
+        let same = cfg(Some("claude"), None);
+        assert!(endpoint(&same, None, None).contains(PROXY));
+        assert!(endpoint(&same, Some("anthropic"), Some("other")).contains(PROXY));
+        // Nothing says which provider this endpoint is for.
+        assert!(endpoint(&cfg(None, None), Some("anthropic"), None).contains(PROXY));
+    }
+
+    #[cfg(feature = "provider-openai")]
+    fn catalog_dir(name: &str, provider: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("oms-next-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let models = format!(
+            "providers:\n  own:\n    baseUrl: https://own.example/v1\n{provider}    models:\n      - id: mine\n"
+        );
+        std::fs::write(dir.join("models.yml"), models).unwrap();
+        dir
+    }
+
+    /// Prompts for the servers in the catalog must not reach `OpenAI` or another provider.
+    #[cfg(feature = "provider-openai")]
+    #[test]
+    fn a_catalog_that_cannot_be_used_is_not_passed_over() {
+        let resolve = |dir: &Path, cfg: &OmsNextConfig, provider, model| {
+            resolve_active_provider_spec_with_effort(cfg, provider, model, None, None, Some(dir))
+        };
+        let default = OmsNextConfig::default();
+        let with_model = OmsNextConfig {
+            default_model: Some("mine".to_owned()),
+            ..OmsNextConfig::default()
+        };
+        let with_openai = OmsNextConfig {
+            default_provider: Some("openai".to_owned()),
+            ..OmsNextConfig::default()
+        };
+        let with_catalog = OmsNextConfig {
+            default_provider: Some("oms-catalog".to_owned()),
+            ..OmsNextConfig::default()
+        };
+
+        let no_key = catalog_dir("catalog-no-key", "");
+        let number = catalog_dir("catalog-number", "    apiKey: 12345678\n");
+        for dir in [&no_key, &number] {
+            for (cfg, model) in [
+                (&default, None),
+                (&default, Some("mine")),
+                (&with_model, None),
+                (&with_catalog, Some("mine")),
+                (&with_openai, Some("oms-catalog/mine")),
+            ] {
+                let error = resolve(dir, cfg, None, model).unwrap_err();
+                assert!(error.contains("apiKey"), "{error}");
+            }
+            // Here the user named OpenAI.
+            for (cfg, provider, model) in [
+                (&default, Some("openai"), Some("gpt-5")),
+                (&default, None, Some("openai/gpt-5")),
+                (&with_openai, None, Some("gpt-5")),
+            ] {
+                let spec = resolve(dir, cfg, provider, model).unwrap();
+                assert!(!spec.from_oms_catalog);
+                assert_eq!(spec.model_id, "gpt-5");
+            }
+        }
+
+        let usable = catalog_dir("catalog-usable", "    apiKey: \"sk-own-0123456789\"\n");
+        for model in [
+            None,
+            Some("mine"),
+            Some("own/mine"),
+            Some("oms-catalog/mine"),
+        ] {
+            let spec = resolve(&usable, &default, None, model).unwrap();
+            assert!(spec.from_oms_catalog, "{model:?}");
+            assert!(spec.endpoint_url.starts_with("https://own.example/"));
+        }
+        assert!(resolve(&usable, &default, None, Some("typo")).is_err());
+
+        for dir in [no_key, number, usable] {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
 }

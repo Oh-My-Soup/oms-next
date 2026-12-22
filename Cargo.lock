@@ -1782,6 +1782,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "oms-contracts",
+ "oms-platform-fs-safe",
  "oms-platform-user",
  "serde",
  "serde_json",
@@ -2088,6 +2089,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

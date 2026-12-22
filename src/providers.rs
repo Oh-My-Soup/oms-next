@@ -66,23 +66,41 @@ use oms_sdk::Provider;
 use oms_security_runtime::{LiveEpochFence, StreamingLiteralRedactor};
 use oms_storage_sqlite::SqliteSessionStore;
 
+#[cfg(feature = "provider-bedrock")]
+pub(crate) use self::discovery::{aws_credential_process_allowed, non_empty_env};
+#[cfg(feature = "observer-observational")]
+pub(crate) use self::endpoints::hide_url_secrets;
+pub(crate) use self::resolution::{ResolvedProviderSpec, resolve_active_provider_spec_with_effort};
 pub use self::{
     discovery::{ProviderStatus, discover_provider_statuses},
-    kind::{ProviderKind, provider_supports_thinking_effort, spec_supports_thinking_effort},
-    model_target::{parse_model_target, parse_model_target_for_provider},
-    resolution::{
-        ResolvedProviderSpec, resolve_active_provider_spec,
-        resolve_active_provider_spec_with_effort,
-    },
+    kind::ProviderKind,
+    model_target::parse_model_target,
+};
+#[cfg(feature = "frontend-tui")]
+pub(crate) use self::{
+    kind::{provider_name, spec_supports_thinking_effort},
+    model_target::parse_model_target_for_provider,
 };
 use crate::config::OmsResult;
+#[cfg(not(all(
+    feature = "provider-anthropic",
+    feature = "provider-azure",
+    feature = "provider-bedrock",
+    feature = "provider-google",
+    feature = "provider-ollama",
+    feature = "provider-openai",
+    feature = "provider-openrouter",
+    feature = "provider-vertex",
+    feature = "provider-xai"
+)))]
+use crate::modules::format_enable_hint;
 
 /// Live callback invoked with redacted thinking/reasoning deltas emitted by providers.
-pub type ThinkingDeltaHook = Arc<dyn Fn(&str) + Send + Sync>;
+pub(crate) type ThinkingDeltaHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Instantiated Slot 1 [`Provider`] paired with its [`ResolvedProviderSpec`] and
 /// [`StreamingLiteralRedactor`] bound to any active credentials.
-pub struct BuiltProvider {
+pub(crate) struct BuiltProvider {
     pub spec: ResolvedProviderSpec,
     pub provider: Arc<dyn Provider>,
     pub redactor: StreamingLiteralRedactor,
@@ -103,12 +121,26 @@ impl fmt::Debug for BuiltProvider {
 
 /// Instantiate the resolved Slot 1 provider behind a scoped HTTP (or AWS `SigV4`) credential
 /// broker with `RedirectPolicy::DenyAll` and streaming secret redaction.
-#[allow(
-    unused_variables,
-    clippy::needless_pass_by_value,
-    reason = "which parameters are read or consumed depends on the enabled provider features"
+#[cfg_attr(
+    not(feature = "provider-openai"),
+    expect(
+        unused_variables,
+        reason = "only the OpenAI provider reads the catalog directory"
+    )
 )]
-pub fn build_provider(
+#[cfg_attr(
+    not(any(
+        feature = "provider-ollama",
+        feature = "provider-openai",
+        feature = "provider-openrouter",
+        feature = "provider-xai"
+    )),
+    expect(
+        clippy::needless_pass_by_value,
+        reason = "only these providers keep the thinking hook"
+    )
+)]
+pub(crate) fn build_provider(
     spec: &ResolvedProviderSpec,
     epochs: LiveEpochFence,
     store: SqliteSessionStore,
@@ -118,163 +150,78 @@ pub fn build_provider(
     oms_agent_dir: Option<&Path>,
 ) -> OmsResult<BuiltProvider> {
     match spec.kind {
-        ProviderKind::OpenAi => {
-            #[cfg(feature = "provider-openai")]
-            {
-                openai::build_openai_provider(
-                    spec,
-                    epochs,
-                    store,
-                    session_id,
-                    system_instructions,
-                    thinking_hook,
-                    oms_agent_dir,
-                )
-            }
-            #[cfg(not(feature = "provider-openai"))]
-            {
-                Err(crate::modules::format_enable_hint(
-                    ProviderKind::OpenAi.feature_name(),
-                    None,
-                ))
-            }
-        }
-        ProviderKind::Anthropic => {
-            #[cfg(feature = "provider-anthropic")]
-            {
-                anthropic::build_anthropic_provider(
-                    spec,
-                    epochs,
-                    store,
-                    session_id,
-                    system_instructions,
-                )
-            }
-            #[cfg(not(feature = "provider-anthropic"))]
-            {
-                Err(crate::modules::format_enable_hint(
-                    ProviderKind::Anthropic.feature_name(),
-                    None,
-                ))
-            }
-        }
+        #[cfg(feature = "provider-openai")]
+        ProviderKind::OpenAi => openai::build_openai_provider(
+            spec,
+            epochs,
+            store,
+            session_id,
+            system_instructions,
+            thinking_hook,
+            oms_agent_dir,
+        ),
+        #[cfg(feature = "provider-anthropic")]
+        ProviderKind::Anthropic => anthropic::build_anthropic_provider(
+            spec,
+            epochs,
+            store,
+            session_id,
+            system_instructions,
+        ),
+        #[cfg(feature = "provider-google")]
         ProviderKind::Google => {
-            #[cfg(feature = "provider-google")]
-            {
-                google::build_google_provider(spec, epochs, store, session_id, system_instructions)
-            }
-            #[cfg(not(feature = "provider-google"))]
-            {
-                Err(crate::modules::format_enable_hint(
-                    ProviderKind::Google.feature_name(),
-                    None,
-                ))
-            }
+            google::build_google_provider(spec, epochs, store, session_id, system_instructions)
         }
+        #[cfg(feature = "provider-bedrock")]
         ProviderKind::Bedrock => {
-            #[cfg(feature = "provider-bedrock")]
-            {
-                bedrock::build_bedrock_provider(
-                    spec,
-                    epochs,
-                    store,
-                    session_id,
-                    system_instructions,
-                )
-            }
-            #[cfg(not(feature = "provider-bedrock"))]
-            {
-                Err(crate::modules::format_enable_hint(
-                    ProviderKind::Bedrock.feature_name(),
-                    None,
-                ))
-            }
+            bedrock::build_bedrock_provider(spec, epochs, store, session_id, system_instructions)
         }
-        ProviderKind::Ollama => {
-            #[cfg(feature = "provider-ollama")]
-            {
-                ollama::build_ollama_provider(
-                    spec,
-                    epochs,
-                    store,
-                    session_id,
-                    system_instructions,
-                    thinking_hook,
-                )
-            }
-            #[cfg(not(feature = "provider-ollama"))]
-            {
-                Err(crate::modules::format_enable_hint(
-                    ProviderKind::Ollama.feature_name(),
-                    None,
-                ))
-            }
-        }
+        #[cfg(feature = "provider-ollama")]
+        ProviderKind::Ollama => ollama::build_ollama_provider(
+            spec,
+            epochs,
+            store,
+            session_id,
+            system_instructions,
+            thinking_hook,
+        ),
+        #[cfg(feature = "provider-azure")]
         ProviderKind::Azure => {
-            #[cfg(feature = "provider-azure")]
-            {
-                azure::build_azure_provider(spec, epochs, store, session_id, system_instructions)
-            }
-            #[cfg(not(feature = "provider-azure"))]
-            {
-                Err(crate::modules::format_enable_hint(
-                    ProviderKind::Azure.feature_name(),
-                    None,
-                ))
-            }
+            azure::build_azure_provider(spec, epochs, store, session_id, system_instructions)
         }
+        #[cfg(feature = "provider-vertex")]
         ProviderKind::Vertex => {
-            #[cfg(feature = "provider-vertex")]
-            {
-                vertex::build_vertex_provider(spec, epochs, store, session_id, system_instructions)
-            }
-            #[cfg(not(feature = "provider-vertex"))]
-            {
-                Err(crate::modules::format_enable_hint(
-                    ProviderKind::Vertex.feature_name(),
-                    None,
-                ))
-            }
+            vertex::build_vertex_provider(spec, epochs, store, session_id, system_instructions)
         }
-        ProviderKind::OpenRouter => {
-            #[cfg(feature = "provider-openrouter")]
-            {
-                openrouter::build_openrouter_provider(
-                    spec,
-                    epochs,
-                    store,
-                    session_id,
-                    system_instructions,
-                    thinking_hook,
-                )
-            }
-            #[cfg(not(feature = "provider-openrouter"))]
-            {
-                Err(crate::modules::format_enable_hint(
-                    ProviderKind::OpenRouter.feature_name(),
-                    None,
-                ))
-            }
-        }
-        ProviderKind::Xai => {
-            #[cfg(feature = "provider-xai")]
-            {
-                xai::build_xai_provider(
-                    spec,
-                    epochs,
-                    store,
-                    session_id,
-                    system_instructions,
-                    thinking_hook,
-                )
-            }
-            #[cfg(not(feature = "provider-xai"))]
-            {
-                Err(crate::modules::format_enable_hint(
-                    ProviderKind::Xai.feature_name(),
-                    None,
-                ))
-            }
-        }
+        #[cfg(feature = "provider-openrouter")]
+        ProviderKind::OpenRouter => openrouter::build_openrouter_provider(
+            spec,
+            epochs,
+            store,
+            session_id,
+            system_instructions,
+            thinking_hook,
+        ),
+        #[cfg(feature = "provider-xai")]
+        ProviderKind::Xai => xai::build_xai_provider(
+            spec,
+            epochs,
+            store,
+            session_id,
+            system_instructions,
+            thinking_hook,
+        ),
+        #[cfg(not(all(
+            feature = "provider-anthropic",
+            feature = "provider-azure",
+            feature = "provider-bedrock",
+            feature = "provider-google",
+            feature = "provider-ollama",
+            feature = "provider-openai",
+            feature = "provider-openrouter",
+            feature = "provider-vertex",
+            feature = "provider-xai"
+        )))]
+        missing => Err(format_enable_hint(missing.feature_name(), None)),
     }
 }

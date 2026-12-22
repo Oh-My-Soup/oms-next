@@ -23,7 +23,8 @@ use super::{
         HttpSecret, build_account_affinity, build_http_broker, build_redactor_for_secrets,
         provider_capabilities,
     },
-    discovery::non_empty_env,
+    discovery::{aws_credential_process_allowed, non_empty_env},
+    endpoints::hide_url_secrets,
     replay::session_replay_store,
 };
 use crate::config::OmsResult;
@@ -181,8 +182,12 @@ pub(super) fn build_bedrock_provider(
         let resolved_url = cfg
             .endpoint_url_for_model(&spec.model_id)
             .map_err(|error| format!("invalid Bedrock endpoint configuration: {error}"))?;
-        let parsed = Url::parse(&resolved_url)
-            .map_err(|error| format!("invalid Bedrock endpoint URL `{resolved_url}`: {error}"))?;
+        let parsed = Url::parse(&resolved_url).map_err(|error| {
+            format!(
+                "invalid Bedrock endpoint URL `{}`: {error}",
+                hide_url_secrets(&resolved_url)
+            )
+        })?;
         let capabilities = provider_capabilities(&resolved_url, Some(&secret_handle))?;
         let broker: Arc<dyn HttpCredentialBroker> = build_http_broker(
             epochs,
@@ -247,22 +252,19 @@ pub(super) fn build_bedrock_provider(
     let resolved_url = cfg
         .endpoint_url_for_model(&spec.model_id)
         .map_err(|error| format!("invalid Bedrock endpoint configuration: {error}"))?;
-    let parsed = Url::parse(&resolved_url)
-        .map_err(|error| format!("invalid Bedrock endpoint URL `{resolved_url}`: {error}"))?;
+    let parsed = Url::parse(&resolved_url).map_err(|error| {
+        format!(
+            "invalid Bedrock endpoint URL `{}`: {error}",
+            hide_url_secrets(&resolved_url)
+        )
+    })?;
     let origin = canonical_origin(&parsed)
         .map_err(|error| format!("invalid Bedrock endpoint origin: {error}"))?;
 
-    let allow_credential_process = matches!(
-        non_empty_env("OMS_AWS_ALLOW_CREDENTIAL_PROCESS")
-            .as_deref()
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("1" | "true")
-    );
     let chain = Arc::new(
         AwsCredentialChain::new_default(
             AwsCredentialChainOptions::default()
-                .with_allow_credential_process(allow_credential_process),
+                .with_allow_credential_process(aws_credential_process_allowed()),
         )
         .map_err(|error| format!("failed to initialize AWS credential chain: {error}"))?
         .with_secret_redactor(redactor.clone()),

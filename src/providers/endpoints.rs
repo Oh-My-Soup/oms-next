@@ -184,7 +184,7 @@ fn normalize_xai_endpoint_str(raw: &str) -> String {
 
 /// Normalize a Vertex AI endpoint override (either a base URL such as `https://gateway/v1`
 /// or a full `:streamGenerateContent?alt=sse` / `:generateContent` resource URL) into a clean
-/// base URL suitable for `VertexGeminiConfig::with_endpoint_override` (`M16`).
+/// base URL suitable for `VertexGeminiConfig::with_endpoint_override`.
 ///
 /// Unrecognized query parameters (such as `?key=...`) are intentionally preserved verbatim so
 /// `VertexGeminiConfig::validate()` still rejects them fail-closed.
@@ -205,6 +205,59 @@ pub(super) fn normalize_vertex_base_url(raw: &str) -> String {
         }
     }
     trimmed.trim_end_matches('/').to_owned()
+}
+
+/// `url` for messages, without the parts that can hold a password or a key: the user information
+/// and the query. Works on text, because a URL that is not valid is shown too.
+#[cfg(any(
+    feature = "observer-observational",
+    feature = "provider-anthropic",
+    feature = "provider-azure",
+    feature = "provider-bedrock",
+    feature = "provider-google",
+    feature = "provider-ollama",
+    feature = "provider-openai",
+    feature = "provider-openrouter",
+    feature = "provider-vertex",
+    feature = "provider-xai",
+))]
+pub(crate) fn hide_url_secrets(url: &str) -> String {
+    const HIDDEN: &str = "[REDACTED]";
+
+    let (address, query) = url
+        .find(['?', '#'])
+        .and_then(|start| url.split_at_checked(start))
+        .unwrap_or((url, ""));
+    let (scheme, rest) = address
+        .find("://")
+        .and_then(|start| address.split_at_checked(start + "://".len()))
+        .unwrap_or(("", address));
+    let (authority, path) = rest
+        .find('/')
+        .and_then(|start| rest.split_at_checked(start))
+        .unwrap_or((rest, ""));
+
+    // `me:pa/ss@host` is not valid, and then the text up to the first slash is not the host.
+    let port_is_a_number = authority.ends_with(']')
+        || authority
+            .rsplit_once(':')
+            .is_none_or(|(_, port)| port.bytes().all(|byte| byte.is_ascii_digit()));
+    let mut shown = scheme.to_owned();
+    match authority.rsplit_once('@') {
+        Some((_, host)) => shown.extend([HIDDEN, "@", host]),
+        None if port_is_a_number => shown.push_str(authority),
+        None => {
+            shown.push_str(HIDDEN);
+            return shown;
+        }
+    }
+    shown.push_str(path);
+    if matches!(query, "" | "?" | "?alt=sse") {
+        shown.push_str(query);
+    } else {
+        shown.extend(["?", HIDDEN]);
+    }
+    shown
 }
 
 pub(super) fn resolve_endpoint_for_spec(
@@ -240,8 +293,43 @@ pub(super) fn resolve_endpoint_for_spec(
 mod tests {
     use super::*;
 
+    #[cfg(any(
+        feature = "observer-observational",
+        feature = "provider-anthropic",
+        feature = "provider-azure",
+        feature = "provider-bedrock",
+        feature = "provider-google",
+        feature = "provider-ollama",
+        feature = "provider-openai",
+        feature = "provider-openrouter",
+        feature = "provider-vertex",
+        feature = "provider-xai",
+    ))]
     #[test]
-    fn m16_normalize_vertex_base_url_handles_full_and_base_urls_and_preserves_bad_query() {
+    fn a_shown_url_has_neither_a_password_nor_a_query() {
+        for (url, shown) in [
+            ("https://api.example/v1/chat", "https://api.example/v1/chat"),
+            (
+                "https://a.example/m:x?alt=sse",
+                "https://a.example/m:x?alt=sse",
+            ),
+            ("http://[::1]:1/v1", "http://[::1]:1/v1"),
+            ("http://[::1]/v1", "http://[::1]/v1"),
+            ("https://me:pa/ss@a.example/v1", "https://[REDACTED]"),
+            ("https://me:pa?ss@a.example/v1", "https://[REDACTED]"),
+            (
+                "http://me:secret@host:1/v1?key=secret",
+                "http://[REDACTED]@host:1/v1?[REDACTED]",
+            ),
+            ("ws://host/#secret", "ws://host/?[REDACTED]"),
+            ("me:secret@host", "[REDACTED]@host"),
+        ] {
+            assert_eq!(hide_url_secrets(url), shown, "{url}");
+        }
+    }
+
+    #[test]
+    fn normalize_vertex_base_url_handles_full_and_base_urls_and_preserves_bad_query() {
         assert_eq!(
             normalize_vertex_base_url(
                 "https://psc.example.com/v1/projects/p1/locations/us-central1/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse"

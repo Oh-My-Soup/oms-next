@@ -5,17 +5,13 @@
 //!   session files and moves, the coordination daemon, and static profile builds
 
 #![forbid(unsafe_code)]
-#![expect(
-    clippy::print_stdout,
-    clippy::print_stderr,
-    reason = "command line output"
-)]
 
 mod admin_commands;
 mod session_list;
+mod turn_printer;
 
 use std::{
-    io::Write,
+    io::{self, Write},
     pin::pin,
     sync::{Arc, Mutex},
     time::Duration,
@@ -26,15 +22,14 @@ pub use oms_admin::{
     session_commands::{export_v4 as run_session_export_v4, import_v4 as run_session_import_v4},
     store_commands::verify as run_store_verify,
 };
-use oms_admin::{
-    json_output::print_json,
-    terminal_text::{TerminalTextFilter, clean_terminal_text},
-};
-use oms_contracts::{EngineEvent, TokenUsage};
+use oms_admin::{json_output::print_json, terminal_text::clean_terminal_text};
+use oms_contracts::TokenUsage;
 use oms_runtime::{AutoApproveTrustedChannel, DenyAllApprovalChannel};
 use oms_sdk::{CancelSignal, TrustedApprovalChannel};
 use serde::Serialize;
+use tokio::sync::broadcast::error::RecvError;
 
+use self::turn_printer::TurnPrinter;
 pub use self::{
     admin_commands::{
         run_build_profile, run_profile_show, run_session_import_v3, run_session_move,
@@ -69,35 +64,19 @@ struct RunTurnOutput {
     active_tools: Vec<String>,
 }
 
-#[derive(Debug, Default)]
-struct EventStreamStats {
-    streamed_bytes: usize,
-    lagged: bool,
-    dropped_events: u64,
-    streamed_text: String,
-    reasoning_text: String,
-    ended_with_newline: bool,
-}
-
-/// Print the text that `filter` still holds at the end of a message.
-fn finish_streamed_text(filter: &mut TerminalTextFilter, stats: &mut EventStreamStats) {
-    let rest = filter.finish();
-    if !rest.is_empty() {
-        print!("{rest}");
-        stats.ended_with_newline = rest.ends_with('\n');
-    }
-}
-
 /// Print notices about skipped modules to stderr, so that stdout stays pure JSON or protocol.
 pub(crate) fn print_notices(notices: &[String]) {
-    let mut stderr = std::io::stderr().lock();
     for notice in notices {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "a closed stderr must not end the session"
-        )]
-        let _ = writeln!(stderr, "note: {}", clean_terminal_text(notice));
+        print_to_stderr(&format!("note: {}", clean_terminal_text(notice)));
     }
+}
+
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "a closed stderr must not end the session"
+)]
+fn print_to_stderr(line: &str) {
+    let _ = writeln!(io::stderr(), "{line}");
 }
 
 /// Execute a single durable turn via `build_runtime_stack`, streaming live text deltas to stdout.
@@ -134,122 +113,21 @@ pub async fn run_single_turn(
         message = &mut signal => return Err(message),
         built = build_runtime_stack(cfg, &opts, approval_channel, None, Some(thinking_hook)) => built,
     };
-    let mut stack = built.map_err(|error| clean_terminal_text(&error))?;
+    let mut stack = built.map_err(|error| clean_terminal_text(&String::from(error)))?;
     print_notices(&stack.skipped_notices);
 
     let mut event_rx = stack.coordinator.subscribe_events();
-    let stream_human = !json_out;
     let event_task = tokio::spawn(async move {
-        let mut stats = EventStreamStats::default();
-        let mut text_filter = TerminalTextFilter::default();
+        let mut printer = TurnPrinter::new(io::stdout(), io::stderr(), !json_out);
         loop {
             match event_rx.recv().await {
-                Ok(EngineEvent::AssistantTextDelta { delta, .. }) => {
-                    if stream_human && !delta.is_empty() {
-                        let clean = text_filter.push(&delta);
-                        print!("{clean}");
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "best-effort flush of live streamed text"
-                        )]
-                        let _ = std::io::stdout().flush();
-                        stats.streamed_bytes = stats.streamed_bytes.saturating_add(delta.len());
-                        stats.streamed_text.push_str(&delta);
-                        if !clean.is_empty() {
-                            stats.ended_with_newline = clean.ends_with('\n');
-                        }
-                    }
-                }
-                Ok(EngineEvent::AssistantReasoningDelta { delta, .. }) => {
-                    if !delta.is_empty() {
-                        stats.reasoning_text.push_str(&delta);
-                    }
-                }
-                Ok(EngineEvent::ToolCallStatus {
-                    logical_call_id,
-                    tool_name,
-                    state,
-                    ..
-                }) => {
-                    // The message before a tool call is complete.
-                    finish_streamed_text(&mut text_filter, &mut stats);
-                    if stream_human {
-                        eprintln!(
-                            "[tool #{}: {} -> {:?}]",
-                            logical_call_id.as_u64(),
-                            clean_terminal_text(&tool_name),
-                            state
-                        );
-                    }
-                }
-                Ok(EngineEvent::ToolProgress(upd)) => {
-                    if stream_human {
-                        eprintln!(
-                            "[tool #{} progress] {}",
-                            upd.logical_call_id.as_u64(),
-                            clean_terminal_text(&upd.message)
-                        );
-                    }
-                }
-                Ok(EngineEvent::ToolCallFinished { result, .. }) => {
-                    if stream_human {
-                        eprintln!(
-                            "[tool #{} ({}) finished]",
-                            result.logical_call_id.as_u64(),
-                            clean_terminal_text(&result.tool_name)
-                        );
-                    }
-                }
-                Ok(EngineEvent::TurnFailed { code, message, .. }) => {
-                    finish_streamed_text(&mut text_filter, &mut stats);
-                    if stream_human {
-                        if stats.streamed_bytes > 0 && !stats.ended_with_newline {
-                            println!();
-                            stats.ended_with_newline = true;
-                        }
-                        eprintln!(
-                            "[turn_failed:{}] {}",
-                            clean_terminal_text(&code),
-                            clean_terminal_text(&message)
-                        );
-                    }
-                }
-                Ok(EngineEvent::Warning { code, message }) => {
-                    if stream_human {
-                        eprintln!(
-                            "[warning:{}] {}",
-                            clean_terminal_text(&code),
-                            clean_terminal_text(&message)
-                        );
-                    }
-                }
-                Ok(EngineEvent::Error { code, message }) => {
-                    if stream_human {
-                        eprintln!(
-                            "[error:{}] {}",
-                            clean_terminal_text(&code),
-                            clean_terminal_text(&message)
-                        );
-                    }
-                }
-                Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    stats.lagged = true;
-                    stats.dropped_events = stats.dropped_events.saturating_add(skipped);
-                    if stream_human {
-                        eprintln!(
-                            "[warning:event_stream_lagged] dropped {skipped} event(s); final output will be reconciled"
-                        );
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                Ok(event) => printer.show(event),
+                Err(RecvError::Lagged(skipped)) => printer.show_lag(skipped),
+                Err(RecvError::Closed) => break,
             }
         }
-        finish_streamed_text(&mut text_filter, &mut stats);
-        if stream_human && stats.streamed_bytes > 0 && !stats.ended_with_newline {
-            println!();
-        }
-        stats
+        printer.end_line();
+        printer
     });
 
     let (cancel_tx, cancel_signal) = CancelSignal::channel();
@@ -306,11 +184,16 @@ pub async fn run_single_turn(
     let redactor = stack.redactor.clone();
 
     drop(stack);
-    let stream_stats = event_task.await.unwrap_or_default();
+    let printer = event_task
+        .await
+        .map_err(|error| format!("the output of the turn stopped: {error}"))?;
 
     for error in &shutdown_report.errors {
         let scrubbed = scrub_with_redactor(&redactor, error);
-        eprintln!("[warning:shutdown] {}", clean_terminal_text(&scrubbed));
+        print_to_stderr(&format!(
+            "[warning:shutdown] {}",
+            clean_terminal_text(&scrubbed)
+        ));
     }
     if let Some(notice) = shutdown_report
         .observer_losses
@@ -326,7 +209,7 @@ pub async fn run_single_turn(
 
     let final_text = scrub_with_redactor(&redactor, &summary.final_text);
     let thinking_summary = {
-        let event_reasoning = scrub_with_redactor(&redactor, stream_stats.reasoning_text.trim());
+        let event_reasoning = scrub_with_redactor(&redactor, printer.reasoning_text().trim());
         if event_reasoning.is_empty() {
             thinking_buf
                 .lock()
@@ -352,31 +235,7 @@ pub async fn run_single_turn(
         };
         print_json(&out)?;
     } else {
-        if stream_stats.streamed_bytes == 0 {
-            if !final_text.is_empty() {
-                println!("{}", clean_terminal_text(&final_text));
-            }
-        } else if stream_stats.lagged
-            && !final_text.is_empty()
-            && final_text != stream_stats.streamed_text
-        {
-            eprintln!(
-                "[warning:stream_reconciled] event stream lagged ({} dropped; streamed {} of {} bytes); emitting reconciled final output:",
-                stream_stats.dropped_events,
-                stream_stats.streamed_bytes,
-                final_text.len()
-            );
-            println!("{}", clean_terminal_text(&final_text));
-        }
-        if let Some(thought) = thinking_summary.as_deref().map(clean_terminal_text) {
-            let preview: String = thought.chars().take(400).collect();
-            let suffix = if thought.chars().count() > 400 {
-                "…"
-            } else {
-                ""
-            };
-            eprintln!("[thinking] {preview}{suffix}");
-        }
+        printer.finish(&final_text, thinking_summary.as_deref())?;
     }
 
     Ok(())

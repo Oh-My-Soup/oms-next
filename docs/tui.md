@@ -84,7 +84,7 @@ Pasting text with several lines inserts it without sending. The Windows console 
 | `Page Up`, `Page Down` | Scroll the request text when it does not fit |
 | `Enter` | Confirm the selection |
 
-Pasted text never answers a prompt.
+Pasted text never answers a prompt. Neither does a key that arrives within half a second after the prompt appeared or after another key, so you cannot approve a request by typing on.
 
 The prompt shows the tool name, permissions and arguments, with known secrets redacted. Long arguments are cut to 4 KiB in total, with a note after each cut one. At most 64 arguments are shown. A request that is not answered within five minutes is denied.
 

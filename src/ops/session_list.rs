@@ -1,8 +1,10 @@
 //! `oms-next session list`.
 
+#![expect(clippy::print_stdout, reason = "command line output")]
+
 use std::path::Path;
 
-use oms_admin::json_output::print_json;
+use oms_admin::{json_output::print_json, terminal_text::clean_terminal_text};
 use oms_sdk::SessionStore;
 use oms_storage_sqlite::SqliteSessionStore;
 use oms_store::execution_context_key;
@@ -84,8 +86,8 @@ pub async fn run_session_list(
                     item.revision,
                     item.message_count,
                     item.move_state,
-                    item.context_key,
-                    title_str
+                    clean_terminal_text(&item.context_key),
+                    clean_terminal_text(&title_str)
                 );
             }
         }

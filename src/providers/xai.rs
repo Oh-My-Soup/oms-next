@@ -19,6 +19,7 @@ use super::{
         HttpSecret, build_http_broker, build_key_affinity, build_redactor_for_secrets,
         provider_capabilities, require_first_env, wrap_redacted_thinking_hook,
     },
+    endpoints::hide_url_secrets,
     replay::session_replay_store,
 };
 use crate::config::OmsResult;
@@ -85,8 +86,12 @@ pub(super) fn build_xai_provider(
     let resolved_url = cfg
         .resolved_endpoint_url()
         .map_err(|error| format!("invalid xAI endpoint configuration: {error}"))?;
-    let parsed = Url::parse(&resolved_url)
-        .map_err(|error| format!("invalid xAI endpoint URL `{resolved_url}`: {error}"))?;
+    let parsed = Url::parse(&resolved_url).map_err(|error| {
+        format!(
+            "invalid xAI endpoint URL `{}`: {error}",
+            hide_url_secrets(&resolved_url)
+        )
+    })?;
     let allowed_paths = if parsed.path().starts_with('/') && !parsed.path().is_empty() {
         vec![parsed.path().to_owned()]
     } else {

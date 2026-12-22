@@ -7,7 +7,7 @@ use oms_contracts::SessionId;
 
 /// The built-in tools that start long-running processes. Empty if none of them is active.
 #[derive(Clone, Default)]
-pub struct ToolProcesses {
+pub(crate) struct ToolProcesses {
     #[cfg(feature = "tool-lsp")]
     language_servers: Option<Arc<oms_tool_lsp::LspTool>>,
     #[cfg(feature = "tool-dap")]
@@ -40,7 +40,7 @@ impl ToolProcesses {
             reason = "without these tools there is nothing to stop"
         )
     )]
-    pub async fn end_session(&self, session_id: SessionId) -> Result<(), String> {
+    pub(crate) async fn end_session(&self, session_id: SessionId) -> Result<(), String> {
         #[cfg_attr(
             not(any(feature = "tool-dap", feature = "tool-lsp")),
             expect(unused_mut, reason = "only these tools can fail to stop a process")
