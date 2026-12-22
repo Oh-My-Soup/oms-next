@@ -55,7 +55,7 @@ jobs:
         include:
           - { name: Linux x64, runner: ubuntu-24.04 }
           - { name: Linux ARM64, runner: ubuntu-24.04-arm }
-          - { name: macOS x64, runner: macos-15-intel }
+          - { name: macOS x64, runner: macos-26-intel }
           - { name: macOS ARM64, runner: macos-26 }
           - { name: Windows x64, runner: windows-2025 }
           - { name: Windows ARM64, runner: windows-11-arm }
