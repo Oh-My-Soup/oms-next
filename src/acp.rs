@@ -10,36 +10,44 @@
 
 #![forbid(unsafe_code)]
 
-use crate::config::{OmsNextConfig, OmsResult};
-use crate::providers::{parse_model_target_for_provider, ProviderKind};
-use crate::runtime_stack::{
-    allocate_next_session_id, build_runtime_stack, scrub_with_redactor, ActiveRuntimeStack,
-    RuntimeLaunchOptions,
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
+
 use async_trait::async_trait;
 use oms_contracts::{
     BranchId, ContentBlock, EngineEvent, HostUiRequest, ProviderFinishReason, RunId, SessionId,
     ToolOutcome, TurnId,
 };
 use oms_frontend_acp::{
-    canonical_session_key, AcpError, AcpServer, AcpSessionBackend, CancelParams, CancelResult,
-    ForkSessionParams, ForkSessionResult, LoadSessionParams, LoadSessionResult, NewSessionParams,
-    NewSessionResult, PromptParams, PromptResult, SteeringParams, SteeringResult,
+    AcpError, AcpServer, AcpSessionBackend, CancelParams, CancelResult, ForkSessionParams,
+    ForkSessionResult, LoadSessionParams, LoadSessionResult, NewSessionParams, NewSessionResult,
+    PromptParams, PromptResult, SteeringParams, SteeringResult, canonical_session_key,
 };
 use oms_kernel::{KernelError, QueueKind, SteeringQueue};
 use oms_runtime::{
-    digest256_from_bytes, ActiveRunHandle, AutoApproveTrustedChannel, DenyAllApprovalChannel,
-    RuntimeError, DEFAULT_EVENT_CHANNEL_CAPACITY,
+    ActiveRunHandle, AutoApproveTrustedChannel, DEFAULT_EVENT_CHANNEL_CAPACITY,
+    DenyAllApprovalChannel, RuntimeError, digest256_from_bytes,
 };
 use oms_sdk::{CancelSignal, SdkError, SessionStore, TrustedApprovalChannel};
 use oms_security_runtime::StreamingLiteralRedactor;
 use oms_storage_sqlite::SqliteSessionStore;
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
+
+use crate::{
+    config::{OmsNextConfig, OmsResult},
+    providers::{ProviderKind, parse_model_target_for_provider},
+    runtime_stack::{
+        ActiveRuntimeStack, RuntimeLaunchOptions, allocate_next_session_id, build_runtime_stack,
+        scrub_with_redactor,
+    },
+};
 
 const SESSION_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -86,7 +94,7 @@ impl AcpSteeringState {
                 Err(e) => {
                     return Err(AcpError::Io(format!(
                         "steering queue reclaim_next_restored failed: {e:?}"
-                    )))
+                    )));
                 }
             }
         } else {
@@ -96,7 +104,7 @@ impl AcpSteeringState {
                 Err(e) => {
                     return Err(AcpError::Io(format!(
                         "steering queue claim_next_queued failed: {e:?}"
-                    )))
+                    )));
                 }
             }
         };
@@ -394,7 +402,8 @@ impl AcpSessionBackend for LiveAcpBackend {
                 .provider_override
                 .as_deref()
                 .and_then(ProviderKind::parse);
-            let (kind, model_id, effort) = parse_model_target_for_provider(model, explicit_provider);
+            let (kind, model_id, effort) =
+                parse_model_target_for_provider(model, explicit_provider);
             if let Some(k) = kind {
                 launch_opts.provider_override = Some(k.as_str().to_owned());
             }
@@ -507,7 +516,9 @@ impl AcpSessionBackend for LiveAcpBackend {
                 let header = store
                     .load_header(SessionId::new(numeric_id))
                     .await
-                    .map_err(|e| AcpError::Io(format!("failed loading parent session header: {e}")))?
+                    .map_err(|e| {
+                        AcpError::Io(format!("failed loading parent session header: {e}"))
+                    })?
                     .ok_or_else(|| AcpError::SessionNotFound(params.session_id.clone()))?;
                 (
                     numeric_id,
@@ -559,10 +570,7 @@ impl AcpSessionBackend for LiveAcpBackend {
         let branch_id = forked.meta.branch_id.load(Ordering::Acquire);
         let lease_epoch = forked.meta.lease_epoch.load(Ordering::Acquire);
         let new_id = forked.meta.session_id.clone();
-        let parent_id = forked
-            .parent_session_id
-            .clone()
-            .unwrap_or(parent_canonical);
+        let parent_id = forked.parent_session_id.clone().unwrap_or(parent_canonical);
 
         self.sessions.lock().await.insert(new_id.clone(), forked);
 
@@ -643,12 +651,12 @@ impl AcpSessionBackend for LiveAcpBackend {
             let mut saw_turn_failed = false;
 
             let handle_event = |ev: EngineEvent,
-                                    target_run_id: &mut Option<RunId>,
-                                    observed_turn_id: &mut Option<TurnId>,
-                                    saw_text_by_turn: &mut BTreeMap<u64, usize>,
-                                    buffered_turn_completed: &mut Option<EngineEvent>,
-                                    saw_turn_failed: &mut bool,
-                                    lagged: bool|
+                                target_run_id: &mut Option<RunId>,
+                                observed_turn_id: &mut Option<TurnId>,
+                                saw_text_by_turn: &mut BTreeMap<u64, usize>,
+                                buffered_turn_completed: &mut Option<EngineEvent>,
+                                saw_turn_failed: &mut bool,
+                                lagged: bool|
              -> Option<EngineEvent> {
                 match ev {
                     EngineEvent::SessionReady { .. } => None,
@@ -918,14 +926,15 @@ impl AcpSessionBackend for LiveAcpBackend {
                         .await;
                 }
 
-                let terminal_ev = fwd_report.buffered_turn_completed.unwrap_or(
-                    EngineEvent::TurnCompleted {
-                        session_id: sid,
-                        run_id: summary.run_id,
-                        turn_id: summary.turn_id,
-                        finish_reason: summary.finish_reason,
-                    },
-                );
+                let terminal_ev =
+                    fwd_report
+                        .buffered_turn_completed
+                        .unwrap_or(EngineEvent::TurnCompleted {
+                            session_id: sid,
+                            run_id: summary.run_id,
+                            turn_id: summary.turn_id,
+                            finish_reason: summary.finish_reason,
+                        });
                 let _ = event_tx.send(terminal_ev).await;
 
                 Ok(PromptResult {
@@ -969,12 +978,12 @@ impl AcpSessionBackend for LiveAcpBackend {
                 steering_guard.restore();
 
                 let clean_msg = scrub_with_redactor(&redactor, &err.to_string());
-                let run_id = fwd_report
-                    .observed_run_id
-                    .unwrap_or_else(|| RunId::new(session.meta.last_run_id.load(Ordering::Acquire).max(1)));
-                let turn_id = fwd_report
-                    .observed_turn_id
-                    .unwrap_or_else(|| TurnId::new(session.meta.last_turn_id.load(Ordering::Acquire).max(1)));
+                let run_id = fwd_report.observed_run_id.unwrap_or_else(|| {
+                    RunId::new(session.meta.last_run_id.load(Ordering::Acquire).max(1))
+                });
+                let turn_id = fwd_report.observed_turn_id.unwrap_or_else(|| {
+                    TurnId::new(session.meta.last_turn_id.load(Ordering::Acquire).max(1))
+                });
 
                 if !fwd_report.saw_turn_failed {
                     let _ = event_tx

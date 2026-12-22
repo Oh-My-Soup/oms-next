@@ -2,6 +2,7 @@
 name = "oms-next"
 version = "0.2.0"
 edition = "2021"
+rust-version = "1.100.1"
 license = "MIT"
 description = "Terminal coding agent with providers, tools, memory and frontends chosen at build time"
 repository = "https://github.com/Oh-My-Soup/oms-next"
@@ -24,27 +25,27 @@ preset-openai = ["frontend-tui", "provider-openai", "tool-files"]
 preset-anthropic = ["frontend-tui", "provider-anthropic", "tool-files", "tool-shell"]
 preset-google = ["frontend-tui", "provider-google", "tool-files"]
 preset-bedrock = ["frontend-tui", "provider-bedrock", "tool-files", "tool-shell"]
-preset-local = ["frontend-tui", "provider-ollama", "tool-files", "tool-board", "memory-mnemopi"]
+preset-local = ["frontend-tui", "memory-mnemopi", "provider-ollama", "tool-board", "tool-files"]
 full = [
     "all-providers",
     "all-tools",
-    "memory-mnemopi",
-    "observer-observational",
-    "middleware-core",
-    "frontend-tui",
     "frontend-acp",
+    "frontend-tui",
+    "memory-mnemopi",
+    "middleware-core",
+    "observer-observational",
 ]
 
 # Opt-in Providers (1 independent repo per provider)
 all-providers = [
-    "provider-openai",
     "provider-anthropic",
-    "provider-google",
-    "provider-bedrock",
-    "provider-ollama",
     "provider-azure",
-    "provider-vertex",
+    "provider-bedrock",
+    "provider-google",
+    "provider-ollama",
+    "provider-openai",
     "provider-openrouter",
+    "provider-vertex",
     "provider-xai",
 ]
 provider-openai = ["dep:oms-provider-openai"]
@@ -59,20 +60,20 @@ provider-xai = ["dep:oms-provider-xai"]
 
 # Opt-in Static Tools (any tool can ALSO be loaded dynamically from signed stores without compiling it in)
 all-tools = [
-    "tool-files",
-    "tool-shell",
     "tool-board",
-    "tool-mcp-bridge",
-    "tool-lsp",
-    "tool-dap",
-    "tool-re-disasm",
-    "tool-ssh",
     "tool-browser",
+    "tool-dap",
     "tool-desktop",
+    "tool-files",
+    "tool-lsp",
+    "tool-mcp-bridge",
+    "tool-re-disasm",
+    "tool-shell",
+    "tool-ssh",
 ]
 tool-files = ["dep:oms-tool-files"]
 tool-shell = ["dep:oms-tool-shell"]
-tool-board = ["dep:oms-tool-board", "dep:oms-beads-kernel", "dep:oms-board-kernel"]
+tool-board = ["dep:oms-beads-kernel", "dep:oms-board-kernel", "dep:oms-tool-board"]
 tool-mcp-bridge = ["dep:oms-tool-mcp-bridge"]
 tool-lsp = ["dep:oms-tool-lsp"]
 tool-dap = ["dep:oms-tool-dap"]
@@ -160,3 +161,36 @@ tokio = { version = "1", features = [
 ] }
 toml = "0.8"
 url = "2"
+
+[lints.rust]
+unreachable_pub = "warn"
+unsafe_code = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unused_must_use = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+allow_attributes_without_reason = "warn"
+dbg_macro = "warn"
+expect_used = "warn"
+indexing_slicing = "warn"
+let_underscore_must_use = "warn"
+min_ident_chars = "warn"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+mod_module_files = "warn"
+must_use_candidate = "allow"
+panic = "warn"
+pedantic = { level = "warn", priority = -1 }
+print_stderr = "warn"
+print_stdout = "warn"
+renamed_function_params = "warn"
+return_self_not_must_use = "allow"
+same_name_method = "warn"
+string_slice = "warn"
+todo = "warn"
+too_many_lines = "allow"
+undocumented_unsafe_blocks = "warn"
+unimplemented = "warn"
+unreachable = "warn"
+unwrap_used = "warn"

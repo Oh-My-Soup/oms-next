@@ -3,23 +3,28 @@
 
 #![forbid(unsafe_code)]
 
-use oms_next::config::{
-    resolve_workspace_policy, write_file_atomic_mode, ExecutionModeChoice, MemoryBackendChoice,
-    ObserverChoice, OmsNextConfig, ToolPackPreset,
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    process::Command,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
-use oms_next::modules::{
-    all_module_entries, compiled_module_features, format_enable_hint, normalize_feature_list,
-    resolve_module_features,
+
+use oms_next::{
+    config::{
+        ExecutionModeChoice, MemoryBackendChoice, ObserverChoice, OmsNextConfig, ToolPackPreset,
+        resolve_workspace_policy, write_file_atomic_mode,
+    },
+    modules::{
+        all_module_entries, compiled_module_features, format_enable_hint, normalize_feature_list,
+        resolve_module_features,
+    },
+    providers::{ProviderKind, discover_provider_statuses, parse_model_target},
+    tools::all_tool_infos,
 };
-use oms_next::providers::{discover_provider_statuses, parse_model_target, ProviderKind};
-use oms_next::tools::all_tool_infos;
 use serde_json::Value;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -44,15 +49,40 @@ fn oms_next_bin() -> PathBuf {
 #[test]
 fn module_catalog_covers_all_24_opt_in_repos_and_resolves_aliases() {
     let entries = all_module_entries();
-    assert_eq!(entries.len(), 24, "expected 9 providers + 10 tools + 5 other modules");
+    assert_eq!(
+        entries.len(),
+        24,
+        "expected 9 providers + 10 tools + 5 other modules"
+    );
 
-    assert_eq!(resolve_module_features("anthropic").unwrap(), vec!["provider-anthropic"]);
-    assert_eq!(resolve_module_features("claude").unwrap(), vec!["provider-anthropic"]);
-    assert_eq!(resolve_module_features("gemini").unwrap(), vec!["provider-google"]);
-    assert_eq!(resolve_module_features("grok").unwrap(), vec!["provider-xai"]);
-    assert_eq!(resolve_module_features("beads").unwrap(), vec!["tool-board"]);
-    assert_eq!(resolve_module_features("mnemopi").unwrap(), vec!["memory-mnemopi"]);
-    assert_eq!(resolve_module_features("acp").unwrap(), vec!["frontend-acp"]);
+    assert_eq!(
+        resolve_module_features("anthropic").unwrap(),
+        vec!["provider-anthropic"]
+    );
+    assert_eq!(
+        resolve_module_features("claude").unwrap(),
+        vec!["provider-anthropic"]
+    );
+    assert_eq!(
+        resolve_module_features("gemini").unwrap(),
+        vec!["provider-google"]
+    );
+    assert_eq!(
+        resolve_module_features("grok").unwrap(),
+        vec!["provider-xai"]
+    );
+    assert_eq!(
+        resolve_module_features("beads").unwrap(),
+        vec!["tool-board"]
+    );
+    assert_eq!(
+        resolve_module_features("mnemopi").unwrap(),
+        vec!["memory-mnemopi"]
+    );
+    assert_eq!(
+        resolve_module_features("acp").unwrap(),
+        vec!["frontend-acp"]
+    );
     assert_eq!(resolve_module_features("all-providers").unwrap().len(), 9);
     assert_eq!(resolve_module_features("all-tools").unwrap().len(), 10);
     assert!(resolve_module_features("nonexistent-widget").is_err());
@@ -81,7 +111,11 @@ fn module_catalog_covers_all_24_opt_in_repos_and_resolves_aliases() {
 fn parse_model_target_handles_efforts_ollama_tags_and_openrouter_slugs() {
     assert_eq!(
         parse_model_target("anthropic/claude-sonnet-4-6:high"),
-        (Some(ProviderKind::Anthropic), "claude-sonnet-4-6".to_owned(), Some("high".to_owned()))
+        (
+            Some(ProviderKind::Anthropic),
+            "claude-sonnet-4-6".to_owned(),
+            Some("high".to_owned())
+        )
     );
     // Ollama `:32b` tag must NOT be stripped as an effort level
     assert_eq!(
@@ -90,7 +124,11 @@ fn parse_model_target_handles_efforts_ollama_tags_and_openrouter_slugs() {
     );
     assert_eq!(
         parse_model_target("ollama/qwen3:32b:low"),
-        (Some(ProviderKind::Ollama), "qwen3:32b".to_owned(), Some("low".to_owned()))
+        (
+            Some(ProviderKind::Ollama),
+            "qwen3:32b".to_owned(),
+            Some("low".to_owned())
+        )
     );
     // OpenRouter multi-segment slugs preserve vendor/model
     assert_eq!(
@@ -160,10 +198,14 @@ fn config_saves_atomically_0600_refuses_symlinks_and_protects_workspace() {
 
     let data_outside = dir.join("data");
     fs::create_dir_all(&data_outside).unwrap();
-    let (_, expose) = resolve_workspace_policy(&ws, &data_outside, true).expect("external data dir");
+    let (_, expose) =
+        resolve_workspace_policy(&ws, &data_outside, true).expect("external data dir");
     assert!(expose);
 
-    assert_eq!(ToolPackPreset::parse("files,board"), ToolPackPreset::Custom(vec!["files".to_owned(), "board".to_owned()]));
+    assert_eq!(
+        ToolPackPreset::parse("files,board"),
+        ToolPackPreset::Custom(vec!["files".to_owned(), "board".to_owned()])
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -240,7 +282,11 @@ fn cli_doctor_init_module_toggle_providers_tools_and_memory_json_roundtrip() {
     assert!(dis_out.status.success());
     let updated = OmsNextConfig::load_from_path(&cfg_path).unwrap();
     assert!(updated.enabled_modules.contains(&"tool-board".to_owned()));
-    assert!(!updated.enabled_modules.contains(&"memory-mnemopi".to_owned()));
+    assert!(
+        !updated
+            .enabled_modules
+            .contains(&"memory-mnemopi".to_owned())
+    );
 
     // 3. `oms-next doctor --json`
     let doc_out = Command::new(oms_next_bin())
@@ -273,13 +319,21 @@ fn cli_doctor_init_module_toggle_providers_tools_and_memory_json_roundtrip() {
     assert_eq!(doc_json["providers"].as_array().unwrap().len(), 9);
     assert_eq!(doc_json["tools"].as_array().unwrap().len(), 10);
     assert_eq!(
-        doc_json["modules"]["compiled_features"].as_array().unwrap().len(),
+        doc_json["modules"]["compiled_features"]
+            .as_array()
+            .unwrap()
+            .len(),
         compiled_module_features().len()
     );
 
     // 4. `oms-next providers --json`, `tools --json`, `memory status --json`
     let prov_out = Command::new(oms_next_bin())
-        .args(["--json", "--config", cfg_path.to_str().unwrap(), "providers"])
+        .args([
+            "--json",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "providers",
+        ])
         .output()
         .expect("providers");
     assert!(prov_out.status.success());
@@ -346,7 +400,11 @@ fn cli_beads_dag_lifecycle_add_dep_ready_claim_close() {
         ])
         .output()
         .expect("add bead A");
-    assert!(add_a.status.success(), "{}", String::from_utf8_lossy(&add_a.stderr));
+    assert!(
+        add_a.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add_a.stderr)
+    );
     let a_json: Value = serde_json::from_slice(&add_a.stdout).unwrap();
     let id_a = a_json["id"].as_str().unwrap().to_owned();
 
@@ -382,11 +440,21 @@ fn cli_beads_dag_lifecycle_add_dep_ready_claim_close() {
         ])
         .output()
         .expect("dep");
-    assert!(dep.status.success(), "{}", String::from_utf8_lossy(&dep.stderr));
+    assert!(
+        dep.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dep.stderr)
+    );
 
     // Only A should be in ready frontier!
     let ready1 = Command::new(oms_next_bin())
-        .args(["--json", "beads", "--workspace", ws.to_str().unwrap(), "ready"])
+        .args([
+            "--json",
+            "beads",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "ready",
+        ])
         .output()
         .expect("ready1");
     assert!(ready1.status.success());
@@ -431,7 +499,13 @@ fn cli_beads_dag_lifecycle_add_dep_ready_claim_close() {
     assert!(close_a.status.success());
 
     let ready2 = Command::new(oms_next_bin())
-        .args(["--json", "beads", "--workspace", ws.to_str().unwrap(), "ready"])
+        .args([
+            "--json",
+            "beads",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "ready",
+        ])
         .output()
         .expect("ready2");
     assert!(ready2.status.success());
@@ -533,8 +607,14 @@ sys.exit(proc.returncode or 0)
         String::from_utf8_lossy(&out.stderr)
     );
     let raw = String::from_utf8_lossy(&out.stdout);
-    assert!(raw.contains("v0.2.0"), "expected welcome version in PTY frame");
-    assert!(raw.contains("offline"), "expected offline indicator in PTY frame");
+    assert!(
+        raw.contains("v0.2.0"),
+        "expected welcome version in PTY frame"
+    );
+    assert!(
+        raw.contains("offline"),
+        "expected offline indicator in PTY frame"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -544,7 +624,10 @@ sys.exit(proc.returncode or 0)
 fn cli_tui_real_pty_backspace_all_encodings_and_c4_config_isolation() {
     let dir = temp_dir("tui-bs-c4");
     let fake_home = dir.join("home");
-    let default_cfg_path = fake_home.join(".config").join("oms-next").join("config.toml");
+    let default_cfg_path = fake_home
+        .join(".config")
+        .join("oms-next")
+        .join("config.toml");
     let alt_cfg_path = dir.join("alt-config.toml");
     let data_dir = dir.join("data");
     let ws = dir.join("workspace");
@@ -671,11 +754,17 @@ sys.exit(proc.returncode or 0)
 
     // C4 check: default config MUST remain untouched ("light"/"box"), alt config MUST be "amethyst"
     let default_after = OmsNextConfig::load_from_path(&default_cfg_path).unwrap();
-    assert_eq!(default_after.theme, "light", "C4 violated: default config overwritten!");
+    assert_eq!(
+        default_after.theme, "light",
+        "C4 violated: default config overwritten!"
+    );
     assert_eq!(default_after.composer_shape, "box");
 
     let alt_after = OmsNextConfig::load_from_path(&alt_cfg_path).unwrap();
-    assert_eq!(alt_after.theme, "amethyst", "expected alt config theme updated");
+    assert_eq!(
+        alt_after.theme, "amethyst",
+        "expected alt config theme updated"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -735,7 +824,10 @@ fn cli_acp_stdio_initialize_handshake_responds_with_valid_jsonrpc() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     let lines: Vec<&str> = stdout.lines().collect();
-    assert!(lines.len() >= 2, "expected 2 JSON-RPC responses, got: {stdout}");
+    assert!(
+        lines.len() >= 2,
+        "expected 2 JSON-RPC responses, got: {stdout}"
+    );
     let resp: Value = serde_json::from_str(lines[0]).expect("valid JSON-RPC response");
     assert_eq!(resp["jsonrpc"], "2.0");
     assert_eq!(resp["id"], 1);
@@ -755,8 +847,10 @@ fn cli_acp_stdio_initialize_handshake_responds_with_valid_jsonrpc() {
 #[cfg(all(feature = "provider-openai", feature = "tool-files"))]
 #[tokio::test]
 async fn cli_run_executes_confined_file_read_against_local_mock_chat_completions_server() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
 
     let dir = temp_dir("run-mock");
     let ws = dir.join("workspace");
@@ -873,8 +967,10 @@ fn cli_bedrock_models_prints_clean_enable_hint_in_lean_build() {
 #[tokio::test]
 async fn cli_run_bedrock_executes_dynamic_aws_profile_sigv4_with_guardrail_against_local_mock() {
     use oms_provider_bedrock::encode_eventstream_json_event;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
 
     let dir = temp_dir("run-bedrock-e2e");
     let ws = dir.join("workspace");
@@ -956,8 +1052,7 @@ async fn cli_run_bedrock_executes_dynamic_aws_profile_sigv4_with_guardrail_again
             "summarized"
         );
         assert_eq!(
-            parsed_body["additionalModelRequestFields"]["thinking"]["block_binding"]
-                ["prefix_mismatch_behavior"],
+            parsed_body["additionalModelRequestFields"]["thinking"]["block_binding"]["prefix_mismatch_behavior"],
             "drop_block"
         );
         assert_eq!(
@@ -967,8 +1062,11 @@ async fn cli_run_bedrock_executes_dynamic_aws_profile_sigv4_with_guardrail_again
 
         let mut payload = Vec::new();
         payload.extend(
-            encode_eventstream_json_event("messageStart", &serde_json::json!({ "role": "assistant" }))
-                .unwrap(),
+            encode_eventstream_json_event(
+                "messageStart",
+                &serde_json::json!({ "role": "assistant" }),
+            )
+            .unwrap(),
         );
         payload.extend(
             encode_eventstream_json_event(

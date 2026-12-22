@@ -11,18 +11,18 @@
 
 #![forbid(unsafe_code)]
 
-use crate::config::{OmsResult, ToolPackPreset};
+use std::{collections::BTreeSet, path::Path, sync::Arc};
+
 use oms_contracts::{AuthorizationDomain, ExecutionContextScope, PolicyEpoch, ResourceHandleId};
 use oms_kernel::{AuthorityLayers, CapFlags, CapabilitySet, ResourceScope};
 use oms_runtime::{
-    readonly_workspace_authority_layers, ToolHost, ToolRegistry, WasmComponentConfig,
+    ToolHost, ToolRegistry, WasmComponentConfig, readonly_workspace_authority_layers,
 };
 use oms_security_runtime::ConfinedFsCapBroker;
 use oms_store::StoreManager;
 use serde::Serialize;
-use std::collections::BTreeSet;
-use std::path::Path;
-use std::sync::Arc;
+
+use crate::config::{OmsResult, ToolPackPreset};
 
 /// Metadata describing an opt-in static (and dynamically loadable) tool pack.
 #[derive(Debug, Clone, Serialize)]
@@ -134,7 +134,10 @@ fn normalize_tool_pack_name(raw: &str) -> Option<&'static str> {
     }
 }
 
-fn requested_tool_packs(preset: &ToolPackPreset, skipped_notices: &mut Vec<String>) -> Vec<&'static str> {
+fn requested_tool_packs(
+    preset: &ToolPackPreset,
+    skipped_notices: &mut Vec<String>,
+) -> Vec<&'static str> {
     match preset {
         ToolPackPreset::None => Vec::new(),
         ToolPackPreset::Safe => vec!["files", "board"],
@@ -468,9 +471,8 @@ pub async fn assemble_tools(
             .await
         {
             let shutdown_err = host.shutdown_all().await.err();
-            let mut msg = format!(
-                "failed to load verified confined store module `{trimmed}`: {err}"
-            );
+            let mut msg =
+                format!("failed to load verified confined store module `{trimmed}`: {err}");
             if let Some(se) = shutdown_err {
                 msg.push_str(&format!(" (cleanup error: {se})"));
             }

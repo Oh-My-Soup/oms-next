@@ -4,26 +4,30 @@
 
 #![forbid(unsafe_code)]
 
-use crate::config::{
-    default_config_path, MemoryBackendChoice, ObserverChoice, OmsNextConfig, OmsResult,
+use std::{
+    collections::BTreeSet,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::Command,
 };
-use crate::modules::{
-    all_module_entries, compiled_module_features, detect_source_dir, normalize_feature_list,
-    resolve_module_features, ModuleCatalogEntry, ModuleSlot,
-};
-use crate::providers::{discover_provider_statuses, ProviderStatus};
-use crate::runtime_stack::{
-    query_memory_status_and_recall, resolve_observer_ws_url, MemoryInspectionReport,
-};
-use crate::tools::{all_tool_infos, ToolPackInfo};
+
 use oms_confinement::probe_confinement_support;
 use oms_contracts::ExecutionContextScope;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+
+use crate::{
+    config::{MemoryBackendChoice, ObserverChoice, OmsNextConfig, OmsResult, default_config_path},
+    modules::{
+        ModuleCatalogEntry, ModuleSlot, all_module_entries, compiled_module_features,
+        detect_source_dir, normalize_feature_list, resolve_module_features,
+    },
+    providers::{ProviderStatus, discover_provider_statuses},
+    runtime_stack::{
+        MemoryInspectionReport, query_memory_status_and_recall, resolve_observer_ws_url,
+    },
+    tools::{ToolPackInfo, all_tool_infos},
+};
 
 /// Total formally verified Verus kernels in the `Oh-My-Soup` v2 architecture.
 const TOTAL_VERUS_KERNELS: usize = 8;
@@ -543,7 +547,9 @@ pub fn run_doctor(
     println!("  compiled   : {compiled_str}");
     println!("  configured : {configured_str}");
     if report.modules.needs_rebuild {
-        println!("  ! Profile differs from compiled binary — run `oms-next module apply` to rebuild.");
+        println!(
+            "  ! Profile differs from compiled binary — run `oms-next module apply` to rebuild."
+        );
     }
 
     println!("\n◆ Providers ({} total):", report.providers.len());
@@ -551,7 +557,10 @@ pub fn run_doctor(
         println!("{}", format_provider_line(p));
     }
 
-    println!("\n◆ Tools ({} total; any tool can also be loaded from signed stores):", report.tools.len());
+    println!(
+        "\n◆ Tools ({} total; any tool can also be loaded from signed stores):",
+        report.tools.len()
+    );
     for t in &report.tools {
         println!("{}", format_tool_line(t));
     }
@@ -585,7 +594,11 @@ pub fn run_doctor(
     );
     println!(
         "  {} middleware : compiled={}  mode={}",
-        if report.middleware.compiled { "✓" } else { "○" },
+        if report.middleware.compiled {
+            "✓"
+        } else {
+            "○"
+        },
         report.middleware.compiled,
         report.middleware.mode
     );
@@ -612,7 +625,11 @@ pub fn run_doctor(
     match &report.paths.config_path {
         Some(p) => println!(
             "  {} config.toml : {} ({})",
-            if report.paths.config_exists { "✓" } else { "○" },
+            if report.paths.config_exists {
+                "✓"
+            } else {
+                "○"
+            },
             p.display(),
             if report.paths.config_exists {
                 "present"
@@ -625,7 +642,11 @@ pub fn run_doctor(
     match &report.paths.models_yml_path {
         Some(p) => println!(
             "  {} models.yml  : {} ({})",
-            if report.paths.models_yml_exists { "✓" } else { "○" },
+            if report.paths.models_yml_exists {
+                "✓"
+            } else {
+                "○"
+            },
             p.display(),
             if report.paths.models_yml_exists {
                 "detected"
@@ -640,7 +661,9 @@ pub fn run_doctor(
     if let Some(ref src) = report.paths.source_dir {
         println!("  ✓ source_dir  : {}", src.display());
     } else {
-        println!("  ○ source_dir  : not detected (set `source_dir` in config.toml for `module apply`)");
+        println!(
+            "  ○ source_dir  : not detected (set `source_dir` in config.toml for `module apply`)"
+        );
     }
 
     Ok(())
@@ -871,7 +894,9 @@ pub fn run_init_wizard_with_path(
         };
         println!("\n5) Static Tools (comma-separated, `none`, or `all-tools`):");
         println!("   files, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, desktop");
-        println!("   (Any tool can also be installed dynamically from signed stores without compiling it in.)");
+        println!(
+            "   (Any tool can also be installed dynamically from signed stores without compiling it in.)"
+        );
         let tools_answer = prompt_stdin_line("   Select static tools", &tools_default)?;
         picked.extend(parse_csv_modules(&tools_answer)?);
 
@@ -926,11 +951,7 @@ pub fn run_init_wizard_with_path(
 
     cfg.enabled_modules = chosen;
     cfg.tools = derive_tools_setting_from_modules(&cfg.enabled_modules);
-    cfg.memory = if cfg
-        .enabled_modules
-        .iter()
-        .any(|m| m == "memory-mnemopi")
-    {
+    cfg.memory = if cfg.enabled_modules.iter().any(|m| m == "memory-mnemopi") {
         MemoryBackendChoice::Mnemopi
     } else if cfg.memory == MemoryBackendChoice::Mnemopi {
         MemoryBackendChoice::Local
@@ -958,7 +979,10 @@ pub fn run_init_wizard_with_path(
         cfg.enabled_modules.join(", ")
     };
 
-    println!("\n✓ Saved secret-free configuration to {} (mode 0600)", saved_path.display());
+    println!(
+        "\n✓ Saved secret-free configuration to {} (mode 0600)",
+        saved_path.display()
+    );
     println!("  enabled_modules : {selected_label}");
     println!("  tools           : {}", cfg.tools);
     println!("  memory          : {}", cfg.memory.as_str());
@@ -1029,7 +1053,10 @@ pub fn run_module_list(cfg: &OmsNextConfig, json_out: bool) -> OmsResult<()> {
 
     let slots = [
         (ModuleSlot::Provider, "Providers (Slot 1)"),
-        (ModuleSlot::Tool, "Tools (Slot 3 — static or signed-store confined)"),
+        (
+            ModuleSlot::Tool,
+            "Tools (Slot 3 — static or signed-store confined)",
+        ),
         (ModuleSlot::Memory, "Memory (Slot 2)"),
         (ModuleSlot::Observer, "Observer (Slot 2)"),
         (ModuleSlot::Middleware, "Middleware (Slot 4)"),
@@ -1062,9 +1089,13 @@ pub fn run_module_list(cfg: &OmsNextConfig, json_out: bool) -> OmsResult<()> {
         }
     }
 
-    println!("\nLegend: ✓ compiled & active   + selected (run `oms-next module apply`)   − pending removal   ○ not enabled");
+    println!(
+        "\nLegend: ✓ compiled & active   + selected (run `oms-next module apply`)   − pending removal   ○ not enabled"
+    );
     if out.needs_rebuild {
-        println!("Run `oms-next module apply` to rebuild `~/.local/bin/oms-next` with your exact selection.");
+        println!(
+            "Run `oms-next module apply` to rebuild `~/.local/bin/oms-next` with your exact selection."
+        );
     }
     Ok(())
 }
@@ -1090,7 +1121,10 @@ pub fn run_module_enable_with_path(
     json_out: bool,
 ) -> OmsResult<()> {
     if names.is_empty() {
-        return Err("specify at least one module to enable (e.g. `oms-next module enable anthropic files`)".to_owned());
+        return Err(
+            "specify at least one module to enable (e.g. `oms-next module enable anthropic files`)"
+                .to_owned(),
+        );
     }
     let mut resolved = Vec::new();
     for raw in names {
@@ -1172,7 +1206,10 @@ pub fn run_module_disable_with_path(
     json_out: bool,
 ) -> OmsResult<()> {
     if names.is_empty() {
-        return Err("specify at least one module to disable (e.g. `oms-next module disable browser`)".to_owned());
+        return Err(
+            "specify at least one module to disable (e.g. `oms-next module disable browser`)"
+                .to_owned(),
+        );
     }
     let mut to_remove = BTreeSet::new();
     for raw in names {
@@ -1193,8 +1230,7 @@ pub fn run_module_disable_with_path(
     if to_remove.contains("memory-mnemopi") && cfg.memory == MemoryBackendChoice::Mnemopi {
         cfg.memory = MemoryBackendChoice::Local;
     }
-    if to_remove.contains("observer-observational")
-        && cfg.observer == ObserverChoice::Observational
+    if to_remove.contains("observer-observational") && cfg.observer == ObserverChoice::Observational
     {
         cfg.observer = ObserverChoice::Off;
     }
@@ -1255,8 +1291,9 @@ pub fn apply_module_selection(cfg: &OmsNextConfig, release: bool) -> OmsResult<(
     let source_dir = detect_source_dir(cfg).ok_or_else(|| {
         "could not locate `oms-next` Cargo source directory; set `source_dir = \"/path/to/oms-next\"` in ~/.config/oms-next/config.toml".to_owned()
     })?;
-    let home = std::env::var_os("HOME")
-        .ok_or_else(|| "cannot resolve install prefix: HOME environment variable is unset".to_owned())?;
+    let home = std::env::var_os("HOME").ok_or_else(|| {
+        "cannot resolve install prefix: HOME environment variable is unset".to_owned()
+    })?;
     let install_root = PathBuf::from(home).join(".local");
 
     let features = normalize_feature_list(&cfg.enabled_modules);
@@ -1416,8 +1453,7 @@ pub fn run_memory_cmd(
             Some(arr) if !arr.is_empty() => {
                 println!("  matches     : {}", arr.len());
                 for (idx, item) in arr.iter().enumerate() {
-                    let key =
-                        json_str_field(item, &["key", "id", "title", "label"]).unwrap_or("");
+                    let key = json_str_field(item, &["key", "id", "title", "label"]).unwrap_or("");
                     let body = json_str_field(item, &["content", "value", "text", "snippet"])
                         .unwrap_or("");
                     let score_suffix = item
@@ -1490,11 +1526,7 @@ fn print_beads_issues_human(heading: &str, issues: &[oms_tool_board::BeadsIssue]
 }
 
 #[cfg(feature = "tool-board")]
-fn run_beads_cmd_compiled(
-    workspace: &Path,
-    action: BeadsAction,
-    json_out: bool,
-) -> OmsResult<()> {
+fn run_beads_cmd_compiled(workspace: &Path, action: BeadsAction, json_out: bool) -> OmsResult<()> {
     use oms_tool_board::{BeadsError, BeadsRepository, CreateIssueInput, UpdateIssueInput};
 
     match action {
@@ -1634,11 +1666,12 @@ pub async fn run_bedrock_models_cmd(
 ) -> OmsResult<()> {
     #[cfg(feature = "provider-bedrock")]
     {
-        use oms_provider_bedrock::{
-            resolve_aws_region, AwsCredentialChain, AwsCredentialChainOptions,
-            BedrockDiscoveryAuth, BedrockDiscoveryClient,
-        };
         use std::sync::Arc;
+
+        use oms_provider_bedrock::{
+            AwsCredentialChain, AwsCredentialChainOptions, BedrockDiscoveryAuth,
+            BedrockDiscoveryClient, resolve_aws_region,
+        };
 
         let resolved_region = resolve_aws_region(region, profile);
         let auth = if let Ok(bearer) = std::env::var("AWS_BEARER_TOKEN_BEDROCK") {
@@ -1677,8 +1710,7 @@ pub async fn run_bedrock_models_cmd(
             );
             let chain = Arc::new(
                 AwsCredentialChain::new_default(
-                    AwsCredentialChainOptions::default()
-                        .with_allow_credential_process(allow_proc),
+                    AwsCredentialChainOptions::default().with_allow_credential_process(allow_proc),
                 )
                 .map_err(|e| format!("failed initializing AWS credential chain: {e}"))?,
             );

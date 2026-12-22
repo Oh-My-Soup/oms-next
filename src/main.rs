@@ -3,26 +3,31 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
 use clap::{Args, Parser, Subcommand};
 use oms_contracts::ExecutionContextScope;
-use oms_next::config::{
-    default_data_dir, resolve_workspace_policy, ExecutionModeChoice, MemoryBackendChoice,
-    ObserverChoice, OmsNextConfig, OmsResult, ToolPackPreset,
+use oms_next::{
+    config::{
+        ExecutionModeChoice, MemoryBackendChoice, ObserverChoice, OmsNextConfig, OmsResult,
+        ToolPackPreset, default_data_dir, resolve_workspace_policy,
+    },
+    doctor::{
+        BeadsAction, apply_module_selection, run_beads_cmd, run_bedrock_models_cmd, run_doctor,
+        run_init_wizard_with_path, run_memory_cmd, run_module_disable_with_path,
+        run_module_enable_with_path, run_module_list, run_providers_cmd, run_tools_cmd,
+    },
+    ops::{
+        run_build_profile, run_daemon_ping, run_daemon_serve, run_profile_show,
+        run_session_export_v4, run_session_import_v3, run_session_import_v4, run_session_list,
+        run_session_move, run_session_recover_move, run_single_turn, run_store_grant,
+        run_store_init_dev, run_store_install, run_store_publish_dev, run_store_verify,
+    },
+    runtime_stack::RuntimeLaunchOptions,
 };
-use oms_next::doctor::{
-    apply_module_selection, run_beads_cmd, run_bedrock_models_cmd, run_doctor,
-    run_init_wizard_with_path, run_memory_cmd, run_module_disable_with_path,
-    run_module_enable_with_path, run_module_list, run_providers_cmd, run_tools_cmd, BeadsAction,
-};
-use oms_next::ops::{
-    run_build_profile, run_daemon_ping, run_daemon_serve, run_profile_show, run_session_export_v4,
-    run_session_import_v3, run_session_import_v4, run_session_list, run_session_move,
-    run_session_recover_move, run_single_turn, run_store_grant, run_store_init_dev,
-    run_store_install, run_store_publish_dev, run_store_verify,
-};
-use oms_next::runtime_stack::RuntimeLaunchOptions;
-use std::path::{Path, PathBuf};
-use std::process::ExitCode;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -623,9 +628,9 @@ fn default_actor(explicit: Option<String>) -> String {
 
 fn parse_optional_memory(raw: Option<&str>) -> OmsResult<Option<MemoryBackendChoice>> {
     match raw {
-        Some(s) => MemoryBackendChoice::parse(s)
-            .map(Some)
-            .ok_or_else(|| format!("invalid --memory `{s}` (expected `mnemopi`, `local`, or `off`)")),
+        Some(s) => MemoryBackendChoice::parse(s).map(Some).ok_or_else(|| {
+            format!("invalid --memory `{s}` (expected `mnemopi`, `local`, or `off`)")
+        }),
         None => Ok(None),
     }
 }
@@ -641,9 +646,9 @@ fn parse_optional_observer(raw: Option<&str>) -> OmsResult<Option<ObserverChoice
 
 fn parse_optional_mode(raw: Option<&str>) -> OmsResult<Option<ExecutionModeChoice>> {
     match raw {
-        Some(s) => ExecutionModeChoice::parse(s)
-            .map(Some)
-            .ok_or_else(|| format!("invalid --mode `{s}` (expected `normal`, `plan`, or `explore`)")),
+        Some(s) => ExecutionModeChoice::parse(s).map(Some).ok_or_else(|| {
+            format!("invalid --mode `{s}` (expected `normal`, `plan`, or `explore`)")
+        }),
         None => Ok(None),
     }
 }
@@ -1130,10 +1135,18 @@ async fn dispatch_bare_default(
             }
             println!();
             println!("Quick commands:");
-            println!("  oms-next init                                # Pick your modules & save config");
-            println!("  oms-next doctor                              # Check Verus kernels, confinement & providers");
-            println!("  oms-next module enable frontend-tui --apply  # Add the 1:1 oh-my-soup interactive TUI");
-            println!("  oms-next run \"<prompt>\"                      # Execute a durable turn headlessly");
+            println!(
+                "  oms-next init                                # Pick your modules & save config"
+            );
+            println!(
+                "  oms-next doctor                              # Check Verus kernels, confinement & providers"
+            );
+            println!(
+                "  oms-next module enable frontend-tui --apply  # Add the 1:1 oh-my-soup interactive TUI"
+            );
+            println!(
+                "  oms-next run \"<prompt>\"                      # Execute a durable turn headlessly"
+            );
         }
         Ok(())
     }

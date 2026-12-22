@@ -10,22 +10,16 @@
 
 #![forbid(unsafe_code)]
 
-use crate::config::{
-    default_config_path, detect_git_status, resolve_workspace_policy, ExecutionModeChoice,
-    OmsNextConfig, OmsResult,
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
-use crate::modules::{
-    all_module_entries, compiled_module_features, format_enable_hint, ModuleSlot,
-};
-use crate::providers::{
-    discover_provider_statuses, parse_model_target_for_provider, spec_supports_thinking_effort,
-    ProviderKind,
-};
-use crate::runtime_stack::{
-    build_runtime_stack, inspect_beads_summary, inspect_board_summary,
-    query_memory_status_and_recall, scrub_with_redactor, ActiveRuntimeStack, BeadsSummaryReport,
-    BoardSummaryReport, MemoryInspectionReport, RuntimeLaunchOptions,
-};
+
 use oms_contracts::{
     BranchId, EngineEvent, ExecutionContextScope, LeaseEpoch, RunId, SessionId, TurnId,
 };
@@ -36,12 +30,24 @@ use oms_frontend_tui::{
 use oms_runtime::{AutoApproveTrustedChannel, DEFAULT_EVENT_CHANNEL_CAPACITY};
 use oms_sdk::{CancelSignal, TrustedApprovalChannel};
 use serde_json::Value;
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc, watch, Notify};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
+
+use crate::{
+    config::{
+        ExecutionModeChoice, OmsNextConfig, OmsResult, default_config_path, detect_git_status,
+        resolve_workspace_policy,
+    },
+    modules::{ModuleSlot, all_module_entries, compiled_module_features, format_enable_hint},
+    providers::{
+        ProviderKind, discover_provider_statuses, parse_model_target_for_provider,
+        spec_supports_thinking_effort,
+    },
+    runtime_stack::{
+        ActiveRuntimeStack, BeadsSummaryReport, BoardSummaryReport, MemoryInspectionReport,
+        RuntimeLaunchOptions, build_runtime_stack, inspect_beads_summary, inspect_board_summary,
+        query_memory_status_and_recall, scrub_with_redactor,
+    },
+};
 
 const LEAN_CORE_MODEL_LABEL: &str = "lean core (run /provider or oms-next init)";
 const OFFLINE_MODEL_LABEL: &str = "offline";
@@ -365,9 +371,9 @@ async fn launch_live_stack(
                             turn_started_at = Instant::now();
                             None
                         }
-                        EngineEvent::AssistantTextDelta {
-                            turn_id, delta, ..
-                        } if !delta.is_empty() => {
+                        EngineEvent::AssistantTextDelta { turn_id, delta, .. }
+                            if !delta.is_empty() =>
+                        {
                             metrics_for_events.record_text_delta(*turn_id, delta.len());
                             let total_chars = metrics_for_events
                                 .streamed_chars
@@ -608,8 +614,11 @@ async fn handle_user_prompt(
                 .input_tokens
                 .saturating_add(summary.usage.output_tokens);
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
-            let est_from_chars =
-                metrics.streamed_chars.load(Ordering::Relaxed).saturating_add(3) / 4;
+            let est_from_chars = metrics
+                .streamed_chars
+                .load(Ordering::Relaxed)
+                .saturating_add(3)
+                / 4;
             let out_tokens = summary.usage.output_tokens.max(est_from_chars);
             let tps = (out_tokens > 0).then(|| (out_tokens as f64) / elapsed);
             let _ = state
@@ -821,13 +830,25 @@ async fn handle_model_command(
                 state.current_effort.as_str()
             ),
         };
-        send_notice(&state.update_tx, NoticeLevel::Warning, "MODEL", &active_summary).await;
+        send_notice(
+            &state.update_tx,
+            NoticeLevel::Warning,
+            "MODEL",
+            &active_summary,
+        )
+        .await;
         let ready_summary = if ready.is_empty() {
             "Ready providers: none (run `/provider` or `oms-next init`)".to_owned()
         } else {
             format!("Ready providers: {}", ready.join(", "))
         };
-        send_notice(&state.update_tx, NoticeLevel::Warning, "MODEL", &ready_summary).await;
+        send_notice(
+            &state.update_tx,
+            NoticeLevel::Warning,
+            "MODEL",
+            &ready_summary,
+        )
+        .await;
         return false;
     }
 
@@ -840,9 +861,15 @@ async fn handle_model_command(
         next_opts.thinking_effort_override = Some(effort.as_str().to_owned());
 
         if state.active.is_some() {
-            let shutdown =
-                hot_swap_stack(state, next_cfg, next_opts, Some(effort), "MODEL", shutdown_rx)
-                    .await;
+            let shutdown = hot_swap_stack(
+                state,
+                next_cfg,
+                next_opts,
+                Some(effort),
+                "MODEL",
+                shutdown_rx,
+            )
+            .await;
             if !shutdown {
                 if let Some(live) = &state.active {
                     if !spec_supports_thinking_effort(&live.stack.provider_spec) {
@@ -900,8 +927,8 @@ async fn handle_model_command(
     // `M14`: When the active provider is OpenRouter (whose model IDs routinely carry vendor
     // prefixes like `anthropic/claude-sonnet-4`), preserve distinct vendor prefixes and strip
     // ONLY a matching `openrouter/` outer prefix.
-    let explicit_for_parse = (prev_kind == Some(ProviderKind::OpenRouter))
-        .then_some(ProviderKind::OpenRouter);
+    let explicit_for_parse =
+        (prev_kind == Some(ProviderKind::OpenRouter)).then_some(ProviderKind::OpenRouter);
     let (parsed_kind, model_id, parsed_effort) =
         parse_model_target_for_provider(arg, explicit_for_parse);
     if let Some(kind) = parsed_kind {
@@ -935,9 +962,7 @@ async fn handle_model_command(
     };
     next_opts.model_override = Some(resolved_model_arg);
 
-    let explicit_effort = parsed_effort
-        .as_deref()
-        .and_then(ThinkingEffort::parse);
+    let explicit_effort = parsed_effort.as_deref().and_then(ThinkingEffort::parse);
     if let Some(eff) = explicit_effort {
         next_cfg.thinking_effort = eff.as_str().to_owned();
         next_opts.thinking_effort_override = Some(eff.as_str().to_owned());
@@ -968,7 +993,10 @@ async fn handle_provider_command(
             .unwrap_or("none");
 
         let compiled_count = statuses.iter().filter(|s| s.compiled).count();
-        let ready_count = statuses.iter().filter(|s| s.compiled && s.configured).count();
+        let ready_count = statuses
+            .iter()
+            .filter(|s| s.compiled && s.configured)
+            .count();
 
         send_notice(
             &state.update_tx,
@@ -1081,7 +1109,13 @@ async fn handle_tools_command(state: &TuiWorkerState) {
         }
         None => "Active tools: none (no live runtime stack)".to_owned(),
     };
-    send_notice(&state.update_tx, NoticeLevel::Warning, "TOOLS", &active_tools).await;
+    send_notice(
+        &state.update_tx,
+        NoticeLevel::Warning,
+        "TOOLS",
+        &active_tools,
+    )
+    .await;
 
     let tool_entries: Vec<_> = all_module_entries()
         .into_iter()
@@ -1120,7 +1154,10 @@ async fn handle_tools_command(state: &TuiWorkerState) {
             &state.update_tx,
             NoticeLevel::Warning,
             "TOOLS",
-            &format!("Store-loadable without recompile: {}", dynamic_only.join(", ")),
+            &format!(
+                "Store-loadable without recompile: {}",
+                dynamic_only.join(", ")
+            ),
         )
         .await;
     }
@@ -1296,26 +1333,31 @@ async fn handle_goal_command(
     if arg.is_empty() {
         let msg = match &state.current_goal {
             Some(goal) => format!("Active session goal: {goal}"),
-            None => "No session goal set. Usage: `/goal <description>` or `/goal clear`.".to_owned(),
+            None => {
+                "No session goal set. Usage: `/goal <description>` or `/goal clear`.".to_owned()
+            }
         };
         send_notice(&state.update_tx, NoticeLevel::Warning, "GOAL", &msg).await;
         return false;
     }
 
     let clearing = matches!(arg.to_ascii_lowercase().as_str(), "clear" | "none" | "off");
-    let next_goal = if clearing {
-        None
-    } else {
-        Some(arg.to_owned())
-    };
+    let next_goal = if clearing { None } else { Some(arg.to_owned()) };
 
     let mut next_opts = state.opts.clone();
     next_opts.goal_override = next_goal.clone();
     state.current_goal = next_goal.clone();
 
     if state.active.is_some() {
-        let shutdown =
-            hot_swap_stack(state, state.cfg.clone(), next_opts, None, "GOAL", shutdown_rx).await;
+        let shutdown = hot_swap_stack(
+            state,
+            state.cfg.clone(),
+            next_opts,
+            None,
+            "GOAL",
+            shutdown_rx,
+        )
+        .await;
         if !shutdown {
             let msg = match &state.current_goal {
                 Some(goal) => format!("Active session goal applied to runtime context: {goal}"),
@@ -1451,7 +1493,10 @@ async fn handle_doctor_command(state: &TuiWorkerState) {
     let entries = all_module_entries();
     let compiled = compiled_module_features();
     let statuses = discover_provider_statuses(state.opts.oms_agent_dir.as_deref());
-    let ready_providers = statuses.iter().filter(|s| s.compiled && s.configured).count();
+    let ready_providers = statuses
+        .iter()
+        .filter(|s| s.compiled && s.configured)
+        .count();
 
     let linked_kernels = 4usize
         + usize::from(cfg!(feature = "tool-board")) * 2
@@ -1888,11 +1933,15 @@ fn format_beads_report(report: &BeadsSummaryReport) -> Vec<String> {
 
 fn format_board_report(report: &BoardSummaryReport) -> Vec<String> {
     if !report.initialized {
-        return vec![report
-            .hint
-            .as_deref()
-            .map(collapse_single_line)
-            .unwrap_or_else(|| format!("Governed Board not initialized yet ({}).", report.db_path))];
+        return vec![
+            report
+                .hint
+                .as_deref()
+                .map(collapse_single_line)
+                .unwrap_or_else(|| {
+                    format!("Governed Board not initialized yet ({}).", report.db_path)
+                }),
+        ];
     }
 
     vec![format!(

@@ -7,10 +7,11 @@
 
 #![forbid(unsafe_code)]
 
-use crate::config::{OmsNextConfig, OmsResult};
+use std::{collections::BTreeSet, path::PathBuf};
+
 use serde::Serialize;
-use std::collections::BTreeSet;
-use std::path::PathBuf;
+
+use crate::config::{OmsNextConfig, OmsResult};
 
 /// Architectural slot in RFC-0001 v5.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -308,7 +309,10 @@ pub fn resolve_module_features(input: &str) -> OmsResult<Vec<&'static str>> {
             .filter(|e| e.slot == ModuleSlot::Tool)
             .map(|e| e.feature)
             .collect()),
-        "full" | "all" => Ok(all_module_entries().into_iter().map(|e| e.feature).collect()),
+        "full" | "all" => Ok(all_module_entries()
+            .into_iter()
+            .map(|e| e.feature)
+            .collect()),
         "beads" => Ok(vec!["tool-board"]),
         "mcp-bridge" => Ok(vec!["tool-mcp-bridge"]),
         "gemini" => Ok(vec!["provider-google"]),
@@ -333,7 +337,10 @@ pub fn resolve_module_features(input: &str) -> OmsResult<Vec<&'static str>> {
 
 /// Deduplicated, sorted canonical feature list for a `cargo install --no-default-features --features ...` call.
 pub fn normalize_feature_list(features: &[String]) -> Vec<String> {
-    let valid: BTreeSet<&'static str> = all_module_entries().into_iter().map(|e| e.feature).collect();
+    let valid: BTreeSet<&'static str> = all_module_entries()
+        .into_iter()
+        .map(|e| e.feature)
+        .collect();
     let mut set = BTreeSet::new();
     for raw in features {
         if let Ok(resolved) = resolve_module_features(raw) {

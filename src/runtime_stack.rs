@@ -11,12 +11,12 @@
 
 #![forbid(unsafe_code)]
 
-use crate::config::{
-    self, ExecutionModeChoice, MemoryBackendChoice, ObserverChoice, OmsNextConfig, OmsResult,
-    ToolPackPreset,
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
 };
-use crate::providers::{self, ResolvedProviderSpec, ThinkingDeltaHook};
-use crate::tools;
+
 use oms_contracts::{
     AuthorizationDomain, BlobRef, BranchId, EngineEvent, EngineId, ExecutionContextScope,
     LeaseEpoch, ResourceHandleId, SessionId,
@@ -24,21 +24,27 @@ use oms_contracts::{
 use oms_kernel::ApprovalMode;
 use oms_memory_local::LocalMemorySystem;
 use oms_runtime::{
-    readonly_workspace_authority_layers, ApprovalPolicyConfig, AutoApproveTrustedChannel,
-    ContributionBlobLoader, SessionCoordinator, SessionCoordinatorConfig, ToolHost,
+    ApprovalPolicyConfig, AutoApproveTrustedChannel, ContributionBlobLoader, SessionCoordinator,
+    SessionCoordinatorConfig, ToolHost, readonly_workspace_authority_layers,
 };
 use oms_sdk::{SdkError, SessionStore, TrustedApprovalChannel};
 use oms_security_runtime::{
-    BrokeredRoot, ConfinedFsCapBroker, LiveEpochFence, LiveEpochs, ProtectedSecret,
-    StreamingLiteralRedactor, DEFAULT_MAX_PATTERN_BYTES,
+    BrokeredRoot, ConfinedFsCapBroker, DEFAULT_MAX_PATTERN_BYTES, LiveEpochFence, LiveEpochs,
+    ProtectedSecret, StreamingLiteralRedactor,
 };
-use oms_storage_sqlite::{session_blob_scope, SqliteSessionStore};
+use oms_storage_sqlite::{SqliteSessionStore, session_blob_scope};
 use oms_store::{HostGrantStore, StoreManager};
 use serde::Serialize;
 use serde_json::json;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+
+use crate::{
+    config::{
+        self, ExecutionModeChoice, MemoryBackendChoice, ObserverChoice, OmsNextConfig, OmsResult,
+        ToolPackPreset,
+    },
+    providers::{self, ResolvedProviderSpec, ThinkingDeltaHook},
+    tools,
+};
 
 /// Explicit session creation vs resumption mode for [`RuntimeLaunchOptions`] (`H21`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -291,9 +297,7 @@ impl ContributionBlobLoader for CompositeContributionBlobLoader {
             );
         }
         if raw.starts_with("blob:mode:prewalk-ready:") {
-            return Ok(
-                b"Active mode: PREWALK (checklist ready; ready to transition).".to_vec(),
-            );
+            return Ok(b"Active mode: PREWALK (checklist ready; ready to transition).".to_vec());
         }
         if raw.starts_with("blob:mode:prewalk:") {
             return Ok(
@@ -400,8 +404,8 @@ pub async fn build_runtime_stack(
     ));
 
     // 3. Configure confined filesystem capability broker (`"workspace"` handle).
-    let ws_handle = ResourceHandleId::new("workspace")
-        .map_err(|e| format!("invalid workspace handle: {e}"))?;
+    let ws_handle =
+        ResourceHandleId::new("workspace").map_err(|e| format!("invalid workspace handle: {e}"))?;
     let fs_broker = Arc::new(ConfinedFsCapBroker::new(epochs.clone()));
     if expose_workspace_root {
         let workspace_root = BrokeredRoot::open_default(ws_handle.clone(), &opts.workspace)
@@ -682,8 +686,7 @@ pub async fn build_runtime_stack(
                     ),
                 );
                 observer_handle = Some(Arc::clone(&observer));
-                builder =
-                    builder.with_observer(observer as Arc<dyn oms_sdk::TrajectoryObserver>);
+                builder = builder.with_observer(observer as Arc<dyn oms_sdk::TrajectoryObserver>);
                 label
             }
             #[cfg(not(feature = "observer-observational"))]
@@ -852,7 +855,8 @@ pub fn query_memory_status_and_recall(
 
                 let mem = oms_memory_mnemopi::MnemopiMemorySystem::open(&db_path)
                     .map_err(|e| format!("failed opening `{}`: {e}", db_path.display()))?;
-                let fts_total = u64::try_from(mem.fts_total_count().unwrap_or(0)).unwrap_or(u64::MAX);
+                let fts_total =
+                    u64::try_from(mem.fts_total_count().unwrap_or(0)).unwrap_or(u64::MAX);
                 let counts = mem.scope_counts(scope).unwrap_or_default();
                 let entry_count = u64::try_from(
                     counts
@@ -1078,12 +1082,8 @@ pub fn inspect_board_summary(data_dir: &Path) -> OmsResult<BoardSummaryReport> {
             });
         }
 
-        let store = oms_tool_board::BoardStore::open_path(&db_path).map_err(|e| {
-            format!(
-                "failed opening Board store `{}`: {e}",
-                db_path.display()
-            )
-        })?;
+        let store = oms_tool_board::BoardStore::open_path(&db_path)
+            .map_err(|e| format!("failed opening Board store `{}`: {e}", db_path.display()))?;
         let turf = store
             .turf(None)
             .map_err(|e| format!("failed reading Board governance turf state: {e}"))?;

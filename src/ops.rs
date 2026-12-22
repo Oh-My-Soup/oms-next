@@ -7,9 +7,14 @@
 
 #![forbid(unsafe_code)]
 
-use crate::config::{write_file_atomic_mode, OmsNextConfig, OmsResult};
-use crate::providers::ThinkingDeltaHook;
-use crate::runtime_stack::{build_runtime_stack, scrub_with_redactor, RuntimeLaunchOptions};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
 use ed25519_dalek::SigningKey;
 use oms_contracts::{
     BranchId, EngineEvent, EngineId, ExecutionContextScope, LeaseEpoch, ModuleManifest, SessionId,
@@ -18,27 +23,28 @@ use oms_contracts::{
 use oms_daemon::{DaemonClient, DaemonServer, DaemonServices};
 use oms_move_kernel::{MoveTxId, NodeId};
 use oms_profile_builder::{
-    assemble_profile_bundle, AssembleOptions, ProfileSpec, TcbOptInManifest,
-    TCB_OPT_IN_SCHEMA_VERSION,
+    AssembleOptions, ProfileSpec, TCB_OPT_IN_SCHEMA_VERSION, TcbOptInManifest,
+    assemble_profile_bundle,
 };
 use oms_runtime::{AutoApproveTrustedChannel, DenyAllApprovalChannel};
 use oms_sdk::{SessionStore, TrustedApprovalChannel};
 use oms_storage_sqlite::{
-    execute_two_phase_session_move, recover_two_phase_session_move, MoveRecoveryOutcome,
-    SqliteSessionStore, TwoPhaseMoveCoordinator,
+    MoveRecoveryOutcome, SqliteSessionStore, TwoPhaseMoveCoordinator,
+    execute_two_phase_session_move, recover_two_phase_session_move,
 };
 use oms_store::{
+    HostGrantStore, STORE_INDEX_SIG_FILENAME, StoreConfig, StoreKeypair, StoreManager,
+    TrustedStoreRoot, TufBootstrapRoot, TufRemoteClient, TufRemoteStoreConfig,
     current_target_triple, execution_context_key, package_module_tar_gz, project_context_scope,
-    sign_local_store, write_packaged_artifact_to_store, HostGrantStore, StoreConfig, StoreKeypair,
-    StoreManager, TrustedStoreRoot, TufBootstrapRoot, TufRemoteClient, TufRemoteStoreConfig,
-    STORE_INDEX_SIG_FILENAME,
+    sign_local_store, write_packaged_artifact_to_store,
 };
 use serde::Serialize;
-use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::{
+    config::{OmsNextConfig, OmsResult, write_file_atomic_mode},
+    providers::ThinkingDeltaHook,
+    runtime_stack::{RuntimeLaunchOptions, build_runtime_stack, scrub_with_redactor},
+};
 
 fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -442,7 +448,10 @@ pub fn run_store_init_dev(
         println!("Initialized signed dev store:");
         println!("  trust_root : {}", out.trust_root_id);
         println!("  store_dir  : {}", out.store_dir.display());
-        println!("  secret_key : {} (mode 0600)", out.secret_key_path.display());
+        println!(
+            "  secret_key : {} (mode 0600)",
+            out.secret_key_path.display()
+        );
         println!("  public_key : {}", out.public_key_path.display());
         println!("  pubkey_hex : {}", out.public_key_hex);
         println!("  index_path : {}", out.index_path.display());
@@ -464,8 +473,12 @@ pub fn run_store_publish_dev(
 
     let secret_hex = fs::read_to_string(key_file)
         .map_err(|e| format!("failed to read --key-file `{}`: {e}", key_file.display()))?;
-    let keypair = StoreKeypair::from_secret_hex(&secret_hex)
-        .map_err(|e| format!("invalid Ed25519 secret key in `{}`: {e}", key_file.display()))?;
+    let keypair = StoreKeypair::from_secret_hex(&secret_hex).map_err(|e| {
+        format!(
+            "invalid Ed25519 secret key in `{}`: {e}",
+            key_file.display()
+        )
+    })?;
 
     let manifest_toml = fs::read_to_string(manifest_path).map_err(|e| {
         format!(
@@ -593,9 +606,8 @@ pub async fn run_store_grant(
         }
         (None, None, Some(repo_url), Some(bootstrap_path)) => {
             let now = now_unix_secs();
-            let bootstrap =
-                TufBootstrapRoot::from_path(trust_root_id.clone(), bootstrap_path, now)
-                    .map_err(|e| format!("failed to load TUF --bootstrap-root: {e}"))?;
+            let bootstrap = TufBootstrapRoot::from_path(trust_root_id.clone(), bootstrap_path, now)
+                .map_err(|e| format!("failed to load TUF --bootstrap-root: {e}"))?;
             let tuf_cfg = TufRemoteStoreConfig::new(trust_root_id, repo_url.trim(), bootstrap)
                 .map_err(|e| format!("invalid TUF remote configuration: {e}"))?
                 .with_offline(offline);
@@ -787,7 +799,10 @@ pub fn run_store_verify(
             "  module           : {}@{}",
             report.identity.module_id, report.identity.version
         );
-        println!("  trust_root       : {}", report.identity.store_trust_root_id);
+        println!(
+            "  trust_root       : {}",
+            report.identity.store_trust_root_id
+        );
         println!(
             "  artifact_sha256  : {}",
             report.identity.artifact_digest.as_hex()
@@ -818,10 +833,7 @@ pub fn run_profile_show(data_dir: &Path, context_raw: &str, json_out: bool) -> O
         println!("  data_root        : {}", summary.data_root.display());
         println!("  lockfile         : {}", summary.lockfile_path.display());
         println!("  policy_epoch     : {}", summary.policy_epoch.as_u64());
-        println!(
-            "  capability_epoch : {}",
-            summary.capability_epoch.as_u64()
-        );
+        println!("  capability_epoch : {}", summary.capability_epoch.as_u64());
         println!("  active_modules   : {}", summary.active_modules.len());
         for m in &summary.active_modules {
             let tools: Vec<&str> = m
@@ -958,11 +970,7 @@ pub async fn run_session_list(
     if json_out {
         print_json(&items)?;
     } else {
-        println!(
-            "OMS Sessions in {} ({}):",
-            db_path.display(),
-            items.len()
-        );
+        println!("OMS Sessions in {} ({}):", db_path.display(), items.len());
         if items.is_empty() {
             println!("  (no sessions found)");
         } else {
@@ -1020,7 +1028,10 @@ pub fn run_session_import_v3(
         print_json(&report)?;
     } else {
         println!("Imported legacy JSONL v3 session:");
-        println!("  session_id        : {}", report.header.session_id.as_u64());
+        println!(
+            "  session_id        : {}",
+            report.header.session_id.as_u64()
+        );
         println!("  legacy_session_id : {}", report.legacy_session_id);
         println!("  legacy_cwd        : {}", report.legacy_cwd);
         if let Some(ref title) = report.title {
@@ -1396,9 +1407,12 @@ pub async fn run_daemon_serve(socket: &Path, json_out: bool) -> OmsResult<()> {
 }
 
 pub async fn run_daemon_ping(socket: &Path, json_out: bool) -> OmsResult<()> {
-    let mut client = DaemonClient::connect(socket)
-        .await
-        .map_err(|e| format!("failed to connect to daemon socket `{}`: {e}", socket.display()))?;
+    let mut client = DaemonClient::connect(socket).await.map_err(|e| {
+        format!(
+            "failed to connect to daemon socket `{}`: {e}",
+            socket.display()
+        )
+    })?;
     let daemon_pid = client
         .ping()
         .await
@@ -1446,8 +1460,12 @@ struct BuildProfileOutput {
 }
 
 fn load_ed25519_signing_key_file(path: &Path) -> OmsResult<SigningKey> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("failed to stat --signing-key-file `{}`: {e}", path.display()))?;
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        format!(
+            "failed to stat --signing-key-file `{}`: {e}",
+            path.display()
+        )
+    })?;
     if meta.file_type().is_symlink() {
         return Err(format!(
             "--signing-key-file `{}` must not be a symlink",
@@ -1460,8 +1478,12 @@ fn load_ed25519_signing_key_file(path: &Path) -> OmsResult<SigningKey> {
             path.display()
         ));
     }
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read --signing-key-file `{}`: {e}", path.display()))?;
+    let raw = fs::read_to_string(path).map_err(|e| {
+        format!(
+            "failed to read --signing-key-file `{}`: {e}",
+            path.display()
+        )
+    })?;
     let decoded = hex::decode(raw.trim()).map_err(|e| {
         format!(
             "invalid hex in --signing-key-file `{}` (expected 64-char hex Ed25519 secret key): {e}",
@@ -1488,8 +1510,12 @@ pub fn run_build_profile(
     signing_key_file: Option<&Path>,
     json_out: bool,
 ) -> OmsResult<()> {
-    let profile_spec = ProfileSpec::from_toml_file(profile_path)
-        .map_err(|e| format!("invalid profile specification `{}`: {e}", profile_path.display()))?;
+    let profile_spec = ProfileSpec::from_toml_file(profile_path).map_err(|e| {
+        format!(
+            "invalid profile specification `{}`: {e}",
+            profile_path.display()
+        )
+    })?;
 
     let opt_in_manifest = match tcb_opt_in {
         Some(opt_in_path) => TcbOptInManifest::from_toml_file(opt_in_path).map_err(|e| {

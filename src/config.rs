@@ -12,14 +12,17 @@
 
 #![forbid(unsafe_code)]
 
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
 use oms_contracts::ExecutionContextScope;
 use oms_store::project_context_scope;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Result alias used across `oms-next`.
 pub type OmsResult<T> = Result<T, String>;
@@ -303,8 +306,7 @@ impl OmsNextConfig {
         }
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("failed reading config `{}`: {e}", path.display()))?;
-        toml::from_str(&raw)
-            .map_err(|e| format!("failed parsing config `{}`: {e}", path.display()))
+        toml::from_str(&raw).map_err(|e| format!("failed parsing config `{}`: {e}", path.display()))
     }
 
     /// Atomically persist this configuration to `path` with mode `0o600`.
@@ -318,8 +320,9 @@ impl OmsNextConfig {
 
     /// Persist to `~/.config/oms-next/config.toml`.
     pub fn save_default(&self) -> OmsResult<PathBuf> {
-        let path = default_config_path()
-            .ok_or_else(|| "cannot resolve config directory (HOME / XDG_CONFIG_HOME unset)".to_owned())?;
+        let path = default_config_path().ok_or_else(|| {
+            "cannot resolve config directory (HOME / XDG_CONFIG_HOME unset)".to_owned()
+        })?;
         self.save_to_path(&path)?;
         Ok(path)
     }
@@ -406,8 +409,12 @@ pub fn resolve_workspace_policy(
 /// Atomically write `bytes` to `target` with exact Unix permission `mode`, refusing symlinks.
 pub fn write_file_atomic_mode(target: &Path, bytes: &[u8], mode: u32) -> OmsResult<()> {
     if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed creating parent directory `{}`: {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed creating parent directory `{}`: {e}",
+                parent.display()
+            )
+        })?;
     }
     if let Ok(meta) = fs::symlink_metadata(target) {
         if meta.file_type().is_symlink() {
@@ -426,7 +433,8 @@ pub fn write_file_atomic_mode(target: &Path, bytes: &[u8], mode: u32) -> OmsResu
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("oms-next");
-    let tmp_path = target.with_file_name(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
+    let tmp_path =
+        target.with_file_name(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
 
     let mut file = OpenOptions::new()
         .write(true)
@@ -440,11 +448,19 @@ pub fn write_file_atomic_mode(target: &Path, bytes: &[u8], mode: u32) -> OmsResu
     }
     drop(file);
 
-    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))
-        .map_err(|e| format!("failed setting permissions on `{}`: {e}", tmp_path.display()))?;
+    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode)).map_err(|e| {
+        format!(
+            "failed setting permissions on `{}`: {e}",
+            tmp_path.display()
+        )
+    })?;
     fs::rename(&tmp_path, target).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
-        format!("failed renaming `{}` -> `{}`: {e}", tmp_path.display(), target.display())
+        format!(
+            "failed renaming `{}` -> `{}`: {e}",
+            tmp_path.display(),
+            target.display()
+        )
     })?;
     Ok(())
 }
