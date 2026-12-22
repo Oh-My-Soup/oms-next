@@ -17,7 +17,7 @@ use crate::{
     config::{CONFIG_HOME_UNKNOWN, ExecutionModeChoice, OmsNextConfig, default_config_path},
     modules::format_enable_hint,
     providers::{
-        ProviderKind, discover_provider_statuses, parse_model_target_for_provider,
+        ProviderKind, discover_provider_statuses, parse_model_target_for_provider, provider_name,
         spec_supports_thinking_effort,
     },
     runtime_stack::scrub_with_redactor,
@@ -289,23 +289,13 @@ async fn handle_model_command(
         return false;
     }
 
-    let prev_kind = state
-        .active
-        .as_ref()
-        .map(|live| live.stack.provider_spec.kind)
-        .or_else(|| {
-            state
-                .opts
-                .provider_override
-                .as_deref()
-                .and_then(ProviderKind::parse)
-        });
+    let previous = current_provider(state);
 
     // When the active provider is OpenRouter (whose model IDs routinely carry vendor
     // prefixes like `anthropic/claude-sonnet-4`), preserve distinct vendor prefixes and strip
     // ONLY a matching `openrouter/` outer prefix.
     let explicit_for_parse =
-        (prev_kind == Some(ProviderKind::OpenRouter)).then_some(ProviderKind::OpenRouter);
+        (previous == Some(ProviderKind::OpenRouter.as_str())).then_some(ProviderKind::OpenRouter);
     let (parsed_kind, model_id, parsed_effort) =
         parse_model_target_for_provider(arg, explicit_for_parse);
     if let Some(kind) = parsed_kind {
@@ -324,11 +314,12 @@ async fn handle_model_command(
     let mut next_cfg = state.cfg.clone();
     let mut next_opts = state.opts.clone();
     if let Some(kind) = parsed_kind {
-        if prev_kind != Some(kind) {
+        let name = provider_name(kind, arg);
+        if previous != Some(name) {
             next_opts.endpoint_override = None;
             next_cfg.endpoint_override = None;
         }
-        next_opts.provider_override = Some(kind.as_str().to_owned());
+        next_opts.provider_override = Some(name.to_owned());
     }
     let resolved_model_arg = if model_id.is_empty() {
         parsed_kind.map_or_else(|| arg.to_owned(), |kind| kind.default_model().to_owned())
@@ -352,6 +343,15 @@ async fn handle_model_command(
         shutdown_rx,
     )
     .await
+}
+
+/// The name of the provider in use, or of the one that the user chose while none runs.
+fn current_provider(state: &TuiWorkerState) -> Option<&'static str> {
+    if let Some(live) = &state.active {
+        return Some(live.stack.provider_spec.provider_name());
+    }
+    let chosen = state.opts.provider_override.as_deref()?;
+    Some(provider_name(ProviderKind::parse(chosen)?, chosen))
 }
 
 async fn handle_provider_command(
@@ -443,23 +443,15 @@ async fn handle_provider_command(
 
     let mut next_cfg = state.cfg.clone();
     let mut next_opts = state.opts.clone();
-    let prev_kind = state
-        .active
-        .as_ref()
-        .map(|live| live.stack.provider_spec.kind)
-        .or_else(|| {
-            state
-                .opts
-                .provider_override
-                .as_deref()
-                .and_then(ProviderKind::parse)
-        });
-    if prev_kind != Some(kind) {
+    let previous = current_provider(state);
+    let name = provider_name(kind, arg);
+    if previous != Some(name) {
         next_opts.endpoint_override = None;
         next_cfg.endpoint_override = None;
     }
-    next_opts.provider_override = Some(kind.as_str().to_owned());
-    next_opts.model_override = Some(kind.default_model().to_owned());
+    next_opts.provider_override = Some(name.to_owned());
+    // The catalog names its own default model.
+    next_opts.model_override = (name == kind.as_str()).then(|| kind.default_model().to_owned());
 
     hot_swap_stack(state, next_cfg, next_opts, None, "PROVIDER", shutdown_rx).await
 }

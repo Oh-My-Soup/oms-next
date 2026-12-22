@@ -46,7 +46,6 @@ use self::{steering::AcpSteeringState, turn::run_prompt};
 use crate::{
     config::{OmsNextConfig, OmsResult},
     ops::print_notices,
-    providers::{ProviderKind, parse_model_target_for_provider},
     runtime_stack::{
         ActiveRuntimeStack, RuntimeLaunchOptions, SESSION_SAVE_LIMIT, StackError,
         allocate_next_session_id, build_runtime_stack, scrub_with_redactor,
@@ -244,23 +243,8 @@ impl AcpSessionBackend for LiveAcpBackend {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            let explicit_provider = launch_opts
-                .provider_override
-                .as_deref()
-                .and_then(ProviderKind::parse);
-            let (kind, model_id, effort) =
-                parse_model_target_for_provider(model, explicit_provider);
-            if let Some(provider) = kind {
-                launch_opts.provider_override = Some(provider.as_str().to_owned());
-            }
-            if model_id.is_empty() {
-                launch_opts.model_override = Some(model.to_owned());
-            } else {
-                launch_opts.model_override = Some(model_id);
-            }
-            if let Some(eff) = effort {
-                launch_opts.thinking_effort_override = Some(eff);
-            }
+            // It can have a provider in front and an effort at the end, as with `--model`.
+            launch_opts.model_override = Some(model.to_owned());
         }
 
         let session = self.build_live_session(launch_opts, None).await?;
@@ -813,6 +797,40 @@ mod tests {
             ids.insert(started.unwrap().unwrap().session_id);
         }
         assert_eq!(ids.len(), 5, "{ids:?}");
+        backend.shutdown_all().await;
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The key and the server of `OpenAI` are not those of a provider in the catalog.
+    #[cfg(feature = "provider-openai")]
+    #[tokio::test]
+    async fn a_model_of_the_client_stays_in_the_chosen_catalog() {
+        let dir = std::env::temp_dir().join(format!("oms-next-acp-catalog-{}", std::process::id()));
+        let mut opts = launch_options(&dir, "127.0.0.1:1");
+        opts.provider_override = Some("oms-catalog".to_owned());
+        opts.observer_override = Some(ObserverChoice::Off);
+        opts.oms_agent_dir = Some(dir.clone());
+        fs::write(
+            dir.join("models.yml"),
+            "providers:\n  own:\n    baseUrl: http://127.0.0.1:1/v1\n    apiKey: \"sk-own-0123456789\"\n    models:\n      - id: first\n      - id: second\n",
+        )
+        .unwrap();
+        let backend = LiveAcpBackend::new(OmsNextConfig::default(), opts);
+        let session = backend
+            .new_session(NewSessionParams {
+                model: Some("second:high".to_owned()),
+                ..NewSessionParams::default()
+            })
+            .await
+            .unwrap();
+        let live = backend.lookup_session(&session.session_id).await.unwrap();
+        let spec = live.stack.lock().await.provider_spec.clone();
+        assert!(spec.from_oms_catalog);
+        assert_eq!(
+            (spec.model_id.as_str(), spec.thinking_effort.as_str()),
+            ("second", "high")
+        );
+        drop(live);
         backend.shutdown_all().await;
         fs::remove_dir_all(&dir).unwrap();
     }

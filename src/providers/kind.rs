@@ -6,6 +6,16 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "frontend-tui")]
 use super::ResolvedProviderSpec;
 
+/// Name that selects the catalog in `~/.oms/agent`. It runs on the `OpenAI` module, but its
+/// providers have servers and keys of their own.
+#[cfg(any(feature = "frontend-tui", feature = "provider-openai"))]
+const OMS_CATALOG: &str = "oms-catalog";
+
+#[cfg(any(feature = "frontend-tui", feature = "provider-openai"))]
+pub(super) fn is_oms_catalog(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case(OMS_CATALOG)
+}
+
 /// Supported opt-in LLM provider modules in `oms-next`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -179,6 +189,30 @@ impl ProviderKind {
             ],
             Self::OpenRouter => &["OPENROUTER_API_KEY"],
             Self::Xai => &["XAI_API_KEY", "XAI_BASE_URL", "XAI_REGION"],
+        }
+    }
+}
+
+/// The name that selects the provider in `target`, which is a provider or `provider/model` and was
+/// parsed as `kind`.
+#[cfg(feature = "frontend-tui")]
+pub(crate) fn provider_name(kind: ProviderKind, target: &str) -> &'static str {
+    let provider = target.split_once('/').map_or(target, |(prefix, _)| prefix);
+    if kind == ProviderKind::OpenAi && is_oms_catalog(provider) {
+        OMS_CATALOG
+    } else {
+        kind.as_str()
+    }
+}
+
+#[cfg(feature = "frontend-tui")]
+impl ResolvedProviderSpec {
+    /// The name that selects this provider.
+    pub(crate) fn provider_name(&self) -> &'static str {
+        if self.from_oms_catalog {
+            OMS_CATALOG
+        } else {
+            self.kind.as_str()
         }
     }
 }

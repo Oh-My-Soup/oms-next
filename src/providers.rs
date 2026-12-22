@@ -70,15 +70,16 @@ use oms_storage_sqlite::SqliteSessionStore;
 pub(crate) use self::discovery::{aws_credential_process_allowed, non_empty_env};
 #[cfg(feature = "observer-observational")]
 pub(crate) use self::endpoints::hide_url_secrets;
-#[cfg(feature = "frontend-tui")]
-pub(crate) use self::kind::spec_supports_thinking_effort;
-#[cfg(any(feature = "frontend-acp", feature = "frontend-tui"))]
-pub(crate) use self::model_target::parse_model_target_for_provider;
 pub(crate) use self::resolution::{ResolvedProviderSpec, resolve_active_provider_spec_with_effort};
 pub use self::{
     discovery::{ProviderStatus, discover_provider_statuses},
     kind::ProviderKind,
     model_target::parse_model_target,
+};
+#[cfg(feature = "frontend-tui")]
+pub(crate) use self::{
+    kind::{provider_name, spec_supports_thinking_effort},
+    model_target::parse_model_target_for_provider,
 };
 use crate::config::OmsResult;
 #[cfg(not(all(

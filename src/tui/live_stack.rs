@@ -426,20 +426,22 @@ pub(super) async fn hot_swap_stack(
 #[cfg(test)]
 #[cfg(feature = "provider-ollama")]
 mod tests {
-    use std::fs;
+    use std::{fs, path::Path};
 
     use oms_runtime::AutoApproveTrustedChannel;
 
     use super::{super::commands::handle_runtime_command, *};
     use crate::config::{MemoryBackendChoice, ObserverChoice, ToolPackPreset};
 
-    #[tokio::test]
-    async fn a_failed_switch_keeps_the_session_and_the_goal_in_use() {
-        let dir = std::env::temp_dir().join(format!("oms-next-tui-switch-{}", std::process::id()));
+    /// A session with the model `first` of Ollama in `dir`, which is also the directory of the
+    /// catalog.
+    async fn running_session(
+        dir: &Path,
+    ) -> (TuiWorkerState, mpsc::Receiver<InteractiveRuntimeUpdate>) {
         let workspace = dir.join("workspace");
         fs::create_dir_all(&workspace).unwrap();
         let opts = RuntimeLaunchOptions {
-            workspace: workspace.clone(),
+            workspace,
             data_dir: dir.join("data"),
             explicit_data_dir: true,
             session_id: None,
@@ -457,29 +459,66 @@ mod tests {
             auto_approve: true,
             yolo: false,
             explicit_store_modules: Vec::new(),
-            oms_agent_dir: None,
+            oms_agent_dir: Some(dir.to_path_buf()),
         };
         let cfg = OmsNextConfig::default();
         let approval_impl: Arc<dyn TrustedApprovalChannel> = Arc::new(AutoApproveTrustedChannel);
-        let (update_tx, mut updates) = mpsc::channel(1024);
+        let (update_tx, updates) = mpsc::channel(1024);
         let live = launch_live_stack(&cfg, &opts, Arc::clone(&approval_impl), update_tx.clone())
             .await
             .unwrap();
-        let session_id = live.stack.session_id;
-        let (_cancel_tx, turn_cancel_rx) = watch::channel(None);
-        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let mut state = TuiWorkerState {
+        let state = TuiWorkerState {
             cfg,
             config_path: None,
             opts,
             approval_impl,
             update_tx,
-            turn_cancel_rx,
+            turn_cancel_rx: watch::channel(None).1,
             active: Some(live),
             current_effort: ThinkingEffort::High,
             offline: false,
             offline_reason: None,
         };
+        (state, updates)
+    }
+
+    /// `OpenAI` runs on the same module as the catalog, but must not get its prompts.
+    #[cfg(feature = "provider-openai")]
+    #[tokio::test]
+    async fn a_switch_to_the_catalog_does_not_lead_to_another_provider() {
+        let dir = std::env::temp_dir().join(format!("oms-next-tui-catalog-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("models.yml"),
+            "providers:\n  own:\n    baseUrl: http://127.0.0.1:1/v1\n    apiKey: \"sk-own-0123456789\"\n    models:\n      - id: one\n      - id: two\n",
+        )
+        .unwrap();
+        let (mut state, _updates) = running_session(&dir).await;
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        // The last model does not exist, so the one before stays.
+        for (command, model) in [
+            ("/provider oms-catalog", "one"),
+            ("/model two", "two"),
+            ("/model oms-catalog/one", "one"),
+            ("/model typo", "one"),
+        ] {
+            handle_runtime_command(&mut state, command, &mut shutdown_rx).await;
+            let spec = &state.active.as_ref().unwrap().stack.provider_spec;
+            assert!(spec.from_oms_catalog, "{command}");
+            assert_eq!(spec.model_id, model, "{command}");
+        }
+        teardown_live_stack(state.active.take()).await;
+        drop(state);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_switch_keeps_the_session_and_the_goal_in_use() {
+        let dir = std::env::temp_dir().join(format!("oms-next-tui-switch-{}", std::process::id()));
+        let workspace = dir.join("workspace");
+        let (mut state, mut updates) = running_session(&dir).await;
+        let session_id = state.active.as_ref().unwrap().stack.session_id;
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         // Without the workspace neither the new nor the old runtime starts.
         fs::remove_dir(&workspace).unwrap();

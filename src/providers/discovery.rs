@@ -1,7 +1,11 @@
 //! Discovery of compiled providers and of credentials in the environment or the `~/.oms/agent`
 //! catalog.
 
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 use oms_platform_user::home_dir;
 use serde::Serialize;
@@ -43,19 +47,20 @@ pub(super) fn resolve_oms_agent_dir(explicit: Option<&Path>) -> Option<PathBuf> 
     home_dir().map(|home| home.join(".oms").join("agent"))
 }
 
-pub(super) fn oms_catalog_models_file(agent_dir: Option<&Path>) -> Option<PathBuf> {
-    let dir = resolve_oms_agent_dir(agent_dir)?;
-    let models_path = dir.join("models.yml");
-    models_path.is_file().then_some(models_path)
+/// Whether `agent_dir` has a model catalog, also one that cannot be read. Only a missing catalog
+/// may be passed over, because prompts for the servers in it must not go to another provider.
+pub(super) fn has_oms_catalog(agent_dir: &Path) -> bool {
+    match fs::symlink_metadata(agent_dir.join("models.yml")) {
+        Ok(_) => true,
+        Err(error) => error.kind() != ErrorKind::NotFound,
+    }
 }
 
 /// Discover compile-time feature presence and runtime credential/catalog configuration
 /// for all 9 `ProviderKind`s without ever exposing secret values.
 pub fn discover_provider_statuses(oms_agent_dir: Option<&Path>) -> Vec<ProviderStatus> {
     let resolved_agent_dir = resolve_oms_agent_dir(oms_agent_dir);
-    let catalog_exists = resolved_agent_dir
-        .as_deref()
-        .is_some_and(|dir| dir.join("models.yml").is_file());
+    let catalog_exists = resolved_agent_dir.as_deref().is_some_and(has_oms_catalog);
 
     ProviderKind::ALL
         .into_iter()
@@ -78,12 +83,9 @@ pub fn discover_provider_statuses(oms_agent_dir: Option<&Path>) -> Vec<ProviderS
                                         ),
                                         loaded.profile.model_id,
                                     ),
-                                    Err(_) if non_empty_env("OPENAI_API_KEY").is_some() => {
-                                        (true, "env:OPENAI_API_KEY".to_owned(), base_model)
-                                    }
                                     Err(_) => (
                                         true,
-                                        "~/.oms/agent/models.yml (catalog detected)".to_owned(),
+                                        "~/.oms/agent/models.yml (cannot be used)".to_owned(),
                                         base_model,
                                     ),
                                 }
