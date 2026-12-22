@@ -123,6 +123,7 @@ The runtime uses small kernels checked with Verus. See [oms-engine](https://gith
 
 - [Command line](docs/cli.md)
 - [Terminal UI](docs/tui.md)
+- [Coding standards (RFC-0002)](docs/RFC-0002.md)
 - [Governance and pull requests (RFC-0003)](docs/RFC-0003.md)
 
 ## Development
