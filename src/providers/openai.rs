@@ -21,6 +21,7 @@ use super::{
         HttpSecret, build_http_broker, build_key_affinity, build_redactor_for_secrets,
         provider_capabilities, require_first_env, wrap_redacted_thinking_hook,
     },
+    endpoints::hide_url_secrets,
     replay::session_replay_store,
 };
 use crate::config::OmsResult;
@@ -62,12 +63,15 @@ pub(super) fn build_openai_provider(
             OpenAiApiKind::Responses => resolve_responses_endpoint(&spec.endpoint_url),
         };
         if !desired_url.is_empty() && desired_url != loaded.profile.endpoint_url {
-            loaded
-                .retarget_endpoint(&desired_url)
-                .map_err(|error| format!("failed to use endpoint `{desired_url}`: {error}"))?;
+            loaded.retarget_endpoint(&desired_url).map_err(|error| {
+                format!(
+                    "failed to use endpoint `{}`: {error}",
+                    hide_url_secrets(&desired_url)
+                )
+            })?;
         }
 
-        // Propagate any runtime/CLI thinking_effort override into the catalog profile (`H31`).
+        // Propagate any runtime/CLI thinking_effort override into the catalog profile.
         if !spec.thinking_effort.trim().is_empty() {
             spec.thinking_effort
                 .trim()
@@ -156,8 +160,12 @@ pub(super) fn build_openai_provider(
     } else {
         resolve_responses_endpoint(&spec.endpoint_url)
     };
-    let parsed = Url::parse(&resolved_endpoint)
-        .map_err(|error| format!("invalid OpenAI endpoint URL `{resolved_endpoint}`: {error}"))?;
+    let parsed = Url::parse(&resolved_endpoint).map_err(|error| {
+        format!(
+            "invalid OpenAI endpoint URL `{}`: {error}",
+            hide_url_secrets(&resolved_endpoint)
+        )
+    })?;
     let allowed_paths = if parsed.path().starts_with('/') && !parsed.path().is_empty() {
         vec![parsed.path().to_owned()]
     } else {

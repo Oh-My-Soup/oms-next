@@ -16,6 +16,8 @@ use oms_sdk::TrajectoryObserver;
 
 pub use self::losses::{ObserverLossReport, last_observer_losses};
 use crate::config::{ObserverChoice, OmsNextConfig};
+#[cfg(feature = "observer-observational")]
+use crate::providers::hide_url_secrets;
 
 /// Resolve the configured Observational WebSocket ingest URL from persistent config or
 /// the `OMS_OBSERVER_WS_URL` environment variable (`L4`).
@@ -157,7 +159,7 @@ pub(super) fn connect_observer(
                             initial_backoff_ms: 500,
                             max_backoff_ms: 30_000,
                         },
-                        format!("observational ({ws_url})"),
+                        format!("observational ({})", hide_url_secrets(&ws_url)),
                     ),
                     None => (
                         ObserverConfig {

@@ -189,7 +189,7 @@ impl<'a> Selection<'a> {
         provider_kind: Option<ProviderKind>,
         model_raw: Option<&'a str>,
     ) -> Self {
-        // `M14`: Preserve different provider prefixes inside model IDs (e.g. `--provider openrouter
+        // Preserve different provider prefixes inside model IDs (e.g. `--provider openrouter
         // --model anthropic/claude-sonnet-4` keeps `anthropic/claude-sonnet-4`), stripping ONLY a
         // matching outer prefix when an explicit provider is supplied.
         let (model_kind, model_id, model_effort) = model_raw
@@ -206,6 +206,29 @@ impl<'a> Selection<'a> {
             model_id,
             model_effort,
         }
+    }
+
+    /// Whether this choice from the config is about another provider than the one that `chosen`
+    /// led to.
+    #[cfg_attr(
+        not(feature = "provider-openai"),
+        expect(
+            unused_variables,
+            reason = "the raw provider name only matters for the OpenAI catalog"
+        )
+    )]
+    fn is_for_another_provider(&self, chosen: &Selection<'_>, chosen_kind: ProviderKind) -> bool {
+        // The catalog has keys of its own, although its models also run on the OpenAI module.
+        #[cfg(feature = "provider-openai")]
+        if chosen.provider_kind.is_some()
+            && self.provider_kind.is_some()
+            && self.explicit_catalog != chosen.explicit_catalog
+        {
+            return true;
+        }
+        self.provider_kind
+            .or(self.model_kind)
+            .is_some_and(|kind| kind != chosen_kind)
     }
 
     const fn is_present(&self) -> bool {
@@ -288,7 +311,15 @@ fn resolve_selection(
         ));
     }
 
-    // `M15`: Distinguish explicit `oms-catalog` selection (propagates errors) from
+    // The endpoint in the config is for the provider in the config. The key of another provider must
+    // not go there.
+    let cfg_endpoint = options.cfg_endpoint.filter(|_| {
+        !persisted
+            .as_ref()
+            .is_some_and(|config| config.is_for_another_provider(&selection, chosen_kind))
+    });
+
+    // Distinguish explicit `oms-catalog` selection (propagates errors) from
     // implicit auto-discovery (falls through cleanly on error).
     #[cfg(feature = "provider-openai")]
     if chosen_kind == ProviderKind::OpenAi
@@ -303,7 +334,7 @@ fn resolve_selection(
                     dir,
                     selection.model_raw,
                     options.cli_endpoint,
-                    options.cfg_endpoint,
+                    cfg_endpoint,
                     options
                         .explicit_effort
                         .as_deref()
@@ -342,7 +373,7 @@ fn resolve_selection(
         model,
         effort,
         options.cli_endpoint,
-        options.cfg_endpoint,
+        cfg_endpoint,
         source.as_str().to_owned(),
     ))
 }
@@ -353,27 +384,10 @@ fn resolve_selection(
 /// 3. `~/.oms/agent/` catalog when `provider-openai` is compiled and `models.yml` exists
 /// 4. First compiled AND env-configured provider (or local Ollama if compiled and no env keys exist)
 /// 5. Crisp error with [`modules::format_enable_hint`] when no provider is compiled or configured.
-pub fn resolve_active_provider_spec(
-    cfg: &OmsNextConfig,
-    cli_provider: Option<&str>,
-    cli_model: Option<&str>,
-    cli_endpoint: Option<&str>,
-    oms_agent_dir: Option<&Path>,
-) -> OmsResult<ResolvedProviderSpec> {
-    resolve_active_provider_spec_with_effort(
-        cfg,
-        cli_provider,
-        cli_model,
-        cli_endpoint,
-        None,
-        oms_agent_dir,
-    )
-}
-
-/// Variant of [`resolve_active_provider_spec`] honoring an explicit `thinking_effort_override`
-/// (`--thinking-effort`, `/model <effort>`, or `Shift+Tab`) across direct providers and
-/// `oms-catalog` entries (`H31`, `M14`, `M15`, `M16`).
-pub fn resolve_active_provider_spec_with_effort(
+///
+/// `thinking_effort_override` (`--effort`, `/model <effort>`, or `Shift+Tab`) applies to direct
+/// providers and to `oms-catalog` entries.
+pub(crate) fn resolve_active_provider_spec_with_effort(
     cfg: &OmsNextConfig,
     cli_provider: Option<&str>,
     cli_model: Option<&str>,
@@ -527,4 +541,47 @@ pub fn resolve_active_provider_spec_with_effort(
         "No configured provider credentials found for compiled provider(s):\n{}\nRun `oms-next init` or export one of the environment variables above.",
         compiled_hints.join("\n")
     ))
+}
+
+#[cfg(test)]
+#[cfg(feature = "provider-anthropic")]
+mod tests {
+    use super::*;
+
+    fn endpoint(cfg: &OmsNextConfig, provider: Option<&str>, model: Option<&str>) -> String {
+        resolve_active_provider_spec_with_effort(cfg, provider, model, None, None, None)
+            .unwrap()
+            .endpoint_url
+    }
+
+    #[test]
+    fn the_configured_endpoint_gets_only_requests_of_the_configured_provider() {
+        const PROXY: &str = "proxy.example";
+        let cfg = |provider: Option<&str>, model: Option<&str>| OmsNextConfig {
+            default_provider: provider.map(str::to_owned),
+            default_model: model.map(str::to_owned),
+            endpoint_override: Some(format!("https://{PROXY}")),
+            ..OmsNextConfig::default()
+        };
+
+        for other in [
+            cfg(Some("ollama"), None),
+            cfg(Some("oms-catalog"), None),
+            cfg(None, Some("xai/grok-4")),
+        ] {
+            for (provider, model) in [
+                (Some("anthropic"), None),
+                (None, Some("anthropic/claude-sonnet-4-6")),
+            ] {
+                let url = endpoint(&other, provider, model);
+                assert!(!url.contains(PROXY), "{url}");
+            }
+        }
+
+        let same = cfg(Some("claude"), None);
+        assert!(endpoint(&same, None, None).contains(PROXY));
+        assert!(endpoint(&same, Some("anthropic"), Some("other")).contains(PROXY));
+        // Nothing says which provider this endpoint is for.
+        assert!(endpoint(&cfg(None, None), Some("anthropic"), None).contains(PROXY));
+    }
 }

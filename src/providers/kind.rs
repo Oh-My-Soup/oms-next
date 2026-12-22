@@ -3,6 +3,7 @@
 use oms_kernel::NativeCorrelationPolicy;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "frontend-tui")]
 use super::ResolvedProviderSpec;
 
 /// Supported opt-in LLM provider modules in `oms-next`.
@@ -182,27 +183,10 @@ impl ProviderKind {
     }
 }
 
-/// Returns `true` if `kind` wires reasoning/thinking effort into its provider request config (`H31`).
-pub const fn provider_supports_thinking_effort(kind: ProviderKind) -> bool {
-    match kind {
-        ProviderKind::OpenAi
-        | ProviderKind::Anthropic
-        | ProviderKind::Google
-        | ProviderKind::Bedrock
-        | ProviderKind::Ollama
-        | ProviderKind::Azure
-        | ProviderKind::Vertex
-        | ProviderKind::OpenRouter
-        | ProviderKind::Xai => true,
-    }
-}
-
 /// Returns `true` if the resolved `spec` actually forwards reasoning/thinking effort on the wire
-/// (accounting for Bedrock models that support Anthropic thinking or OpenAI/Ergo reasoning) (`H31`).
-pub fn spec_supports_thinking_effort(spec: &ResolvedProviderSpec) -> bool {
-    if !provider_supports_thinking_effort(spec.kind) {
-        return false;
-    }
+/// (accounting for Bedrock models that support Anthropic thinking or OpenAI/Ergo reasoning).
+#[cfg(feature = "frontend-tui")]
+pub(crate) fn spec_supports_thinking_effort(spec: &ResolvedProviderSpec) -> bool {
     match spec.kind {
         ProviderKind::Bedrock => {
             #[cfg(feature = "provider-bedrock")]
@@ -226,7 +210,14 @@ pub fn spec_supports_thinking_effort(spec: &ResolvedProviderSpec) -> bool {
                     || lower.contains("gpt-oss")
             }
         }
-        _ => true,
+        ProviderKind::OpenAi
+        | ProviderKind::Anthropic
+        | ProviderKind::Google
+        | ProviderKind::Ollama
+        | ProviderKind::Azure
+        | ProviderKind::Vertex
+        | ProviderKind::OpenRouter
+        | ProviderKind::Xai => true,
     }
 }
 

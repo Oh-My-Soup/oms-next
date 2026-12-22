@@ -97,51 +97,18 @@ pub async fn run_bedrock_models_cmd(
             BedrockDiscoveryClient, resolve_aws_region,
         };
 
+        use crate::providers::{aws_credential_process_allowed, non_empty_env};
+
         let resolved_region = resolve_aws_region(region, profile);
-        let auth = if let Ok(bearer) = std::env::var("AWS_BEARER_TOKEN_BEDROCK") {
-            let trimmed = bearer.trim();
-            if trimmed.is_empty() {
-                let allow_proc = matches!(
-                    std::env::var("OMS_AWS_ALLOW_CREDENTIAL_PROCESS")
-                        .ok()
-                        .as_deref()
-                        .map(str::to_ascii_lowercase)
-                        .as_deref(),
-                    Some("1" | "true")
-                );
-                let chain = Arc::new(
-                    AwsCredentialChain::new_default(
-                        AwsCredentialChainOptions::default()
-                            .with_allow_credential_process(allow_proc),
-                    )
-                    .map_err(|error| {
-                        format!("failed initializing AWS credential chain: {error}")
-                    })?,
-                );
-                BedrockDiscoveryAuth::SigV4 {
-                    chain,
-                    profile: profile.map(ToOwned::to_owned),
-                }
-            } else {
-                BedrockDiscoveryAuth::BearerToken(trimmed.to_owned())
-            }
+        let auth = if let Some(bearer) = non_empty_env("AWS_BEARER_TOKEN_BEDROCK") {
+            BedrockDiscoveryAuth::BearerToken(bearer)
         } else {
-            let allow_proc = matches!(
-                std::env::var("OMS_AWS_ALLOW_CREDENTIAL_PROCESS")
-                    .ok()
-                    .as_deref()
-                    .map(str::to_ascii_lowercase)
-                    .as_deref(),
-                Some("1" | "true")
-            );
-            let chain = Arc::new(
-                AwsCredentialChain::new_default(
-                    AwsCredentialChainOptions::default().with_allow_credential_process(allow_proc),
-                )
-                .map_err(|error| format!("failed initializing AWS credential chain: {error}"))?,
-            );
+            let options = AwsCredentialChainOptions::default()
+                .with_allow_credential_process(aws_credential_process_allowed());
+            let chain = AwsCredentialChain::new_default(options)
+                .map_err(|error| format!("failed initializing AWS credential chain: {error}"))?;
             BedrockDiscoveryAuth::SigV4 {
-                chain,
+                chain: Arc::new(chain),
                 profile: profile.map(ToOwned::to_owned),
             }
         };

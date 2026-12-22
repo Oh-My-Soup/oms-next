@@ -19,11 +19,18 @@ pub struct ProviderStatus {
     pub env_hints: Vec<String>,
 }
 
-pub(super) fn non_empty_env(name: &str) -> Option<String> {
+pub(crate) fn non_empty_env(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+}
+
+/// Whether the user lets an AWS profile start the program in `credential_process`.
+#[cfg(feature = "provider-bedrock")]
+pub(crate) fn aws_credential_process_allowed() -> bool {
+    non_empty_env("OMS_AWS_ALLOW_CREDENTIAL_PROCESS")
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
 }
 
 pub(super) fn resolve_oms_agent_dir(explicit: Option<&Path>) -> Option<PathBuf> {
@@ -144,16 +151,9 @@ pub fn discover_provider_statuses(oms_agent_dir: Option<&Path>) -> Vec<ProviderS
                     } else {
                         #[cfg(feature = "provider-bedrock")]
                         {
-                            let allow_proc = matches!(
-                                non_empty_env("OMS_AWS_ALLOW_CREDENTIAL_PROCESS")
-                                    .as_deref()
-                                    .map(str::to_ascii_lowercase)
-                                    .as_deref(),
-                                Some("1" | "true")
-                            );
-                            let probe_opts =
-                                oms_provider_bedrock::AwsProfileProbeOptions::default()
-                                    .with_allow_credential_process(allow_proc);
+                            let probe_opts = oms_provider_bedrock::AwsProfileProbeOptions::default(
+                            )
+                            .with_allow_credential_process(aws_credential_process_allowed());
                             if oms_provider_bedrock::has_configured_aws_profile_with_options(
                                 None,
                                 probe_opts,
