@@ -15,6 +15,7 @@
 
 use std::{
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
@@ -370,12 +371,24 @@ impl OmsNextConfig {
     }
 
     /// Load a TOML config file, returning `Self::default()` if the file does not exist.
+    ///
+    /// Every other failure is an error: the file can hold `denied_tools` and `restricted_paths`,
+    /// which must not vanish because it cannot be read.
     pub fn load_from_path(path: &Path) -> OmsResult<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let raw = fs::read_to_string(path)
-            .map_err(|error| format!("failed reading config `{}`: {error}", path.display()))?;
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            // A link to a missing file is a config that is out of reach, not one that was never
+            // written.
+            Err(error) if error.kind() == ErrorKind::NotFound && !path.is_symlink() => {
+                return Ok(Self::default());
+            }
+            Err(error) => {
+                return Err(format!(
+                    "failed reading config `{}`: {error}",
+                    path.display()
+                ));
+            }
+        };
         toml::from_str(&raw)
             .map_err(|error| format!("failed parsing config `{}`: {error}", path.display()))
     }
@@ -443,6 +456,7 @@ pub fn default_data_dir() -> OmsResult<PathBuf> {
 /// - Launching bare `oms-next` directly in `$HOME` runs in `UserGlobal` scope with
 ///   `expose_workspace_root = false` so `$HOME` (containing grants & `~/.oms/agent/`) is never
 ///   exposed as an unrestricted filesystem root to tools.
+/// - A directory around `$HOME`, such as `/home`, is refused for the same reason.
 /// - Normal project directories get `ExecutionContextScope::Project` and `expose_workspace_root = true`.
 pub fn resolve_workspace_policy(
     workspace: &Path,
@@ -453,8 +467,7 @@ pub fn resolve_workspace_policy(
     let canonical_data = canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
     let data_inside_ws = canonical_data.starts_with(&canonical_ws);
 
-    let running_in_home =
-        home_dir().is_some_and(|home| canonicalize(&home).unwrap_or(home) == canonical_ws);
+    let home = home_dir().map(|home| canonicalize(&home).unwrap_or(home));
 
     if explicit_data_dir && data_inside_ws {
         return Err(format!(
@@ -463,7 +476,7 @@ pub fn resolve_workspace_policy(
             workspace.display()
         ));
     }
-    if running_in_home {
+    if home.as_ref() == Some(&canonical_ws) {
         return Ok((ExecutionContextScope::UserGlobal, false));
     }
     if data_inside_ws {
@@ -471,6 +484,13 @@ pub fn resolve_workspace_policy(
             "OMS data directory `{}` resides inside workspace `{}`; pass --data-dir outside the workspace or run `oms-next` inside a project directory",
             data_dir.display(),
             workspace.display()
+        ));
+    }
+    if let Some(home) = home.filter(|home| home.starts_with(&canonical_ws)) {
+        return Err(format!(
+            "workspace `{}` contains the home directory `{}`, so tools could read OMS credentials; choose a project directory",
+            workspace.display(),
+            home.display()
         ));
     }
     Ok((project_context_scope(&canonical_ws), true))
@@ -513,6 +533,27 @@ mod tests {
         assert!(linked_dir.is_symlink());
         let saved = OmsNextConfig::load_from_path(&real_dir.join("config.toml")).unwrap();
         assert_eq!(saved, config);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Windows reports a path below a file as missing, and creating a symlink there needs a
+    /// privilege.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_missing_config_means_the_defaults() {
+        let dir = temp_dir("unreadable");
+        let load = |path: &Path| OmsNextConfig::load_from_path(path);
+        assert_eq!(load(&dir.join("config.toml")), Ok(OmsNextConfig::default()));
+
+        let file = dir.join("file");
+        fs::write(&file, "").unwrap();
+        let error = load(&file.join("config.toml")).unwrap_err();
+        assert!(error.contains("failed reading config"), "{error}");
+
+        let link = dir.join("link.toml");
+        std::os::unix::fs::symlink(dir.join("not-mounted.toml"), &link).unwrap();
+        let error = load(&link).unwrap_err();
+        assert!(error.contains("failed reading config"), "{error}");
         fs::remove_dir_all(&dir).unwrap();
     }
 

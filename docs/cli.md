@@ -20,7 +20,7 @@ Run `oms-next <command> --help` for the full help of any command. With no comman
 
 On Linux and macOS, the config follows `XDG_CONFIG_HOME` and the data `XDG_DATA_HOME`. `~` is your home directory, on Windows the profile directory such as `C:\Users\you`.
 
-Commands that use the data directory accept `--data-dir <dir>`. That directory then also holds the grants. It must be outside the workspace. Without the variables that name the default directory (`HOME` and `XDG_DATA_HOME`, or `LOCALAPPDATA`), `--data-dir` is required. When the workspace is your home directory, file, shell, `lsp`, `dap` and `re-disasm` tools are disabled.
+Commands that use the data directory accept `--data-dir <dir>`. That directory then also holds the grants. It must be outside the workspace. Without the variables that name the default directory (`HOME` and `XDG_DATA_HOME`, or `LOCALAPPDATA`), `--data-dir` is required. When the workspace is your home directory, file, shell, `lsp`, `dap` and `re-disasm` tools are disabled. A workspace that contains your home directory, such as `/home`, is refused.
 
 ## Setup
 
