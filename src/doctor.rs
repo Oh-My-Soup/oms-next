@@ -36,7 +36,7 @@ use crate::{
 const TOTAL_VERUS_KERNELS: usize = 8;
 
 /// Total machine-checked Verus proofs across all 8 kernels.
-pub(crate) const TOTAL_VERUS_PROOFS: usize = 1_329;
+const TOTAL_VERUS_PROOFS: usize = 1_329;
 
 #[derive(Debug, Serialize)]
 struct VerusKernelStatus {
@@ -305,6 +305,34 @@ fn verus_kernel_statuses() -> VerusSummary {
         total_proofs: TOTAL_VERUS_PROOFS,
         kernels,
     }
+}
+
+/// The verified kernels on one line, for the terminal UI.
+#[cfg(feature = "frontend-tui")]
+pub(crate) fn verus_line() -> String {
+    let summary = verus_kernel_statuses();
+    format!(
+        "{} of {} Verus kernels are in this program, with {} proofs in total",
+        summary.linked_kernels, summary.total_kernels, summary.total_proofs
+    )
+}
+
+/// The sandbox of this system and what it enforces, for the terminal UI. The error says why there
+/// is none.
+#[cfg(feature = "frontend-tui")]
+pub(crate) fn sandbox_lines() -> Result<[String; 3], String> {
+    let report = ConfinementReport::probe();
+    let backend = report.backend.ok_or_else(|| {
+        report
+            .error
+            .clone()
+            .unwrap_or_else(|| "unsupported platform".to_owned())
+    })?;
+    Ok([
+        backend.to_string(),
+        report.guarantees_with(GuaranteeStatus::Enforced),
+        report.guarantees_with(GuaranteeStatus::NotAvailable),
+    ])
 }
 
 fn detect_oms_models_yml(cfg: &OmsNextConfig) -> Option<PathBuf> {

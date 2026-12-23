@@ -129,6 +129,12 @@ pub fn all_tool_infos() -> Vec<ToolPackInfo> {
     ]
 }
 
+/// Whether a list of tools can have this name in it.
+#[cfg(feature = "frontend-tui")]
+pub(crate) fn is_tool_pack(name: &str) -> bool {
+    normalize_tool_pack_name(name).is_some()
+}
+
 fn normalize_tool_pack_name(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "files" | "tool-files" | "oms/tool-files" => Some("files"),

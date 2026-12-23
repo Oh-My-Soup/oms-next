@@ -2,6 +2,8 @@
 
 Run `oms-next <command> --help` for the full help of any command. With no command, `oms-next` opens the [terminal UI](tui.md), or prints a short summary if the `tui` module is not compiled in.
 
+The options of `tui` also work without a command, for example `oms-next -c` or `oms-next --model gpt-5`. In front of any other command they are an error, because that command would not get them.
+
 ## Global options
 
 | Option | Description |
@@ -78,7 +80,7 @@ shell_sandbox = "workspace"
 
 `run` and `acp` cannot ask, so they refuse a restricted path. With `approval_mode = "yolo"` in the config they print a note, because tools then run without a question. `--auto-approve` answers yes, also for restricted paths. Paths inside a shell command are not checked: to keep shell commands away from a restricted path, deny `shell`.
 
-Everything in this documentation about `--yolo` also holds for `approval_mode = "yolo"`.
+Everything in this documentation about `--yolo` also holds for `approval_mode = "yolo"`. The terminal UI shows every mode but `default` in its status bar, and [`/settings`](tui.md#settings) changes it.
 
 If the system cannot sandbox shell commands, they are refused and the error says so. This is always so on Windows. A command then runs only if it asks to run without the sandbox and you approve that, or with `shell_sandbox = "off"`. `oms-next doctor` shows the active rules.
 
@@ -131,6 +133,8 @@ On Windows all servers and adapters need `confined = false`, because the sandbox
 ## Agent
 
 ```bash
+oms-next -c
+oms-next -r
 oms-next tui --provider anthropic --effort high
 oms-next tui --offline --theme amethyst --shape claude
 oms-next run "Explain this repo" --tools safe --effort medium
@@ -153,6 +157,8 @@ oms-next acp --workspace . --tools standard
 | `--memory <backend>` | all | `mnemopi`, `local` or `off` |
 | `--auto-approve` | all | Approve every tool request that would prompt |
 | `--oms-agent-dir <dir>` | all | Use this model catalog instead of `~/.oms/agent` |
+| `-c`, `--continue` | `tui`, `run` | Go on with the session that was used last, if possible one of this workspace. If none was saved, start a new one |
+| `-r`, `--resume [n]` | `tui` | Go on with session `n`, which must exist. Without a number, choose from a list |
 | `--session-id <n>` | `tui`, `run` | Resume this session, or create it |
 | `--effort <level>` | `tui`, `run` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` |
 | `--endpoint <url>` | `tui`, `run` | Provider endpoint |
@@ -162,6 +168,8 @@ oms-next acp --workspace . --tools standard
 | `--yolo` | `tui`, `run` | Skip approval prompts, except for [restricted paths](#tool-rules). Wins over `approval_mode` in the config |
 | `--theme <name>`, `--shape <name>` | `tui` | [Appearance](tui.md#themes) for this session |
 | `--offline` | `tui` | Start without a provider |
+
+Only one of `-c`, `-r` and `--session-id` can be used. A resumed session that was last used in another workspace belongs to the current one from then on.
 
 `standard` is files, board and shell. `safe` allows only file reads, so the board tools are loaded but refused. `full` is every tool. Only tools that are compiled in are loaded.
 

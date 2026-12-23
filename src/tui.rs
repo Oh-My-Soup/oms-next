@@ -1,28 +1,40 @@
-//! 1:1 `oh-my-soup` interactive graphical TUI frontend for `oms-next`
-//! (`#[cfg(feature = "frontend-tui")]`).
+//! The terminal UI of `oms-next`, on top of `oms-frontend-tui`.
 //!
-//! Launches cleanly in both full-featured builds and ultra-lean core-only builds
-//! (default = `["frontend-tui"]`), supporting live provider/model/mode/goal hot-swapping,
-//! R16 physically separated trusted approvals, canonical `AssistantReasoningDelta` streaming,
-//! single-channel FIFO worker dispatch, Verus-verified `/compact`, read-only `/btw`,
-//! scoped `/memory`, real `/beads` & `/board` inspection, safe `--config`-aware UI preference
-//! persistence, and graceful observer + confined tool teardown.
+//! The interface runs in the terminal. A worker task owns the runtime and does what the user asks
+//! for, one request after the other: prompts, slash commands and changes of settings. Approval
+//! requests take another way, straight from the runtime to the keyboard of the user (R16).
 
 #![forbid(unsafe_code)]
 
+mod clipboard;
 mod commands;
+mod export;
+mod history;
 mod live_stack;
 mod model_commands;
-mod notices;
 mod prompt;
 mod reports;
+mod security;
+mod session_commands;
+mod session_list;
+mod settings;
 mod stack_switch;
+mod startup;
+#[cfg(test)]
+#[cfg(feature = "provider-ollama")]
+mod test_worker;
+#[cfg(test)]
+#[cfg(feature = "provider-ollama")]
+mod tests;
+mod ui;
+mod usage;
+mod worker;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use oms_contracts::{BranchId, EngineEvent, LeaseEpoch, RunId, SessionId};
+use oms_contracts::{BranchId, RunId, SessionHeader, SessionId};
 use oms_frontend_tui::{
-    ComposerShapeId, InteractiveRuntimeUpdate, InteractiveTuiSession, NoticeLevel, OmsTheme,
+    ComposerShapeId, InteractiveRuntimeUpdate, InteractiveTuiSession, OmsTheme, SettingsSnapshot,
     ThinkingEffort, TrustedTuiApprovalChannel, UiChromeConfig, WorkerRequest,
 };
 use oms_platform_user::home_dir;
@@ -31,248 +43,317 @@ use oms_sdk::TrustedApprovalChannel;
 use tokio::sync::{mpsc, watch};
 
 use self::{
-    commands::handle_runtime_command,
-    live_stack::{LiveStackHandle, launch_live_stack, teardown_live_stack},
-    notices::collapse_single_line,
-    prompt::handle_user_prompt,
+    clipboard::run_clipboard,
+    live_stack::LiveStackHandle,
+    session_commands::{announce_session, send_session_list},
+    settings::send_settings,
+    stack_switch::SessionTarget,
+    startup::{Opening, open_first_session, open_without_runtime},
+    ui::Ui,
+    usage::SessionUsage,
+    worker::run_worker,
 };
 use crate::{
-    config::{OmsNextConfig, OmsResult, detect_git_status},
-    modules::{all_module_entries, compiled_module_features},
+    config::{
+        ApprovalModeChoice, ExecutionModeChoice, OmsNextConfig, OmsResult, detect_git_status,
+    },
     ops::print_notices,
-    runtime_stack::{RuntimeLaunchOptions, SESSION_SAVE_LIMIT},
+    runtime_stack::{RuntimeLaunchOptions, SESSION_SAVE_LIMIT, scrub_with_redactor},
+    session_resume::{
+        FROM_ELSEWHERE, NOTHING_SAVED, SessionOrigin, SessionRequest, choose_session,
+        open_session_store,
+    },
     termination::{CANCELLED_TURN_LIMIT, interrupted},
 };
 
 const LEAN_CORE_MODEL_LABEL: &str = "lean core (run /provider or oms-next init)";
 const OFFLINE_MODEL_LABEL: &str = "offline";
-const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 131_072;
+/// While the user chooses a session, no runtime was started.
+const NO_SESSION_LABEL: &str = "no session yet";
+const OFFLINE_REASON: &str = "Started with `--offline`, so no model answers. Commands that only show or change something work. `/provider <name>` starts a model.";
 
-struct TuiWorkerState {
-    cfg: OmsNextConfig,
-    config_path: Option<PathBuf>,
+/// How long an approval request waits for the user.
+const APPROVAL_LIMIT: Duration = Duration::from_secs(300);
+/// Updates of the runtime that can wait for the next frame.
+const UPDATE_QUEUE: usize = 1024;
+/// Requests of the user that can wait while a turn runs.
+const REQUEST_QUEUE: usize = 32;
+
+/// The session that the terminal UI starts with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FirstSession {
+    Open(SessionRequest),
+    /// The user chooses from the list of saved sessions.
+    Choose,
+}
+
+/// What the terminal UI is started with.
+#[derive(Debug, Clone)]
+pub struct TuiLaunch {
+    pub opts: RuntimeLaunchOptions,
+    pub session: FirstSession,
+    /// Start without a model.
+    pub offline: bool,
+    pub theme: Option<String>,
+    pub shape: Option<String>,
+}
+
+/// The options of the command line, without those that the user has replaced by a saved setting.
+#[derive(Debug, Clone)]
+struct LaunchFlags {
     opts: RuntimeLaunchOptions,
+    theme: Option<String>,
+    shape: Option<String>,
+}
+
+impl LaunchFlags {
+    /// Put the look into `cfg` that the interface has: from the command line, or else from the
+    /// config. An unknown one gives the default.
+    fn apply_look(&self, cfg: &mut OmsNextConfig) {
+        cfg.theme = self
+            .theme
+            .as_deref()
+            .and_then(OmsTheme::builtin)
+            .or_else(|| OmsTheme::builtin(&cfg.theme))
+            .map_or_else(|| "dark".to_owned(), |theme| theme.name);
+        self.shape
+            .as_deref()
+            .and_then(ComposerShapeId::parse)
+            .or_else(|| ComposerShapeId::parse(&cfg.composer_shape))
+            .unwrap_or(ComposerShapeId::Band)
+            .as_str()
+            .clone_into(&mut cfg.composer_shape);
+    }
+}
+
+/// What the worker works with.
+struct TuiWorkerState {
+    /// The config in effect.
+    cfg: OmsNextConfig,
+    /// The path from `--config`.
+    config_path: Option<PathBuf>,
+    /// The options in effect. They win over the config, and name the open session.
+    opts: RuntimeLaunchOptions,
+    launch: LaunchFlags,
     approval_impl: Arc<dyn TrustedApprovalChannel>,
-    update_tx: mpsc::Sender<InteractiveRuntimeUpdate>,
+    ui: Ui,
     /// The run that the user cancels with `Esc`.
     turn_cancel_rx: watch::Receiver<Option<RunId>>,
     active: Option<LiveStackHandle>,
     current_effort: ThinkingEffort,
     offline: bool,
+    /// Why no model runs. `None` also before the first one was started.
     offline_reason: Option<String>,
+    usage: SessionUsage,
+    /// Notices of the last start, which the user has seen.
+    seen_notices: Vec<String>,
+    /// The number of the last change of a setting that was dealt with.
+    applied_change: u64,
+    /// Why it did not work.
+    setting_problem: Option<String>,
+    sent_settings: Option<SettingsSnapshot>,
 }
 
-/// Launch the interactive 60 FPS `oh-my-soup` graphical TUI for `oms-next`.
-///
-/// Boots directly into the graphical TUI even in lean core-only builds where no provider
-/// is compiled or configured yet, guiding the operator via inline `SETUP` notices and
-/// live slash commands (`/provider`, `/model`, `/mode`, `/goal`, `/compact`, `/btw`,
-/// `/tools`, `/memory`, `/beads`, `/board`, `/doctor`, `/theme`, `/shape`, `/quit`).
-#[expect(
-    clippy::let_underscore_must_use,
-    reason = "startup notices and the shutdown signal are best-effort; a closed receiver means there is nobody left to tell"
-)]
-pub async fn run_interactive_tui(
-    cfg: OmsNextConfig,
-    config_path: Option<PathBuf>,
-    opts: RuntimeLaunchOptions,
-    offline: bool,
-    theme_override: Option<String>,
-    shape_override: Option<String>,
-) -> OmsResult<()> {
-    let resolved_theme = theme_override
-        .as_deref()
-        .and_then(OmsTheme::builtin)
-        .or_else(|| OmsTheme::builtin(&cfg.theme))
-        .map_or_else(|| "dark".to_owned(), |theme| theme.name);
+impl TuiWorkerState {
+    /// The session and the branch that are open. Without a runtime there can be none.
+    fn open_session(&self) -> Option<(SessionId, BranchId)> {
+        if let Some(live) = &self.active {
+            return Some((live.stack.session_id, live.stack.branch_id));
+        }
+        if !self.opts.require_existing_session {
+            return None;
+        }
+        Some((
+            SessionId::new(self.opts.session_id?),
+            BranchId::new(self.opts.branch_id?),
+        ))
+    }
 
-    let resolved_shape = shape_override
-        .as_deref()
-        .and_then(ComposerShapeId::parse)
-        .or_else(|| ComposerShapeId::parse(&cfg.composer_shape))
-        .unwrap_or(ComposerShapeId::Band);
+    /// Whether `session` is open here, and no other program has opened it since. One that was
+    /// taken over must be resumed before it can go on.
+    fn is_open(&self, session: &SessionHeader) -> bool {
+        let is_same = self
+            .open_session()
+            .is_some_and(|(session_id, _)| session_id == session.session_id);
+        is_same
+            && self.active.as_ref().is_none_or(|live| {
+                live.stack.coordinator.writer_lease_epoch() == session.lease_epoch
+            })
+    }
+
+    /// The number and the title of the open session.
+    fn session_name(&self) -> String {
+        let Some((session_id, _)) = self.open_session() else {
+            return "none".to_owned();
+        };
+        let title = match &self.active {
+            Some(live) => live.stack.coordinator.store().get_title(session_id).ok(),
+            None => open_session_store(&self.opts.data_dir)
+                .ok()
+                .flatten()
+                .and_then(|store| store.get_title(session_id).ok()),
+        };
+        match title.flatten() {
+            Some(title) => format!("#{} “{}”", session_id.as_u64(), self.redact(&title)),
+            None => format!("#{}", session_id.as_u64()),
+        }
+    }
+
+    fn mode(&self) -> ExecutionModeChoice {
+        self.active.as_ref().map_or_else(
+            || self.opts.mode_override.unwrap_or(self.cfg.mode),
+            |live| live.stack.mode,
+        )
+    }
+
+    /// The effort that the options or the config ask for.
+    fn configured_effort(&self) -> ThinkingEffort {
+        self.opts
+            .thinking_effort_override
+            .as_deref()
+            .and_then(ThinkingEffort::parse)
+            .or_else(|| ThinkingEffort::parse(&self.cfg.thinking_effort))
+            .unwrap_or(ThinkingEffort::High)
+    }
+
+    /// The approval mode and what it means.
+    fn approval_text(&self) -> String {
+        let mode = self.opts.approval_mode(&self.cfg);
+        let meaning = match mode {
+            ApprovalModeChoice::Default => {
+                "asks before a tool writes, runs a program or uses the network"
+            }
+            ApprovalModeChoice::PromptAll => "asks before every tool",
+            ApprovalModeChoice::Yolo => "never asks, except for restricted paths",
+        };
+        let answered = if self.opts.auto_approve {
+            ", and `--auto-approve` answers every question"
+        } else {
+            ""
+        };
+        format!("{}: {meaning}{answered}", mode.as_str())
+    }
+
+    /// What the interface shows in place of a model while none runs.
+    fn idle_label(&self) -> &'static str {
+        if self.offline {
+            OFFLINE_MODEL_LABEL
+        } else {
+            LEAN_CORE_MODEL_LABEL
+        }
+    }
+
+    /// `text` without the secrets of the running provider.
+    fn redact(&self, text: &str) -> String {
+        match &self.active {
+            Some(live) => scrub_with_redactor(&live.stack.redactor, text),
+            None => text.to_owned(),
+        }
+    }
+
+    /// Show and note how many tokens the context has now.
+    async fn set_context_tokens(&mut self, tokens: u64) {
+        self.usage.set_context_tokens(tokens);
+        self.ui
+            .send(InteractiveRuntimeUpdate::Telemetry {
+                tok_per_sec: None,
+                context_used_tokens: Some(tokens),
+            })
+            .await;
+    }
+}
+
+/// Run the terminal UI until the user leaves it.
+///
+/// It also starts without a provider, and then tells how to get one.
+pub async fn run_interactive_tui(
+    mut cfg: OmsNextConfig,
+    config_path: Option<PathBuf>,
+    launch: TuiLaunch,
+) -> OmsResult<()> {
+    let TuiLaunch {
+        mut opts,
+        session,
+        offline,
+        theme,
+        shape,
+    } = launch;
+    let flags = LaunchFlags {
+        opts: opts.clone(),
+        theme,
+        shape,
+    };
+    flags.apply_look(&mut cfg);
+    // This fails before the terminal changes.
+    let origin = match session {
+        FirstSession::Open(request) => Some(choose_session(request, &mut opts)?),
+        FirstSession::Choose => None,
+    };
 
     let (approval_channel, approval_driver, _untrusted_ui_handle) =
-        TrustedTuiApprovalChannel::new_isolated(32, Duration::from_secs(300));
+        TrustedTuiApprovalChannel::new_isolated(32, APPROVAL_LIMIT);
     let approval_impl: Arc<dyn TrustedApprovalChannel> = if opts.auto_approve {
         Arc::new(AutoApproveTrustedChannel)
     } else {
         Arc::new(approval_channel)
     };
-
-    let (update_tx, update_rx) = mpsc::channel::<InteractiveRuntimeUpdate>(1024);
-    // Single FIFO `WorkerRequest` channel preserving exact submission order
-    // between user prompts and slash commands without ever blocking the UI event loop.
-    let (req_tx, mut req_rx) = mpsc::channel::<WorkerRequest>(32);
+    let (update_tx, update_rx) = mpsc::channel(UPDATE_QUEUE);
+    // One queue keeps prompts, commands and settings in the order in which the user sent them.
+    let (request_tx, request_rx) = mpsc::channel::<WorkerRequest>(REQUEST_QUEUE);
     let (unused_prompt_tx, _unused_prompt_rx) = mpsc::channel::<String>(1);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     // The worker is busy while a turn runs, so a request to cancel it has its own channel.
     let (turn_cancel_tx, turn_cancel_rx) = watch::channel(None);
+    let (clipboard_tx, clipboard_rx) = mpsc::channel::<String>(1);
 
-    let (git_branch, git_dirty) = detect_git_status(&opts.workspace).await;
-    let home_dir = home_dir().and_then(|dir| dir.into_os_string().into_string().ok());
-
-    let mut initial_active: Option<LiveStackHandle> = None;
-    let mut initial_offline_reason: Option<String> = None;
-
-    let initial_effort_fallback = opts
-        .thinking_effort_override
-        .as_deref()
-        .and_then(ThinkingEffort::parse)
-        .or_else(|| ThinkingEffort::parse(&cfg.thinking_effort))
-        .unwrap_or(ThinkingEffort::High);
-
-    let (model_label, thinking_effort, context_window_tokens, initial_status_label) = if offline {
-        let reason = "Running in --offline mode. Local UI & inspection slash commands (/theme, /shape, /provider, /doctor, /memory, /beads, /board) are active; run /provider <name> or restart without --offline to chat.".to_owned();
-        initial_offline_reason = Some(reason.clone());
-        let _ = update_tx.try_send(InteractiveRuntimeUpdate::Engine(
-            EngineEvent::SessionReady {
-                session_id: SessionId::initial(),
-                branch_id: BranchId::initial(),
-                lease_epoch: LeaseEpoch::initial(),
-            },
-        ));
-        let _ = update_tx.try_send(InteractiveRuntimeUpdate::ChromeUpdate {
-            model_label: None,
-            thinking_effort: None,
-            context_window_tokens: None,
-            status_label: Some(OFFLINE_MODEL_LABEL.to_owned()),
-        });
-        let _ = update_tx.try_send(InteractiveRuntimeUpdate::Notice {
-            level: NoticeLevel::Warning,
-            code: "OFFLINE".to_owned(),
-            message: reason,
-        });
-        (
-            OFFLINE_MODEL_LABEL.to_owned(),
-            initial_effort_fallback,
-            DEFAULT_CONTEXT_WINDOW_TOKENS,
-            OFFLINE_MODEL_LABEL.to_owned(),
-        )
-    } else {
-        match launch_live_stack(&cfg, &opts, Arc::clone(&approval_impl), update_tx.clone()).await {
-            Ok(live) => {
-                let model = live.stack.provider_spec.display_name.clone();
-                let effort = ThinkingEffort::parse(&live.stack.provider_spec.thinking_effort)
-                    .unwrap_or(initial_effort_fallback);
-                let ctx_win = live.stack.provider_spec.context_window_tokens.max(1);
-                let status = format!("Ready ({})", live.stack.mode.as_str());
-
-                if !live.stack.skipped_notices.is_empty() {
-                    let _ = update_tx.try_send(InteractiveRuntimeUpdate::Notice {
-                        level: NoticeLevel::Warning,
-                        code: "STARTUP".to_owned(),
-                        message: collapse_single_line(&live.stack.skipped_notices.join(" · ")),
-                    });
-                }
-                initial_active = Some(live);
-                (model, effort, ctx_win, status)
-            }
-            Err(reason) => {
-                initial_offline_reason = Some(reason.clone());
-                let compiled = compiled_module_features();
-                let compiled_list = if compiled.is_empty() {
-                    "core-only".to_owned()
-                } else {
-                    compiled.join(", ")
-                };
-                let setup_msg = format!(
-                    "{} | Compiled ({}/{}): {} | Next: run `oms-next init`, or `oms-next module enable provider-anthropic && oms-next module apply`, or `/provider`.",
-                    collapse_single_line(&reason),
-                    compiled.len(),
-                    all_module_entries().len(),
-                    compiled_list
-                );
-
-                let _ = update_tx.try_send(InteractiveRuntimeUpdate::Engine(
-                    EngineEvent::SessionReady {
-                        session_id: SessionId::initial(),
-                        branch_id: BranchId::initial(),
-                        lease_epoch: LeaseEpoch::initial(),
-                    },
-                ));
-                let _ = update_tx.try_send(InteractiveRuntimeUpdate::ChromeUpdate {
-                    model_label: None,
-                    thinking_effort: None,
-                    context_window_tokens: None,
-                    status_label: Some(LEAN_CORE_MODEL_LABEL.to_owned()),
-                });
-                let _ = update_tx.try_send(InteractiveRuntimeUpdate::Notice {
-                    level: NoticeLevel::Warning,
-                    code: "SETUP".to_owned(),
-                    message: setup_msg,
-                });
-
-                (
-                    LEAN_CORE_MODEL_LABEL.to_owned(),
-                    initial_effort_fallback,
-                    DEFAULT_CONTEXT_WINDOW_TOKENS,
-                    LEAN_CORE_MODEL_LABEL.to_owned(),
-                )
-            }
-        }
-    };
-
-    let chrome = UiChromeConfig {
-        version: env!("CARGO_PKG_VERSION").to_owned(),
-        model_label,
-        thinking_effort,
-        cwd_display: opts.workspace.to_string_lossy().into_owned(),
-        home_dir,
-        git_branch,
-        git_dirty,
-        context_window_tokens,
-        composer_shape: resolved_shape,
-        theme_name: resolved_theme,
-        ..UiChromeConfig::default()
-    };
-
-    let mut worker_state = TuiWorkerState {
+    let ui = Ui::new(update_tx);
+    let mut state = TuiWorkerState {
         cfg,
         config_path,
         opts,
+        launch: flags,
         approval_impl,
-        update_tx,
+        ui: ui.clone(),
         turn_cancel_rx,
-        active: initial_active,
-        current_effort: thinking_effort,
+        active: None,
+        current_effort: ThinkingEffort::High,
         offline,
-        offline_reason: initial_offline_reason,
+        offline_reason: offline.then(|| OFFLINE_REASON.to_owned()),
+        usage: SessionUsage::default(),
+        seen_notices: Vec::new(),
+        applied_change: 0,
+        setting_problem: None,
+        sent_settings: None,
     };
+    state.current_effort = state.configured_effort();
+    let (git_branch, git_dirty) = detect_git_status(&state.opts.workspace).await;
+    let chrome = UiChromeConfig {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        model_label: NO_SESSION_LABEL.to_owned(),
+        thinking_effort: state.current_effort,
+        cwd_display: state.opts.workspace.to_string_lossy().into_owned(),
+        home_dir: home_dir().and_then(|dir| dir.into_os_string().into_string().ok()),
+        git_branch,
+        git_dirty,
+        composer_shape: ComposerShapeId::parse(&state.cfg.composer_shape)
+            .unwrap_or(ComposerShapeId::Band),
+        theme_name: state.cfg.theme.clone(),
+        ..UiChromeConfig::default()
+    };
+    // The interface shows what this sends in its first frame.
+    let must_choose = !start(&mut state, origin, &mut shutdown_rx).await;
+    send_settings(&mut state).await;
 
-    let worker_handle = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                () = wait_for_shutdown(&mut shutdown_rx) => {
-                    break;
-                }
-                maybe_req = req_rx.recv() => {
-                    match maybe_req {
-                        Some(WorkerRequest::Prompt(prompt)) => {
-                            if handle_user_prompt(&mut worker_state, prompt, &mut shutdown_rx).await {
-                                break;
-                            }
-                        }
-                        Some(WorkerRequest::Command(cmd)) => {
-                            if Box::pin(handle_runtime_command(&mut worker_state, &cmd, &mut shutdown_rx)).await {
-                                break;
-                            }
-                        }
-                        None => break,
-                    }
-                }
-            }
-        }
-
-        teardown_live_stack(worker_state.active.take()).await
-    });
-
+    let worker_handle = tokio::spawn(run_worker(state, request_rx, shutdown_rx));
+    let clipboard_handle = tokio::spawn(run_clipboard(clipboard_rx, ui));
     let mut tui_session =
         InteractiveTuiSession::new(chrome, approval_driver, update_rx, unused_prompt_tx)
-            .with_worker_request_tx(req_tx)
-            .with_turn_cancel_tx(turn_cancel_tx);
-    tui_session.state.dock.status_label = initial_status_label;
+            .with_worker_request_tx(request_tx)
+            .with_turn_cancel_tx(turn_cancel_tx)
+            .with_clipboard_tx(clipboard_tx);
+    if must_choose {
+        tui_session = tui_session.with_session_picker();
+    }
 
     // Dropping `run_terminal` restores the terminal. Ctrl-C is a key press here, so SIGINT only
     // comes from another process.
@@ -284,10 +365,10 @@ pub async fn run_interactive_tui(
         }
     };
 
-    // Closing `tui_session` drops `req_tx` and signals `shutdown_tx` so any in-flight
-    // turn cancels cooperatively and runs graceful observer + confined tool teardown.
+    // The worker cancels a running turn and closes the runtime.
     drop(tui_session);
-    let _ = shutdown_tx.send(true);
+    shutdown_tx.send_replace(true);
+    clipboard_handle.abort();
     let abort_handle = worker_handle.abort_handle();
     match tokio::time::timeout(CANCELLED_TURN_LIMIT + SESSION_SAVE_LIMIT, worker_handle).await {
         Ok(Ok(notice)) => print_notices(notice.as_slice()),
@@ -296,6 +377,57 @@ pub async fn run_interactive_tui(
     }
 
     run_res
+}
+
+/// Open the first session. `origin` says which one `state.opts` name. Returns `false` if the user
+/// has to choose one.
+async fn start(
+    state: &mut TuiWorkerState,
+    origin: Option<SessionOrigin>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    let origin = match origin {
+        Some(origin) => origin,
+        None => match send_session_list(state).await {
+            Some(0) => SessionOrigin::NothingSaved,
+            Some(_) => return false,
+            None => SessionOrigin::New,
+        },
+    };
+    let target = match (origin, state.opts.session_id, state.opts.branch_id) {
+        (SessionOrigin::Resumed { .. }, Some(session_id), Some(branch_id)) => {
+            SessionTarget::Existing {
+                session_id: SessionId::new(session_id),
+                branch_id: BranchId::new(branch_id),
+            }
+        }
+        _ => SessionTarget::Keep,
+    };
+    let opening = if state.offline {
+        open_without_runtime(state, target).await;
+        state.ui.info("OFFLINE", OFFLINE_REASON).await;
+        Opening::HistoryOnly
+    } else {
+        open_first_session(state, target, shutdown_rx).await
+    };
+    if target != SessionTarget::Keep {
+        announce_session(state, opening).await;
+    }
+    match origin {
+        SessionOrigin::New
+        | SessionOrigin::Resumed {
+            is_from_elsewhere: false,
+        } => {}
+        SessionOrigin::NothingSaved => {
+            state.ui.info("RESUME", NOTHING_SAVED).await;
+        }
+        SessionOrigin::Resumed {
+            is_from_elsewhere: true,
+        } => {
+            state.ui.warning("RESUME", FROM_ELSEWHERE).await;
+        }
+    }
+    true
 }
 
 async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {

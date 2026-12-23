@@ -1693,6 +1693,7 @@ dependencies = [
  "oms-middleware-core",
  "oms-model-catalog",
  "oms-observer-observational",
+ "oms-platform-fs-safe",
  "oms-platform-user",
  "oms-provider-anthropic",
  "oms-provider-azure",

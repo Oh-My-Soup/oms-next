@@ -782,3 +782,107 @@ fn esc_cancels_the_running_turn_in_the_terminal_ui() {
     assert!(ui.finish().0.success());
     drop(connection);
 }
+
+/// The mode `yolo` still asks for a restricted path, and the prompt takes the keys away from the
+/// settings that are open (R16).
+#[cfg(all(
+    unix,
+    feature = "provider-openai",
+    feature = "frontend-tui",
+    feature = "tool-files"
+))]
+#[test]
+fn an_approval_comes_before_the_open_settings_also_with_yolo() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let (asked_tx, asked_rx) = mpsc::channel();
+    let (answer_tx, answer_rx) = mpsc::channel::<String>();
+    // The model answers when the test says so.
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let request = read_request(&stream);
+            if asked_tx.send(request).is_err() {
+                return;
+            }
+            let Ok(body) = answer_rx.recv() else {
+                return;
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {EVENT_STREAM}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let asked = || {
+        asked_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the request arrives")
+    };
+
+    let home = Home::new("approval_mode = \"yolo\"\nrestricted_paths = [\"private\"]\n");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_oms-next"));
+    user_dirs::set_home(&mut command, &home.0)
+        .env("OPENAI_API_KEY", "sk-test-r16-0123456789")
+        .arg("--config")
+        .arg(home.0.join("config.toml"))
+        .arg("--workspace")
+        .arg(home.0.join("workspace"))
+        .args(["--provider", "openai", "--model", "mock-model"])
+        .args(["--endpoint", &endpoint, "--tools", "files"])
+        .args(["--memory", "off", "--observer", "off"]);
+    let mut ui = terminal::TerminalProgram::start(command);
+    ui.wait_for("the mode is shown", |output| {
+        terminal::contains(output, "YOLO")
+    });
+    ui.send(b"Read the note\r");
+    asked();
+    ui.send(b"/settings\r");
+    ui.wait_for("the settings are open", |output| {
+        terminal::contains(output, "Filter:")
+    });
+
+    let mut bodies = openai_bodies().into_iter();
+    answer_tx.send(bodies.next().unwrap()).unwrap();
+    ui.wait_for("the approval is shown", |output| {
+        terminal::contains(output, "private/note.txt")
+    });
+    // The keys of the settings. The first one that counts for the prompt is `y`, half a second
+    // after the others.
+    ui.send(b"\x1b[C\x1b[C");
+    thread::sleep(Duration::from_millis(1_000));
+    ui.send(b"y");
+    let second = asked();
+    assert!(second.contains(NOTE_TEXT), "{second}");
+    answer_tx.send(bodies.next().unwrap()).unwrap();
+    ui.send(b"\x03");
+    assert!(ui.finish().0.success());
+    // None of the keys went through to the settings behind the prompt.
+    let config = fs::read_to_string(home.0.join("config.toml")).unwrap();
+    assert!(config.starts_with("approval_mode = \"yolo\"\n"), "{config}");
+}
+
+fn read_request(stream: &TcpStream) -> String {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut content_length = 0;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap();
+            }
+        }
+    }
+    let mut request = vec![0; content_length];
+    reader.read_exact(&mut request).unwrap();
+    String::from_utf8(request).unwrap()
+}

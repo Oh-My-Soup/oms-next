@@ -1,109 +1,89 @@
 //! Slash commands that only report: tools, memory, Beads, Board, health and status.
 
 use oms_contracts::ExecutionContextScope;
-use oms_frontend_tui::NoticeLevel;
 use serde_json::Value;
 
 use super::{
-    LEAN_CORE_MODEL_LABEL, OFFLINE_MODEL_LABEL, TuiWorkerState,
-    commands::active_mode,
-    notices::{collapse_single_line, send_multiline_notice, send_notice},
+    TuiWorkerState,
+    model_commands::model_name,
+    ui::{excerpt, grouped, single_line},
 };
 use crate::{
-    config::resolve_workspace_policy,
-    doctor::TOTAL_VERUS_PROOFS,
+    config::{MemoryBackendChoice, resolve_workspace_policy},
+    doctor::verus_line,
     inspection::{
         BeadsSummaryReport, BoardSummaryReport, MemoryInspectionReport, inspect_beads_summary,
         inspect_board_summary, query_memory_status_and_recall,
     },
     modules::{ModuleSlot, all_module_entries, compiled_module_features},
-    providers::discover_provider_statuses,
+    providers::{ProviderKind, discover_provider_statuses},
     runtime_stack::ActiveRuntimeStack,
 };
 
-pub(super) async fn handle_tools_command(state: &TuiWorkerState) {
-    let active_tools = match &state.active {
-        Some(live) => {
-            if live.stack.active_tool_ids.is_empty() {
-                "Active tools (0): none".to_owned()
-            } else {
-                format!(
-                    "Active tools ({}): {}",
-                    live.stack.active_tool_ids.len(),
-                    live.stack.active_tool_ids.join(", ")
-                )
-            }
-        }
-        None => "Active tools: none (no live runtime stack)".to_owned(),
-    };
-    send_notice(
-        &state.update_tx,
-        NoticeLevel::Warning,
-        "TOOLS",
-        &active_tools,
-    )
-    .await;
+/// Most entries that a memory search or the list of ready tasks shows.
+const MAX_ENTRIES: usize = 5;
+/// Longest part of a memory entry that is shown, in characters.
+const ENTRY_CHARS: usize = 120;
 
-    let tool_entries: Vec<_> = all_module_entries()
+pub(super) async fn handle_tools_command(state: &TuiWorkerState) {
+    let mut lines = Vec::new();
+    match &state.active {
+        Some(live) if live.stack.active_tool_ids.is_empty() => {
+            lines.push("The agent has no tools.".to_owned());
+        }
+        Some(live) => lines.push(format!(
+            "The agent has {} tools: {}",
+            live.stack.active_tool_ids.len(),
+            live.stack.active_tool_ids.join(", ")
+        )),
+        None => lines.push("No model is running, so no tools are in use.".to_owned()),
+    }
+
+    let packs: Vec<_> = all_module_entries()
         .into_iter()
         .filter(|entry| entry.slot == ModuleSlot::Tool)
         .collect();
-    let compiled: Vec<&str> = tool_entries
+    let (compiled, others): (Vec<_>, Vec<_>) = packs.iter().partition(|entry| entry.compiled);
+    let names: Vec<&str> = compiled.iter().map(|entry| entry.short_name).collect();
+    lines.push(format!(
+        "Packs in this build ({} of {}): {}",
+        compiled.len(),
+        packs.len(),
+        if names.is_empty() {
+            "none".to_owned()
+        } else {
+            names.join(", ")
+        }
+    ));
+    let from_store: Vec<&str> = others
         .iter()
-        .filter(|entry| entry.compiled)
-        .map(|entry| entry.short_name)
-        .collect();
-    let dynamic_only: Vec<&str> = tool_entries
-        .iter()
-        .filter(|entry| !entry.compiled)
         .filter_map(|entry| entry.store_module_id)
         .collect();
-
-    send_notice(
-        &state.update_tx,
-        NoticeLevel::Warning,
-        "TOOLS",
-        &format!(
-            "Compiled static ({}/{}): {}",
-            compiled.len(),
-            tool_entries.len(),
-            if compiled.is_empty() {
-                "none".to_owned()
-            } else {
-                compiled.join(", ")
-            }
-        ),
-    )
-    .await;
-
-    if !dynamic_only.is_empty() {
-        send_notice(
-            &state.update_tx,
-            NoticeLevel::Warning,
-            "TOOLS",
-            &format!(
-                "Store-loadable without recompile: {}",
-                dynamic_only.join(", ")
-            ),
-        )
-        .await;
+    if !from_store.is_empty() {
+        lines.push(format!(
+            "Can be loaded from a store: {}",
+            from_store.join(", ")
+        ));
     }
+    state.ui.info("TOOLS", lines.join("\n")).await;
 
     if let Some(live) = &state.active {
         if !live.stack.skipped_notices.is_empty() {
-            send_notice(
-                &state.update_tx,
-                NoticeLevel::Warning,
-                "TOOLS",
-                &format!("Notices: {}", live.stack.skipped_notices.join(" · ")),
-            )
-            .await;
+            state
+                .ui
+                .warning("TOOLS", live.stack.skipped_notices.join("\n"))
+                .await;
         }
     }
 }
 
 pub(super) async fn handle_memory_command(state: &TuiWorkerState, arg: &str) {
-    let mem_choice = state.opts.memory_override.unwrap_or(state.cfg.memory);
+    let backend = state.opts.memory_override.unwrap_or(state.cfg.memory);
+    if backend == MemoryBackendChoice::Off {
+        let text = "Memory is off. `/settings memory local` turns it on.";
+        state.ui.info("MEMORY", text).await;
+        return;
+    }
     let query = (!arg.is_empty()).then_some(arg);
     let scope = state.active.as_ref().map_or_else(
         || {
@@ -117,334 +97,226 @@ pub(super) async fn handle_memory_command(state: &TuiWorkerState, arg: &str) {
         |live| live.stack.coordinator.context_scope().clone(),
     );
 
-    match query_memory_status_and_recall(&state.opts.data_dir, mem_choice, &scope, query, 5) {
+    match query_memory_status_and_recall(&state.opts.data_dir, backend, &scope, query, MAX_ENTRIES)
+    {
         Ok(report) => {
-            for line in format_memory_report(&report, query) {
-                send_notice(&state.update_tx, NoticeLevel::Warning, "MEMORY", &line).await;
-            }
+            let text = format_memory_report(&report, query).join("\n");
+            state.ui.info("MEMORY", text).await;
         }
-        Err(err) => {
-            send_notice(&state.update_tx, NoticeLevel::Warning, "MEMORY", &err).await;
-        }
+        Err(problem) => state.ui.error("MEMORY", problem).await,
     }
 }
 
 pub(super) async fn handle_beads_command(state: &TuiWorkerState) {
     match inspect_beads_summary(&state.opts.workspace) {
-        Ok(report) => {
-            if !report.compiled {
-                if let Some(hint) = report.hint {
-                    send_multiline_notice(&state.update_tx, NoticeLevel::Warning, "BEADS", &hint)
-                        .await;
-                    return;
-                }
+        Ok(report) => match &report.hint {
+            Some(hint) if !report.compiled => state.ui.warning("BEADS", hint.clone()).await,
+            _ => {
+                let text = format_beads_report(&report).join("\n");
+                state.ui.info("BEADS", text).await;
             }
-            for line in format_beads_report(&report) {
-                send_notice(&state.update_tx, NoticeLevel::Warning, "BEADS", &line).await;
-            }
-        }
-        Err(err) => {
-            send_notice(&state.update_tx, NoticeLevel::Warning, "BEADS", &err).await;
-        }
+        },
+        Err(problem) => state.ui.error("BEADS", problem).await,
     }
 }
 
 pub(super) async fn handle_board_command(state: &TuiWorkerState) {
     match inspect_board_summary(&state.opts.data_dir) {
-        Ok(report) => {
-            if !report.compiled {
-                if let Some(hint) = report.hint {
-                    send_multiline_notice(&state.update_tx, NoticeLevel::Warning, "BOARD", &hint)
-                        .await;
-                    return;
-                }
-            }
-            for line in format_board_report(&report) {
-                send_notice(&state.update_tx, NoticeLevel::Warning, "BOARD", &line).await;
-            }
-        }
-        Err(err) => {
-            send_notice(&state.update_tx, NoticeLevel::Warning, "BOARD", &err).await;
-        }
+        Ok(report) => match &report.hint {
+            Some(hint) if !report.compiled => state.ui.warning("BOARD", hint.clone()).await,
+            _ => state.ui.info("BOARD", format_board_report(&report)).await,
+        },
+        Err(problem) => state.ui.error("BOARD", problem).await,
     }
 }
 
 /// The observer and, if it has a server, how many events never got there.
-fn observer_summary(stack: &ActiveRuntimeStack) -> String {
+pub(super) fn observer_summary(stack: &ActiveRuntimeStack) -> String {
     match stack.observer_losses() {
         Some(losses) => format!("{}, {losses}", stack.observer_label),
         None => stack.observer_label.clone(),
     }
 }
 
-fn format_kernel_summary(
-    linked_kernels: usize,
-    compiled_modules: usize,
-    total_modules: usize,
-) -> String {
-    format!(
-        "Verus Kernels: 8 ecosystem kernels ({TOTAL_VERUS_PROOFS} proofs; {linked_kernels} linked in this binary) · Modules: {compiled_modules}/{total_modules} compiled"
-    )
-}
-
 pub(super) async fn handle_doctor_command(state: &TuiWorkerState) {
-    let entries = all_module_entries();
-    let compiled = compiled_module_features();
-    let statuses = discover_provider_statuses(state.opts.oms_agent_dir.as_deref());
-    let ready_providers = statuses
+    let ready_providers = discover_provider_statuses(state.opts.oms_agent_dir.as_deref())
         .iter()
         .filter(|status| status.compiled && status.configured)
         .count();
+    let mut lines = vec![
+        format!("oms-next {}", env!("CARGO_PKG_VERSION")),
+        format!("  Kernels    {}", verus_line()),
+        format!(
+            "  Modules    {} of {} in this build",
+            compiled_module_features().len(),
+            all_module_entries().len()
+        ),
+        format!(
+            "  Providers  {ready_providers} of {} have credentials",
+            ProviderKind::ALL.len()
+        ),
+        format!("  Model      {}", model_text(state)),
+    ];
+    lines.extend(runtime_lines(state));
+    lines.push(match &state.active {
+        Some(live) => format!(
+            "  Session    #{} · branch {} · revision {}",
+            live.stack.session_id.as_u64(),
+            live.stack.branch_id.as_u64(),
+            live.stack.coordinator.observed_rev()
+        ),
+        None => "  Session    none is running".to_owned(),
+    });
+    lines.push("More: `oms-next doctor` in a shell, and `/security` here.".to_owned());
+    state.ui.info("DOCTOR", lines.join("\n")).await;
+}
 
-    let linked_kernels = 4usize
-        + usize::from(cfg!(feature = "tool-board")) * 2
-        + usize::from(cfg!(feature = "memory-mnemopi"))
-        + usize::from(cfg!(feature = "middleware-core") || cfg!(feature = "tool-desktop"));
+fn model_text(state: &TuiWorkerState) -> String {
+    match &state.active {
+        Some(live) => model_name(&live.stack.provider_spec),
+        None => format!("none ({})", state.idle_label()),
+    }
+}
 
-    send_notice(
-        &state.update_tx,
-        NoticeLevel::Warning,
-        "DOCTOR",
-        &format_kernel_summary(linked_kernels, compiled.len(), entries.len()),
-    )
-    .await;
-
-    let (prov_info, tools_info, mem_obs_info, sess_info) = match &state.active {
+/// Mode, tools, memory and observer, each on its own line.
+fn runtime_lines(state: &TuiWorkerState) -> [String; 4] {
+    let (tools, memory, observer) = match &state.active {
         Some(live) => (
-            format!(
-                "{} ({}/{})",
-                live.stack.provider_spec.display_name,
-                live.stack.provider_spec.provider_id,
-                live.stack.provider_spec.model_id
-            ),
-            format!("{} active", live.stack.active_tool_ids.len()),
-            format!(
-                "memory={} · observer={} · mode={}",
-                live.stack.memory_label,
-                observer_summary(&live.stack),
-                live.stack.mode.as_str()
-            ),
-            format!(
-                "session=#{} · branch=#{} · rev={}",
-                live.stack.session_id.as_u64(),
-                live.stack.branch_id.as_u64(),
-                live.stack.coordinator.observed_rev()
-            ),
+            live.stack.active_tool_ids.len(),
+            live.stack.memory_label.clone(),
+            observer_summary(&live.stack),
         ),
         None => (
-            format!(
-                "none ({})",
-                if state.offline {
-                    OFFLINE_MODEL_LABEL
-                } else {
-                    "lean core"
-                }
-            ),
-            "0 active".to_owned(),
-            format!(
-                "memory={} · observer={} · mode={}",
-                state
-                    .opts
-                    .memory_override
-                    .unwrap_or(state.cfg.memory)
-                    .as_str(),
-                state
-                    .opts
-                    .observer_override
-                    .unwrap_or(state.cfg.observer)
-                    .as_str(),
-                active_mode(state).as_str()
-            ),
-            "session=none".to_owned(),
+            0,
+            state
+                .opts
+                .memory_override
+                .unwrap_or(state.cfg.memory)
+                .as_str()
+                .to_owned(),
+            state
+                .opts
+                .observer_override
+                .unwrap_or(state.cfg.observer)
+                .as_str()
+                .to_owned(),
         ),
     };
-
-    send_notice(
-        &state.update_tx,
-        NoticeLevel::Warning,
-        "DOCTOR",
-        &format!("Provider: {prov_info} ({ready_providers}/9 ready) · Tools: {tools_info}"),
-    )
-    .await;
-
-    send_notice(
-        &state.update_tx,
-        NoticeLevel::Warning,
-        "DOCTOR",
-        &format!("{mem_obs_info} · {sess_info}"),
-    )
-    .await;
+    [
+        format!("  Mode       {}", state.mode().as_str()),
+        format!("  Tools      {tools}"),
+        format!("  Memory     {memory}"),
+        format!("  Observer   {observer}"),
+    ]
 }
 
 pub(super) async fn handle_status_command(state: &TuiWorkerState) {
-    let goal_part = state
-        .opts
-        .goal_override
-        .as_deref()
-        .map_or_default(|goal| format!(" · goal={goal}"));
-
-    let summary = match &state.active {
-        Some(live) => format!(
-            "Session #{} (branch #{}, lease #{}) · {} ({}/{}) · effort={} · mode={} · memory={} · observer={} · tools={}{}",
-            live.stack.session_id.as_u64(),
-            live.stack.branch_id.as_u64(),
-            live.stack.coordinator.writer_lease_epoch().as_u64(),
-            live.stack.provider_spec.display_name,
-            live.stack.provider_spec.provider_id,
-            live.stack.provider_spec.model_id,
-            state.current_effort.as_str(),
-            live.stack.mode.as_str(),
-            live.stack.memory_label,
-            observer_summary(&live.stack),
-            live.stack.active_tool_ids.len(),
-            goal_part
-        ),
-        None => format!(
-            "No live session ({}) · effort={} · mode={} · workspace={} · data_dir={}{}",
-            if state.offline {
-                OFFLINE_MODEL_LABEL
-            } else {
-                LEAN_CORE_MODEL_LABEL
-            },
-            state.current_effort.as_str(),
-            active_mode(state).as_str(),
-            state.opts.workspace.display(),
-            state.opts.data_dir.display(),
-            goal_part
-        ),
-    };
-
-    send_notice(&state.update_tx, NoticeLevel::Warning, "STATUS", &summary).await;
+    let mut lines = vec![
+        format!("Model: {}", model_text(state)),
+        format!("  Effort     {}", state.current_effort.as_str()),
+    ];
+    lines.extend(runtime_lines(state));
+    lines.push(format!("  Approvals  {}", state.approval_text()));
+    if let Some(goal) = &state.opts.goal_override {
+        lines.push(format!("  Goal       {goal}"));
+    }
+    lines.push(format!("  Session    {}", state.session_name()));
+    lines.push(format!("  Workspace  {}", state.opts.workspace.display()));
+    lines.push(format!("  Data       {}", state.opts.data_dir.display()));
+    state.ui.info("STATUS", lines.join("\n")).await;
 }
 
 fn format_memory_report(report: &MemoryInspectionReport, query: Option<&str>) -> Vec<String> {
-    let mut lines = Vec::new();
     let status = if !report.compiled {
-        "not compiled"
+        "not in this build"
     } else if report.initialized {
-        "initialized"
+        "in use"
     } else {
-        "uninitialized"
+        "nothing saved yet"
     };
-
-    let mut header = format!(
-        "backend={} · status={status} · scope={} · entries={}",
-        report.backend, report.scope_label, report.entry_count
-    );
-    if report.notes_count > 0 {
-        header.push_str(" · notes=");
-        header.push_str(&report.notes_count.to_string());
-    }
-    if report.fts_total_count > 0 {
-        header.push_str(" · fts_total=");
-        header.push_str(&report.fts_total_count.to_string());
-    }
+    let mut lines = vec![
+        format!("Memory: {} ({status})", report.backend),
+        format!(
+            "Scope: {} · entries: {}",
+            report.scope_label,
+            grouped(report.entry_count)
+        ),
+    ];
     if let Some(path) = &report.db_path {
-        header.push_str(" · db=");
-        header.push_str(path);
+        lines.push(format!("Database: {path}"));
     }
-    if let Some(text) = query {
-        header.push_str(" · query=\"");
-        header.push_str(text);
-        header.push('"');
-    }
-    lines.push(header);
-
     if let Some(hint) = &report.hint {
-        lines.push(collapse_single_line(hint));
+        lines.push(single_line(hint));
     }
 
+    let Some(query) = query else {
+        lines.push("Search it with `/memory <words>`.".to_owned());
+        return lines;
+    };
     if report.hits.is_empty() {
-        if query.is_some() {
-            lines.push("No memory matches found in active scope.".to_owned());
-        }
-    } else {
-        for (idx, item) in report.hits.iter().take(5).enumerate() {
-            let text = item
-                .get("content")
-                .or_else(|| item.get("summary"))
-                .or_else(|| item.get("text"))
-                .and_then(Value::as_str)
-                .map_or_else(|| item.to_string(), collapse_single_line);
-            let preview: String = text.chars().take(120).collect();
-            if let Some(key) = item.get("key").and_then(Value::as_str) {
-                lines.push(format!("[{}] {key}: {preview}", idx + 1));
-            } else {
-                lines.push(format!("[{}] {preview}", idx + 1));
-            }
-        }
+        lines.push(format!("Nothing was found for `{query}`."));
+        return lines;
     }
-
+    lines.push(format!("Found for `{query}`:"));
+    lines.extend(report.hits.iter().take(MAX_ENTRIES).map(|item| {
+        let text = ["content", "summary", "text"]
+            .iter()
+            .find_map(|field| item.get(field).and_then(Value::as_str))
+            .map_or_else(|| item.to_string(), str::to_owned);
+        let text = excerpt(&text, ENTRY_CHARS);
+        match item.get("key").and_then(Value::as_str) {
+            Some(key) => format!("  • {key}: {text}"),
+            None => format!("  • {text}"),
+        }
+    }));
     lines
 }
 
 fn format_beads_report(report: &BeadsSummaryReport) -> Vec<String> {
-    let mut lines = Vec::new();
     if !report.initialized {
-        lines.push(report.hint.as_deref().map_or_else(
-            || "Beads DAG not initialized in workspace yet.".to_owned(),
-            collapse_single_line,
-        ));
-        return lines;
+        return vec![report.hint.as_deref().map_or_else(
+            || "This workspace has no tasks yet. Add one with `oms-next beads add`.".to_owned(),
+            single_line,
+        )];
     }
-
-    lines.push(format!(
-        "Beads DAG · ready={} · open={} · in_progress={} · blocked={} · closed={} · total={}",
+    let mut lines = vec![format!(
+        "Tasks: {} ready, {} open, {} in progress, {} blocked, {} closed, {} in total",
         report.ready_count,
         report.open,
         report.in_progress,
         report.blocked,
         report.closed,
         report.total
-    ));
-
-    for item in report.ready_preview.iter().take(5) {
+    )];
+    lines.extend(report.ready_preview.iter().take(MAX_ENTRIES).map(|item| {
         if let Some(summary) = item.as_str() {
-            lines.push(format!("• {summary}"));
-        } else {
-            let id = item.get("id").and_then(Value::as_str).unwrap_or("bead");
-            let title = item.get("title").and_then(Value::as_str).unwrap_or("");
-            let status = item
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("ready");
-            lines.push(format!("• [{id}] ({status}) {title}"));
+            return format!("  • {summary}");
         }
-    }
-
+        let text_of = |field: &str| item.get(field).and_then(Value::as_str);
+        format!(
+            "  • {} ({}) {}",
+            text_of("id").unwrap_or("task"),
+            text_of("status").unwrap_or("ready"),
+            text_of("title").unwrap_or_default()
+        )
+    }));
     lines
 }
 
-fn format_board_report(report: &BoardSummaryReport) -> Vec<String> {
+fn format_board_report(report: &BoardSummaryReport) -> String {
     if !report.initialized {
-        return vec![report.hint.as_deref().map_or_else(
-            || format!("Governed Board not initialized yet ({}).", report.db_path),
-            collapse_single_line,
-        )];
-    }
-
-    vec![format!(
-        "Board · halted={} · watermark={} · active_dibs={} · threads={} · posts={} · db={}",
-        report.halted,
-        report.watermark_clock,
-        report.active_dibs_count,
-        report.thread_count,
-        report.post_count,
-        report.db_path
-    )]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn doctor_notice_uses_the_same_proof_total_as_the_doctor_command() {
-        assert_eq!(
-            format_kernel_summary(4, 1, 24),
-            format!(
-                "Verus Kernels: 8 ecosystem kernels ({TOTAL_VERUS_PROOFS} proofs; 4 linked in this binary) · Modules: 1/24 compiled"
-            )
+        return report.hint.as_deref().map_or_else(
+            || format!("The board has no posts yet ({}).", report.db_path),
+            single_line,
         );
     }
+    format!(
+        "Board: {}\nThreads: {} · posts: {} · active dibs: {} · clock: {}\nDatabase: {}",
+        if report.halted { "halted" } else { "open" },
+        report.thread_count,
+        report.post_count,
+        report.active_dibs_count,
+        report.watermark_clock,
+        report.db_path
+    )
 }

@@ -1,274 +1,261 @@
-//! Switching the running session to another provider, mode or goal.
+//! Starting the runtime, and replacing it when the session, the model or a setting changes.
 
 use std::sync::Arc;
 
-use oms_frontend_tui::{InteractiveRuntimeUpdate, NoticeLevel, ThinkingEffort};
+use oms_contracts::{BranchId, SessionId};
+use oms_frontend_tui::{InteractiveRuntimeUpdate, ThinkingEffort};
 use tokio::sync::watch;
 
 use super::{
-    LEAN_CORE_MODEL_LABEL, OFFLINE_MODEL_LABEL, TuiWorkerState,
-    live_stack::{launch_live_stack, teardown_live_stack},
-    notices::send_notice,
+    TuiWorkerState,
+    history::show_history,
+    live_stack::{LiveStackHandle, launch_live_stack, teardown_live_stack},
+    ui::Ui,
+    usage::SessionUsage,
     wait_for_shutdown,
 };
 use crate::{config::OmsNextConfig, runtime_stack::RuntimeLaunchOptions};
 
-/// Tear down the active observer + confined tool host + coordinator cleanly, rebuild
-/// `ActiveRuntimeStack` with updated options, update top powerline chrome LIVE, and post a
-/// confirmation notice.
-///
-/// `state` changes only if the new stack runs. Otherwise the previous one comes back, or at least
-/// its session is kept for the next switch.
-///
-/// Returns `true` if shutdown was signaled while rebuilding.
-#[expect(
-    clippy::let_underscore_must_use,
-    reason = "a closed UI receiver means the session is shutting down"
-)]
-pub(super) async fn hot_swap_stack(
+/// The session of the next runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SessionTarget {
+    /// The one that is open. Without one, a new session.
+    Keep,
+    New,
+    Existing {
+        session_id: SessionId,
+        branch_id: BranchId,
+    },
+}
+
+impl SessionTarget {
+    /// Write the session into `opts`, which name the one that is open.
+    pub(super) fn select(self, opts: &mut RuntimeLaunchOptions) {
+        match self {
+            Self::Keep => {}
+            Self::New => {
+                opts.session_id = None;
+                opts.branch_id = None;
+                opts.require_existing_session = false;
+            }
+            Self::Existing {
+                session_id,
+                branch_id,
+            } => {
+                opts.session_id = Some(session_id.as_u64());
+                opts.branch_id = Some(branch_id.as_u64());
+                opts.require_existing_session = true;
+            }
+        }
+    }
+}
+
+/// What is different in the next runtime.
+#[derive(Debug, Clone)]
+pub(super) struct StackChange {
+    pub(super) cfg: OmsNextConfig,
+    pub(super) opts: RuntimeLaunchOptions,
+    pub(super) session: SessionTarget,
+    /// The effort that the user asked for, if the change is about it.
+    pub(super) effort: Option<ThinkingEffort>,
+}
+
+impl StackChange {
+    /// The runtime as it is now.
+    pub(super) fn none(state: &TuiWorkerState) -> Self {
+        Self {
+            cfg: state.cfg.clone(),
+            opts: state.opts.clone(),
+            session: SessionTarget::Keep,
+            effort: None,
+        }
+    }
+
+    /// The same runtime with another session.
+    pub(super) fn session(state: &TuiWorkerState, session: SessionTarget) -> Self {
+        Self {
+            session,
+            ..Self::none(state)
+        }
+    }
+}
+
+/// What came of starting a runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum StackStart {
+    /// The new runtime is in use.
+    Running,
+    /// The new runtime did not start, for this reason.
+    Failed(String),
+    /// The program is ending.
+    ShuttingDown,
+}
+
+/// Start a runtime while none runs. If it does not start, `state` stays as it is.
+pub(super) async fn start_stack(
     state: &mut TuiWorkerState,
-    next_cfg: OmsNextConfig,
-    mut next_opts: RuntimeLaunchOptions,
-    explicit_effort: Option<ThinkingEffort>,
-    notice_code: &str,
+    change: StackChange,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> bool {
-    let had_previous = state.active.is_some();
-    let prev_cfg = state.cfg.clone();
-    let mut prev_opts = state.opts.clone();
-    if let Some(live) = &state.active {
-        let sid = live.stack.session_id.as_u64();
-        let bid = live.stack.branch_id.as_u64();
-        next_opts.session_id = Some(sid);
-        next_opts.branch_id = Some(bid);
-        prev_opts.session_id = Some(sid);
-        prev_opts.branch_id = Some(bid);
-    }
-
-    // 1. Shut down observer + confined tool host cleanly BEFORE launching the new stack.
-    if let Some(notice) = teardown_live_stack(state.active.take()).await {
-        send_notice(&state.update_tx, NoticeLevel::Warning, "SHUTDOWN", &notice).await;
-    }
-
-    // 2. Build the new live runtime stack (interruptible on shutdown).
-    let build_res = tokio::select! {
+) -> StackStart {
+    let StackChange {
+        cfg,
+        mut opts,
+        session,
+        effort,
+    } = change;
+    session.select(&mut opts);
+    let launched = tokio::select! {
         biased;
-        () = wait_for_shutdown(shutdown_rx) => return true,
-        res = Box::pin(launch_live_stack(
-            &next_cfg,
-            &next_opts,
+        () = wait_for_shutdown(shutdown_rx) => return StackStart::ShuttingDown,
+        launched = Box::pin(launch_live_stack(
+            &cfg,
+            &opts,
             Arc::clone(&state.approval_impl),
-            state.update_tx.clone(),
-        )) => res,
+            state.ui.clone(),
+        )) => launched,
+    };
+    let live = match launched {
+        Ok(live) => live,
+        Err(reason) => return StackStart::Failed(reason),
     };
 
-    match build_res {
-        Ok(new_live) => {
-            let effort = explicit_effort
-                .or_else(|| ThinkingEffort::parse(&new_live.stack.provider_spec.thinking_effort))
-                .or_else(|| ThinkingEffort::parse(&next_cfg.thinking_effort))
-                .unwrap_or(state.current_effort);
-            let display_name = new_live.stack.provider_spec.display_name.clone();
-            let provider_id = new_live.stack.provider_spec.provider_id.clone();
-            let model_id = new_live.stack.provider_spec.model_id.clone();
-            let ctx_win = new_live.stack.provider_spec.context_window_tokens.max(1);
-            let mode = new_live.stack.mode;
-            let skipped = new_live.stack.skipped_notices.clone();
+    state.current_effort = effort
+        .or_else(|| ThinkingEffort::parse(&live.stack.provider_spec.thinking_effort))
+        .unwrap_or(state.current_effort);
+    // The runtime after this one opens the same session.
+    SessionTarget::Existing {
+        session_id: live.stack.session_id,
+        branch_id: live.stack.branch_id,
+    }
+    .select(&mut opts);
+    state.cfg = cfg;
+    state.opts = opts;
+    state.offline = false;
+    state.offline_reason = None;
+    if session != SessionTarget::Keep {
+        state.usage = SessionUsage::default();
+    }
+    show_runtime(&state.ui, &live, state.current_effort).await;
+    let notices = live.stack.skipped_notices.clone();
+    state.active = Some(live);
 
-            state.cfg = next_cfg;
-            state.opts = next_opts;
-            state.current_effort = effort;
-            state.offline = false;
-            state.offline_reason = None;
-            state.active = Some(new_live);
+    if session != SessionTarget::Keep {
+        show_history(state).await;
+    }
+    // The user has seen the others when an earlier runtime started.
+    let new_notices: Vec<&str> = notices
+        .iter()
+        .filter(|notice| !state.seen_notices.contains(notice))
+        .map(String::as_str)
+        .collect();
+    if !new_notices.is_empty() {
+        state.ui.warning("STARTUP", new_notices.join("\n")).await;
+    }
+    state.seen_notices = notices;
+    StackStart::Running
+}
 
-            let _ = state
-                .update_tx
-                .send(InteractiveRuntimeUpdate::ChromeUpdate {
-                    model_label: Some(display_name.clone()),
-                    thinking_effort: Some(effort),
-                    context_window_tokens: Some(ctx_win),
-                    status_label: Some(format!("Ready ({})", mode.as_str())),
-                })
-                .await;
+/// Close the runtime and start another one.
+///
+/// If the new one does not start, the user is told, and the previous one starts again. If that
+/// fails too, its session is kept for the next runtime.
+pub(super) async fn hot_swap_stack(
+    state: &mut TuiWorkerState,
+    change: StackChange,
+    notice_code: &str,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> StackStart {
+    let previous = state
+        .active
+        .is_some()
+        .then(|| (StackChange::none(state), state.current_effort));
+    // Tools and observer of the old runtime end before those of the new one start.
+    let losses = teardown_live_stack(state.active.take()).await;
+    let started = start_stack(state, change, shutdown_rx).await;
+    if let Some(losses) = losses {
+        state.ui.warning("SHUTDOWN", losses).await;
+    }
 
-            send_notice(
-                &state.update_tx,
-                NoticeLevel::Warning,
-                notice_code,
-                &format!(
-                    "Active runtime switched: {display_name} ({provider_id}/{model_id}) · effort={} · mode={}",
-                    effort.as_str(),
-                    mode.as_str()
-                ),
-            )
-            .await;
-
-            if !skipped.is_empty() {
-                send_notice(
-                    &state.update_tx,
-                    NoticeLevel::Warning,
-                    "STARTUP",
-                    &skipped.join(" · "),
-                )
-                .await;
+    let StackStart::Failed(reason) = &started else {
+        return started;
+    };
+    state
+        .ui
+        .error(notice_code, format!("Switch failed: {reason}"))
+        .await;
+    if let Some((previous, effort)) = previous {
+        let previous = StackChange {
+            effort: Some(effort),
+            ..previous
+        };
+        match Box::pin(start_stack(state, previous, shutdown_rx)).await {
+            StackStart::Running => {
+                state
+                    .ui
+                    .info(notice_code, "The previous runtime is running again.")
+                    .await;
+                return started;
             }
-            false
-        }
-        Err(err) => {
-            send_notice(
-                &state.update_tx,
-                NoticeLevel::Error,
-                notice_code,
-                &format!("Switch failed: {err}"),
-            )
-            .await;
-
-            // Attempt clean restoration of the previous stack so the operator is never left stranded.
-            if had_previous {
-                let restore_res = tokio::select! {
-                    biased;
-                    () = wait_for_shutdown(shutdown_rx) => return true,
-                    res = Box::pin(launch_live_stack(
-                        &prev_cfg,
-                        &prev_opts,
-                        Arc::clone(&state.approval_impl),
-                        state.update_tx.clone(),
-                    )) => res,
-                };
-                let restored = match restore_res {
-                    Ok(restored) => Some(restored),
-                    Err(restore_error) => {
-                        send_notice(
-                            &state.update_tx,
-                            NoticeLevel::Error,
-                            notice_code,
-                            &format!("The previous runtime did not start again: {restore_error}"),
-                        )
-                        .await;
-                        None
-                    }
-                };
-                if let Some(restored) = restored {
-                    let display_name = restored.stack.provider_spec.display_name.clone();
-                    let ctx_win = restored.stack.provider_spec.context_window_tokens.max(1);
-                    let mode = restored.stack.mode;
-                    state.active = Some(restored);
-                    let _ = state
-                        .update_tx
-                        .send(InteractiveRuntimeUpdate::ChromeUpdate {
-                            model_label: Some(display_name.clone()),
-                            thinking_effort: Some(state.current_effort),
-                            context_window_tokens: Some(ctx_win),
-                            status_label: Some(format!("Ready ({})", mode.as_str())),
-                        })
-                        .await;
-                    send_notice(
-                        &state.update_tx,
-                        NoticeLevel::Warning,
+            StackStart::Failed(reason) => {
+                state
+                    .ui
+                    .error(
                         notice_code,
-                        &format!("Restored previous runtime ({display_name})."),
+                        format!("The previous runtime did not start again: {reason}"),
                     )
                     .await;
-                    return false;
-                }
             }
-
-            state.opts = prev_opts;
-            state.offline_reason = Some(err);
-            let fallback_lbl = if state.offline {
-                OFFLINE_MODEL_LABEL
-            } else {
-                LEAN_CORE_MODEL_LABEL
-            };
-            let _ = state
-                .update_tx
-                .send(InteractiveRuntimeUpdate::ChromeUpdate {
-                    model_label: Some(fallback_lbl.to_owned()),
-                    thinking_effort: None,
-                    context_window_tokens: None,
-                    status_label: Some(fallback_lbl.to_owned()),
-                })
-                .await;
-            false
+            StackStart::ShuttingDown => return StackStart::ShuttingDown,
         }
     }
+    state.offline_reason = Some(reason.clone());
+    show_no_runtime(state).await;
+    started
+}
+
+async fn show_runtime(ui: &Ui, live: &LiveStackHandle, effort: ThinkingEffort) {
+    let spec = &live.stack.provider_spec;
+    ui.send(InteractiveRuntimeUpdate::ChromeUpdate {
+        model_label: Some(spec.display_name.clone()),
+        thinking_effort: Some(effort),
+        context_window_tokens: Some(spec.context_window_tokens.max(1)),
+        status_label: Some(format!("Ready ({})", live.stack.mode.as_str())),
+    })
+    .await;
+}
+
+/// Show that no model runs, with the settings that the next runtime gets.
+pub(super) async fn show_no_runtime(state: &TuiWorkerState) {
+    let label = state.idle_label();
+    state
+        .ui
+        .send(InteractiveRuntimeUpdate::ChromeUpdate {
+            model_label: Some(label.to_owned()),
+            thinking_effort: Some(state.current_effort),
+            context_window_tokens: None,
+            status_label: Some(format!("{label} ({})", state.mode().as_str())),
+        })
+        .await;
 }
 
 #[cfg(test)]
 #[cfg(feature = "provider-ollama")]
 mod tests {
-    use std::{fs, path::Path};
+    use std::fs;
 
-    use oms_runtime::AutoApproveTrustedChannel;
-    use oms_sdk::TrustedApprovalChannel;
-    use tokio::sync::mpsc;
-
-    use super::{super::commands::handle_runtime_command, *};
-    use crate::config::{MemoryBackendChoice, ObserverChoice, ToolPackPreset};
-
-    /// A session with the model `first` of Ollama in `dir`, which is also the directory of the
-    /// catalog.
-    async fn running_session(
-        dir: &Path,
-    ) -> (TuiWorkerState, mpsc::Receiver<InteractiveRuntimeUpdate>) {
-        let workspace = dir.join("workspace");
-        fs::create_dir_all(&workspace).unwrap();
-        let opts = RuntimeLaunchOptions {
-            workspace,
-            data_dir: dir.join("data"),
-            explicit_data_dir: true,
-            session_id: None,
-            branch_id: None,
-            require_existing_session: false,
-            provider_override: Some("ollama".to_owned()),
-            model_override: Some("first".to_owned()),
-            endpoint_override: Some("http://127.0.0.1:1".to_owned()),
-            thinking_effort_override: None,
-            tools_override: Some(ToolPackPreset::None),
-            memory_override: Some(MemoryBackendChoice::Off),
-            observer_override: Some(ObserverChoice::Off),
-            mode_override: None,
-            goal_override: None,
-            auto_approve: true,
-            approval_mode_override: None,
-            explicit_store_modules: Vec::new(),
-            oms_agent_dir: Some(dir.to_path_buf()),
-        };
-        let cfg = OmsNextConfig::default();
-        let approval_impl: Arc<dyn TrustedApprovalChannel> = Arc::new(AutoApproveTrustedChannel);
-        let (update_tx, updates) = mpsc::channel(1024);
-        let live = launch_live_stack(&cfg, &opts, Arc::clone(&approval_impl), update_tx.clone())
-            .await
-            .unwrap();
-        let state = TuiWorkerState {
-            cfg,
-            config_path: None,
-            opts,
-            approval_impl,
-            update_tx,
-            turn_cancel_rx: watch::channel(None).1,
-            active: Some(live),
-            current_effort: ThinkingEffort::High,
-            offline: false,
-            offline_reason: None,
-        };
-        (state, updates)
-    }
+    use super::super::test_worker::TestWorker;
 
     /// `OpenAI` runs on the same module as the catalog, but must not get its prompts.
     #[cfg(feature = "provider-openai")]
     #[tokio::test]
     async fn a_switch_to_the_catalog_does_not_lead_to_another_provider() {
-        let dir = std::env::temp_dir().join(format!("oms-next-tui-catalog-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let mut worker = TestWorker::new("catalog");
         fs::write(
-            dir.join("models.yml"),
+            worker.dir.join("models.yml"),
             "providers:\n  own:\n    baseUrl: http://127.0.0.1:1/v1\n    apiKey: \"sk-own-0123456789\"\n    models:\n      - id: one\n      - id: two\n",
         )
         .unwrap();
-        let (mut state, _updates) = running_session(&dir).await;
-        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        worker.start().await;
         // The last model does not exist, so the one before stays.
         for (command, model) in [
             ("/provider oms-catalog", "one"),
@@ -276,41 +263,35 @@ mod tests {
             ("/model oms-catalog/one", "one"),
             ("/model typo", "one"),
         ] {
-            handle_runtime_command(&mut state, command, &mut shutdown_rx).await;
-            let spec = &state.active.as_ref().unwrap().stack.provider_spec;
+            worker.run(command).await;
+            let spec = &worker.stack().provider_spec;
             assert!(spec.from_oms_catalog, "{command}");
             assert_eq!(spec.model_id, model, "{command}");
         }
-        teardown_live_stack(state.active.take()).await;
-        drop(state);
-        fs::remove_dir_all(&dir).unwrap();
+        worker.close().await;
     }
 
     #[tokio::test]
     async fn a_failed_switch_keeps_the_session_and_the_goal_in_use() {
-        let dir = std::env::temp_dir().join(format!("oms-next-tui-switch-{}", std::process::id()));
-        let workspace = dir.join("workspace");
-        let (mut state, mut updates) = running_session(&dir).await;
-        let session_id = state.active.as_ref().unwrap().stack.session_id;
-        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let mut worker = TestWorker::new("switch");
+        worker.start().await;
+        let session_id = worker.stack().session_id;
 
         // Without the workspace neither the new nor the old runtime starts.
+        let workspace = worker.dir.join("workspace");
         fs::remove_dir(&workspace).unwrap();
-        handle_runtime_command(&mut state, "/goal win", &mut shutdown_rx).await;
-        assert!(state.active.is_none());
-        assert_eq!(state.opts.goal_override, None);
-        while let Ok(update) = updates.try_recv() {
-            let text = format!("{update:?}");
-            assert!(!text.contains("goal applied"), "{text}");
+        let notices = worker.run("/goal win").await;
+        assert!(worker.state.active.is_none());
+        assert_eq!(worker.state.opts.goal_override, None);
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        for notice in &notices {
+            assert!(notice.is_error(), "{notice:?}");
         }
 
         fs::create_dir(&workspace).unwrap();
-        handle_runtime_command(&mut state, "/model second", &mut shutdown_rx).await;
-        let live = state.active.take().unwrap();
-        assert_eq!(live.stack.session_id, session_id);
-        assert_eq!(live.stack.provider_spec.model_id, "second");
-        teardown_live_stack(Some(live)).await;
-        drop(state);
-        fs::remove_dir_all(&dir).unwrap();
+        worker.run("/model second").await;
+        assert_eq!(worker.stack().session_id, session_id);
+        assert_eq!(worker.stack().provider_spec.model_id, "second");
+        worker.close().await;
     }
 }

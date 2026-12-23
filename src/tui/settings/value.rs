@@ -1,0 +1,227 @@
+//! A checked value of one setting, and where it is kept.
+
+use oms_frontend_tui::{ComposerShapeId, OmsTheme, SettingKey, ThinkingEffort};
+
+use super::bool_text;
+use crate::{
+    config::{
+        ApprovalModeChoice, ExecutionModeChoice, MemoryBackendChoice, ObserverChoice,
+        OmsNextConfig, OmsResult, ShellSandboxChoice, ToolPackPreset,
+    },
+    runtime_stack::RuntimeLaunchOptions,
+    tools::is_tool_pack,
+    tui::LaunchFlags,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SettingValue {
+    ApprovalMode(ApprovalModeChoice),
+    ShellSandbox(ShellSandboxChoice),
+    BrowserPublicSubresources(bool),
+    ThinkingEffort(ThinkingEffort),
+    ExecutionMode(ExecutionModeChoice),
+    ToolPack(ToolPackPreset),
+    Memory(MemoryBackendChoice),
+    Observer(ObserverChoice),
+    /// The interface uses this and the next one before it sends them.
+    Theme(String),
+    ComposerShape(ComposerShapeId),
+}
+
+impl SettingValue {
+    pub(super) fn parse(key: SettingKey, text: &str) -> OmsResult<Self> {
+        let value = match key {
+            SettingKey::ApprovalMode => ApprovalModeChoice::parse(text).map(Self::ApprovalMode),
+            SettingKey::ShellSandbox => ShellSandboxChoice::parse(text).map(Self::ShellSandbox),
+            SettingKey::BrowserPublicSubresources => match text {
+                "true" => Some(Self::BrowserPublicSubresources(true)),
+                "false" => Some(Self::BrowserPublicSubresources(false)),
+                _ => None,
+            },
+            SettingKey::ThinkingEffort => ThinkingEffort::parse(text).map(Self::ThinkingEffort),
+            SettingKey::ExecutionMode => ExecutionModeChoice::parse(text).map(Self::ExecutionMode),
+            SettingKey::ToolPack => Some(Self::ToolPack(parse_tool_pack(text)?)),
+            SettingKey::Memory => MemoryBackendChoice::parse(text)
+                .filter(|choice| {
+                    cfg!(feature = "memory-mnemopi") || *choice != MemoryBackendChoice::Mnemopi
+                })
+                .map(Self::Memory),
+            SettingKey::Observer => ObserverChoice::parse(text)
+                .filter(|choice| {
+                    cfg!(feature = "observer-observational")
+                        || *choice != ObserverChoice::Observational
+                })
+                .map(Self::Observer),
+            SettingKey::Theme => OmsTheme::builtin(text).map(|theme| Self::Theme(theme.name)),
+            SettingKey::ComposerShape => ComposerShapeId::parse(text).map(Self::ComposerShape),
+            SettingKey::ExpandedOutput
+            | SettingKey::DefaultProvider
+            | SettingKey::DefaultModel
+            | SettingKey::ConfigPath
+            | SettingKey::DeniedTools
+            | SettingKey::RestrictedPaths => {
+                return Err(format!("`{}` cannot be changed here.", key.name()));
+            }
+        };
+        value.ok_or_else(|| format!("`{}` cannot be `{text}` in this build.", key.name()))
+    }
+
+    /// Set the value in a config.
+    pub(super) fn write_to(&self, cfg: &mut OmsNextConfig) {
+        match self {
+            Self::ApprovalMode(mode) => cfg.approval_mode = *mode,
+            Self::ShellSandbox(sandbox) => cfg.shell_sandbox = *sandbox,
+            Self::BrowserPublicSubresources(allowed) => cfg.browser_public_subresources = *allowed,
+            Self::ThinkingEffort(effort) => {
+                effort.as_str().clone_into(&mut cfg.thinking_effort);
+            }
+            Self::ExecutionMode(mode) => cfg.mode = *mode,
+            Self::ToolPack(pack) => cfg.tools = pack.to_config_text(),
+            Self::Memory(backend) => cfg.memory = *backend,
+            Self::Observer(observer) => cfg.observer = *observer,
+            Self::Theme(name) => cfg.theme.clone_from(name),
+            Self::ComposerShape(shape) => shape.as_str().clone_into(&mut cfg.composer_shape),
+        }
+    }
+
+    /// Remove the option that would win over the value in the config.
+    pub(super) fn clear_override(&self, opts: &mut RuntimeLaunchOptions) {
+        match self {
+            Self::ApprovalMode(_) => opts.approval_mode_override = None,
+            Self::ThinkingEffort(_) => opts.thinking_effort_override = None,
+            Self::ExecutionMode(_) => opts.mode_override = None,
+            Self::ToolPack(_) => opts.tools_override = None,
+            Self::Memory(_) => opts.memory_override = None,
+            Self::Observer(_) => opts.observer_override = None,
+            Self::ShellSandbox(_)
+            | Self::BrowserPublicSubresources(_)
+            | Self::Theme(_)
+            | Self::ComposerShape(_) => {}
+        }
+    }
+
+    /// The same for the look of the interface.
+    pub(super) fn clear_look(&self, launch: &mut LaunchFlags) {
+        match self {
+            Self::Theme(_) => launch.theme = None,
+            Self::ComposerShape(_) => launch.shape = None,
+            Self::ApprovalMode(_)
+            | Self::ShellSandbox(_)
+            | Self::BrowserPublicSubresources(_)
+            | Self::ThinkingEffort(_)
+            | Self::ExecutionMode(_)
+            | Self::ToolPack(_)
+            | Self::Memory(_)
+            | Self::Observer(_) => {}
+        }
+    }
+
+    pub(super) const fn effort(&self) -> Option<ThinkingEffort> {
+        match self {
+            Self::ThinkingEffort(effort) => Some(*effort),
+            Self::ApprovalMode(_)
+            | Self::ShellSandbox(_)
+            | Self::BrowserPublicSubresources(_)
+            | Self::ExecutionMode(_)
+            | Self::ToolPack(_)
+            | Self::Memory(_)
+            | Self::Observer(_)
+            | Self::Theme(_)
+            | Self::ComposerShape(_) => None,
+        }
+    }
+
+    /// What the user should read after the change. `None` if the screen already shows it.
+    pub(super) fn confirmation(&self) -> Option<String> {
+        let (key, value) = match self {
+            Self::ApprovalMode(mode) => (SettingKey::ApprovalMode, mode.as_str().to_owned()),
+            Self::ShellSandbox(sandbox) => (SettingKey::ShellSandbox, sandbox.as_str().to_owned()),
+            Self::BrowserPublicSubresources(allowed) => (
+                SettingKey::BrowserPublicSubresources,
+                bool_text(*allowed).to_owned(),
+            ),
+            Self::ThinkingEffort(effort) => {
+                (SettingKey::ThinkingEffort, effort.as_str().to_owned())
+            }
+            Self::ExecutionMode(mode) => (SettingKey::ExecutionMode, mode.as_str().to_owned()),
+            Self::ToolPack(pack) => (SettingKey::ToolPack, pack.to_config_text()),
+            Self::Memory(backend) => (SettingKey::Memory, backend.as_str().to_owned()),
+            Self::Observer(observer) => (SettingKey::Observer, observer.as_str().to_owned()),
+            Self::Theme(_) | Self::ComposerShape(_) => return None,
+        };
+        let meaning = key
+            .choices()
+            .into_iter()
+            .find(|choice| choice.value == value)
+            .map_or_default(|choice| format!(": {}", choice.description));
+        Some(format!("{} is now `{value}`{meaning}.", key.label()))
+    }
+}
+
+/// A pack by its name, or a list of tools. An unknown name is an error, so that a typing mistake
+/// does not take all tools away.
+fn parse_tool_pack(text: &str) -> OmsResult<ToolPackPreset> {
+    let pack = ToolPackPreset::parse(text);
+    if let ToolPackPreset::Custom(names) = &pack {
+        let unknown: Vec<&str> = names
+            .iter()
+            .map(String::as_str)
+            .filter(|name| !is_tool_pack(name))
+            .collect();
+        if !unknown.is_empty() {
+            return Err(format!(
+                "There is no tool pack `{}`. `/tools` lists them.",
+                unknown.join("`, `")
+            ));
+        }
+    }
+    Ok(pack)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_value_that_is_offered_is_kept_in_the_config() {
+        for key in SettingKey::ALL {
+            for choice in key.choices() {
+                let is_missing_here = match (key, choice.value) {
+                    (SettingKey::Memory, "mnemopi") => !cfg!(feature = "memory-mnemopi"),
+                    (SettingKey::Observer, "observational") => {
+                        !cfg!(feature = "observer-observational")
+                    }
+                    (SettingKey::ExpandedOutput, _) => true,
+                    _ => false,
+                };
+                let parsed = SettingValue::parse(key, choice.value);
+                assert_eq!(parsed.is_err(), is_missing_here, "{key:?} {choice:?}");
+                let Ok(value) = parsed else {
+                    continue;
+                };
+                let mut cfg = OmsNextConfig::default();
+                value.write_to(&mut cfg);
+                let text = toml::to_string(&cfg).unwrap();
+                let line = if key == SettingKey::BrowserPublicSubresources {
+                    format!(" = {}\n", choice.value)
+                } else {
+                    format!(" = \"{}\"\n", choice.value)
+                };
+                assert!(text.contains(&line), "{key:?} {choice:?}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_of_tools_is_taken_and_a_typing_mistake_is_not() {
+        assert_eq!(
+            SettingValue::parse(SettingKey::ToolPack, "files, Board"),
+            Ok(SettingValue::ToolPack(ToolPackPreset::Custom(vec![
+                "files".to_owned(),
+                "board".to_owned()
+            ])))
+        );
+        let problem = SettingValue::parse(SettingKey::ToolPack, "files,shel").unwrap_err();
+        assert!(problem.contains("`shel`"), "{problem}");
+    }
+}

@@ -19,7 +19,7 @@ use self::unix as system;
 use self::windows as system;
 
 /// Absolute path of a configured command, looked up in `PATH` if it is only a name.
-pub(super) fn find_configured_program(command: &str) -> Result<PathBuf, String> {
+pub(crate) fn find_configured_program(command: &str) -> Result<PathBuf, String> {
     find_program(
         command,
         home_dir().as_deref(),

@@ -14,10 +14,11 @@ use oms_frontend_tui::InteractiveRuntimeUpdate;
 use oms_runtime::DEFAULT_EVENT_CHANNEL_CAPACITY;
 use oms_sdk::TrustedApprovalChannel;
 use tokio::{
-    sync::{Notify, broadcast, mpsc},
+    sync::{Notify, broadcast},
     task::JoinHandle,
 };
 
+use super::ui::Ui;
 use crate::{
     config::{OmsNextConfig, OmsResult},
     runtime_stack::{ActiveRuntimeStack, RuntimeLaunchOptions, build_runtime_stack},
@@ -75,15 +76,11 @@ pub(super) struct LiveStackHandle {
     pub(super) metrics: Arc<TurnForwardMetrics>,
 }
 
-#[expect(
-    clippy::let_underscore_must_use,
-    reason = "telemetry is advisory; a full or closed UI channel may drop a sample"
-)]
 pub(super) async fn launch_live_stack(
     cfg: &OmsNextConfig,
     opts: &RuntimeLaunchOptions,
     approval_impl: Arc<dyn TrustedApprovalChannel>,
-    update_tx: mpsc::Sender<InteractiveRuntimeUpdate>,
+    ui: Ui,
 ) -> OmsResult<LiveStackHandle> {
     let (coord_event_tx, mut coord_event_rx) =
         broadcast::channel::<EngineEvent>(DEFAULT_EVENT_CHANNEL_CAPACITY);
@@ -101,9 +98,13 @@ pub(super) async fn launch_live_stack(
     ))
     .await?;
 
+    // The interface learns which session is open before it gets anything else about it.
+    while let Ok(event) = coord_event_rx.try_recv() {
+        ui.send(InteractiveRuntimeUpdate::Engine(event)).await;
+    }
+
     let metrics = Arc::new(TurnForwardMetrics::new());
     let metrics_for_events = Arc::clone(&metrics);
-    let update_tx_events = update_tx;
 
     let event_forwarder = tokio::spawn(async move {
         let mut turn_started_at = Instant::now();
@@ -130,12 +131,10 @@ pub(super) async fn launch_live_stack(
                                     reason = "approximate token rate for display"
                                 )]
                                 let est_toks = (total_chars as f64) / 4.0;
-                                let _ = update_tx_events.try_send(
-                                    InteractiveRuntimeUpdate::Telemetry {
-                                        tok_per_sec: Some(est_toks / elapsed),
-                                        context_used_tokens: None,
-                                    },
-                                );
+                                ui.send_sample(InteractiveRuntimeUpdate::Telemetry {
+                                    tok_per_sec: Some(est_toks / elapsed),
+                                    context_used_tokens: None,
+                                });
                             }
                             None
                         }
@@ -151,12 +150,10 @@ pub(super) async fn launch_live_stack(
                                     reason = "approximate token rate for display"
                                 )]
                                 let est_toks = (total_chars as f64) / 4.0;
-                                let _ = update_tx_events.try_send(
-                                    InteractiveRuntimeUpdate::Telemetry {
-                                        tok_per_sec: Some(est_toks / elapsed),
-                                        context_used_tokens: None,
-                                    },
-                                );
+                                ui.send_sample(InteractiveRuntimeUpdate::Telemetry {
+                                    tok_per_sec: Some(est_toks / elapsed),
+                                    context_used_tokens: None,
+                                });
                             }
                             None
                         }
@@ -165,11 +162,7 @@ pub(super) async fn launch_live_stack(
                         _ => None,
                     };
 
-                    if update_tx_events
-                        .send(InteractiveRuntimeUpdate::Engine(ev))
-                        .await
-                        .is_err()
-                    {
+                    if !ui.send(InteractiveRuntimeUpdate::Engine(ev)).await {
                         break;
                     }
 

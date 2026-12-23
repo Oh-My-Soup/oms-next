@@ -186,6 +186,14 @@ pub enum ShellSandboxChoice {
 }
 
 impl ShellSandboxChoice {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "workspace" => Some(Self::Workspace),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Workspace => "workspace",
@@ -232,6 +240,17 @@ impl ToolPackPreset {
                     Self::Custom(items)
                 }
             }
+        }
+    }
+
+    /// The text that [`Self::parse`] reads as this pack.
+    pub fn to_config_text(&self) -> String {
+        match self {
+            Self::Standard => "standard".to_owned(),
+            Self::Safe => "safe".to_owned(),
+            Self::Full => "full".to_owned(),
+            Self::None => "none".to_owned(),
+            Self::Custom(items) => items.join(","),
         }
     }
 }
@@ -621,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn an_approval_mode_is_saved_as_the_text_that_selects_it() {
+    fn choices_are_saved_as_the_text_that_selects_them() {
         for choice in [
             ApprovalModeChoice::Default,
             ApprovalModeChoice::PromptAll,
@@ -636,6 +655,9 @@ mod tests {
             let line = format!("approval_mode = \"{}\"\n", choice.as_str());
             assert!(text.contains(&line), "{text}");
             assert_eq!(toml::from_str::<OmsNextConfig>(&text), Ok(config));
+        }
+        for text in ["standard", "safe", "full", "none", "files,board"] {
+            assert_eq!(ToolPackPreset::parse(text).to_config_text(), text);
         }
     }
 }

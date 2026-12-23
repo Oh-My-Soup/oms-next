@@ -1,141 +1,37 @@
 //! Slash commands that choose the provider, the model and its reasoning effort.
 
-use oms_frontend_tui::{InteractiveRuntimeUpdate, NoticeLevel, ThinkingEffort};
+use oms_frontend_tui::{SettingChange, SettingKey, ThinkingEffort};
 use tokio::sync::watch;
 
 use super::{
-    LEAN_CORE_MODEL_LABEL, OFFLINE_MODEL_LABEL, TuiWorkerState,
-    notices::{send_multiline_notice, send_notice},
-    stack_switch::hot_swap_stack,
+    TuiWorkerState,
+    settings::{SettingChanges, apply_setting_changes},
+    stack_switch::{StackChange, StackStart, hot_swap_stack, show_no_runtime},
+    ui::grouped,
 };
 use crate::{
     modules::format_enable_hint,
     providers::{
-        ProviderKind, discover_provider_statuses, parse_model_target_for_provider, provider_name,
-        spec_supports_thinking_effort,
+        ProviderKind, ProviderStatus, ResolvedProviderSpec, discover_provider_statuses,
+        parse_model_target_for_provider, provider_name, spec_supports_thinking_effort,
     },
 };
 
-#[expect(
-    clippy::let_underscore_must_use,
-    reason = "a closed UI receiver means the session is shutting down"
-)]
 pub(super) async fn handle_model_command(
     state: &mut TuiWorkerState,
     arg: &str,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> bool {
     if arg.is_empty() {
-        let statuses = discover_provider_statuses(state.opts.oms_agent_dir.as_deref());
-        let ready: Vec<String> = statuses
-            .iter()
-            .filter(|status| status.compiled && status.configured)
-            .map(|status| format!("{} ({})", status.kind.as_str(), status.default_model))
-            .collect();
-        let active_summary = match &state.active {
-            Some(live) => format!(
-                "Active: {} ({}/{}) · effort={} · ctx={} · source={}",
-                live.stack.provider_spec.display_name,
-                live.stack.provider_spec.provider_id,
-                live.stack.provider_spec.model_id,
-                state.current_effort.as_str(),
-                live.stack.provider_spec.context_window_tokens,
-                live.stack.provider_spec.source
-            ),
-            None => format!(
-                "Active: none ({}) · effort={}",
-                if state.offline {
-                    OFFLINE_MODEL_LABEL
-                } else {
-                    LEAN_CORE_MODEL_LABEL
-                },
-                state.current_effort.as_str()
-            ),
-        };
-        send_notice(
-            &state.update_tx,
-            NoticeLevel::Warning,
-            "MODEL",
-            &active_summary,
-        )
-        .await;
-        let ready_summary = if ready.is_empty() {
-            "Ready providers: none (run `/provider` or `oms-next init`)".to_owned()
-        } else {
-            format!("Ready providers: {}", ready.join(", "))
-        };
-        send_notice(
-            &state.update_tx,
-            NoticeLevel::Warning,
-            "MODEL",
-            &ready_summary,
-        )
-        .await;
+        state.ui.info("MODEL", model_overview(state)).await;
         return false;
     }
-
-    // `/model <effort>` (including routed `Shift+Tab`) updates `thinking_effort_override`
-    // AND hot-rebuilds the live runtime stack so the new effort is genuinely sent on the wire.
+    // `Shift+Tab` in the interface sends this too.
     if let Some(effort) = ThinkingEffort::parse(arg) {
-        let mut next_cfg = state.cfg.clone();
-        effort.as_str().clone_into(&mut next_cfg.thinking_effort);
-        let mut next_opts = state.opts.clone();
-        next_opts.thinking_effort_override = Some(effort.as_str().to_owned());
-
-        if state.active.is_some() {
-            let shutdown = hot_swap_stack(
-                state,
-                next_cfg,
-                next_opts,
-                Some(effort),
-                "MODEL",
-                shutdown_rx,
-            )
-            .await;
-            if !shutdown {
-                if let Some(live) = &state.active {
-                    if !spec_supports_thinking_effort(&live.stack.provider_spec) {
-                        send_notice(
-                            &state.update_tx,
-                            NoticeLevel::Warning,
-                            "MODEL",
-                            &format!(
-                                "Note: active provider/model `{}` ignores reasoning effort `{}` on the wire.",
-                                live.stack.provider_spec.display_name,
-                                effort.as_str()
-                            ),
-                        )
-                        .await;
-                    }
-                }
-            }
-            return shutdown;
-        }
-
-        state.current_effort = effort;
-        state.cfg = next_cfg;
-        state.opts = next_opts;
-        let _ = state
-            .update_tx
-            .send(InteractiveRuntimeUpdate::ChromeUpdate {
-                model_label: None,
-                thinking_effort: Some(effort),
-                context_window_tokens: None,
-                status_label: None,
-            })
-            .await;
-        send_notice(
-            &state.update_tx,
-            NoticeLevel::Warning,
-            "MODEL",
-            &format!("Thinking effort set to `{}`", effort.as_str()),
-        )
-        .await;
-        return false;
+        return switch_effort(state, effort, shutdown_rx).await;
     }
 
     let previous = current_provider(state);
-
     // When the active provider is OpenRouter (whose model IDs routinely carry vendor
     // prefixes like `anthropic/claude-sonnet-4`), preserve distinct vendor prefixes and strip
     // ONLY a matching `openrouter/` outer prefix.
@@ -143,51 +39,203 @@ pub(super) async fn handle_model_command(
         (previous == Some(ProviderKind::OpenRouter.as_str())).then_some(ProviderKind::OpenRouter);
     let (parsed_kind, model_id, parsed_effort) =
         parse_model_target_for_provider(arg, explicit_for_parse);
-    if let Some(kind) = parsed_kind {
-        if !kind.is_compiled() {
-            send_multiline_notice(
-                &state.update_tx,
-                NoticeLevel::Warning,
-                "MODULE",
-                &format_enable_hint(kind.feature_name(), None),
-            )
+    if let Some(kind) = parsed_kind.filter(|kind| !kind.is_compiled()) {
+        state
+            .ui
+            .warning("MODEL", format_enable_hint(kind.feature_name(), None))
             .await;
-            return false;
-        }
+        return false;
     }
 
-    let mut next_cfg = state.cfg.clone();
-    let mut next_opts = state.opts.clone();
+    let mut change = StackChange::none(state);
     if let Some(kind) = parsed_kind {
-        let name = provider_name(kind, arg);
-        if previous != Some(name) {
-            next_opts.endpoint_override = None;
-            next_cfg.endpoint_override = None;
-        }
-        next_opts.provider_override = Some(name.to_owned());
+        choose_provider(&mut change, provider_name(kind, arg), previous);
     }
-    let resolved_model_arg = if model_id.is_empty() {
+    change.opts.model_override = Some(if model_id.is_empty() {
         parsed_kind.map_or_else(|| arg.to_owned(), |kind| kind.default_model().to_owned())
     } else {
         model_id
-    };
-    next_opts.model_override = Some(resolved_model_arg);
+    });
+    if let Some(effort) = parsed_effort.as_deref().and_then(ThinkingEffort::parse) {
+        change.opts.thinking_effort_override = Some(effort.as_str().to_owned());
+        change.effort = Some(effort);
+    }
+    switch_model(state, change, "MODEL", shutdown_rx).await
+}
 
-    let explicit_effort = parsed_effort.as_deref().and_then(ThinkingEffort::parse);
-    if let Some(eff) = explicit_effort {
-        eff.as_str().clone_into(&mut next_cfg.thinking_effort);
-        next_opts.thinking_effort_override = Some(eff.as_str().to_owned());
+/// The name of a model, with its IDs unless they are the name.
+pub(super) fn model_name(spec: &ResolvedProviderSpec) -> String {
+    let id = format!("{}/{}", spec.provider_id, spec.model_id);
+    if spec.display_name == id {
+        id
+    } else {
+        format!("{} ({id})", spec.display_name)
+    }
+}
+
+fn model_overview(state: &TuiWorkerState) -> String {
+    let active = match &state.active {
+        Some(live) => {
+            let spec = &live.stack.provider_spec;
+            format!(
+                "Model: {}\nEffort: {} · context window: {} tokens · selected by: {}",
+                model_name(spec),
+                state.current_effort.as_str(),
+                grouped(spec.context_window_tokens),
+                spec.source
+            )
+        }
+        None => format!(
+            "Model: none ({}) · effort: {}",
+            state.idle_label(),
+            state.current_effort.as_str()
+        ),
+    };
+    let ready: Vec<String> = provider_statuses(state)
+        .into_iter()
+        .filter(|status| status.compiled && status.configured)
+        .map(|status| format!("{} ({})", status.kind.as_str(), status.default_model))
+        .collect();
+    let ready = if ready.is_empty() {
+        "none, see `/provider`".to_owned()
+    } else {
+        ready.join(", ")
+    };
+    format!(
+        "{active}\nProviders that are ready: {ready}\nSwitch with `/model <model>`, `/model <provider>/<model>` or `/model <effort>`."
+    )
+}
+
+fn provider_statuses(state: &TuiWorkerState) -> Vec<ProviderStatus> {
+    discover_provider_statuses(state.opts.oms_agent_dir.as_deref())
+}
+
+/// Use another provider. An endpoint belongs to the provider that it was given for.
+fn choose_provider(change: &mut StackChange, name: &str, previous: Option<&str>) {
+    if previous != Some(name) {
+        change.opts.endpoint_override = None;
+        change.cfg.endpoint_override = None;
+    }
+    change.opts.provider_override = Some(name.to_owned());
+}
+
+async fn switch_model(
+    state: &mut TuiWorkerState,
+    change: StackChange,
+    code: &str,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    match hot_swap_stack(state, change, code, shutdown_rx).await {
+        StackStart::Running => {}
+        StackStart::Failed(_) => return false,
+        StackStart::ShuttingDown => return true,
+    }
+    if let Some(live) = &state.active {
+        let text = format!(
+            "Now using {} with effort {}.",
+            model_name(&live.stack.provider_spec),
+            state.current_effort.as_str()
+        );
+        state.ui.success(code, text).await;
+    }
+    false
+}
+
+/// Show the reasoning effort, or change it for this run. With `save` it also goes into the config.
+pub(super) async fn handle_effort_command(
+    state: &mut TuiWorkerState,
+    arg: &str,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    const CODE: &str = "EFFORT";
+    let levels = SettingKey::ThinkingEffort.choices();
+    if arg.is_empty() {
+        let current = state.current_effort.as_str();
+        let mut lines = vec![format!("Effort: {current}")];
+        lines.extend(levels.iter().map(|level| {
+            let mark = if level.value == current { "▸" } else { " " };
+            format!("{mark} {:<8} {}", level.value, level.description)
+        }));
+        lines.push(
+            "`/effort <level>` changes it for now, and `/effort <level> save` also in the config."
+                .to_owned(),
+        );
+        state.ui.info(CODE, lines.join("\n")).await;
+        return false;
     }
 
-    hot_swap_stack(
-        state,
-        next_cfg,
-        next_opts,
-        explicit_effort,
-        "MODEL",
-        shutdown_rx,
-    )
-    .await
+    let mut words = arg.split_whitespace();
+    let effort = words.next().and_then(ThinkingEffort::parse);
+    match (effort, words.next(), words.next()) {
+        (Some(effort), None, None) => switch_effort(state, effort, shutdown_rx).await,
+        (Some(effort), Some(word), None) if word.eq_ignore_ascii_case("save") => {
+            let change = SettingChange {
+                number: state.applied_change,
+                value: effort.as_str().to_owned(),
+            };
+            let changes = SettingChanges::new(SettingKey::ThinkingEffort, change);
+            let is_ending = Box::pin(apply_setting_changes(state, changes, shutdown_rx)).await;
+            warn_if_effort_is_ignored(state).await;
+            is_ending
+        }
+        _ => {
+            let names: Vec<&str> = levels.iter().map(|level| level.value).collect();
+            state
+                .ui
+                .warning(
+                    CODE,
+                    format!(
+                        "There is no effort `{arg}`. It is one of {}, with `save` behind it to keep it.",
+                        names.join(", ")
+                    ),
+                )
+                .await;
+            false
+        }
+    }
+}
+
+/// Use another effort until the program ends. The new runtime sends it to the model.
+async fn switch_effort(
+    state: &mut TuiWorkerState,
+    effort: ThinkingEffort,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    const CODE: &str = "EFFORT";
+    let mut change = StackChange::none(state);
+    change.opts.thinking_effort_override = Some(effort.as_str().to_owned());
+    change.effort = Some(effort);
+    if state.active.is_some() {
+        match hot_swap_stack(state, change, CODE, shutdown_rx).await {
+            StackStart::Running => {}
+            StackStart::Failed(_) => return false,
+            StackStart::ShuttingDown => return true,
+        }
+    } else {
+        state.opts = change.opts;
+        state.current_effort = effort;
+        show_no_runtime(state).await;
+    }
+    state
+        .ui
+        .success(CODE, format!("Effort is now {}.", effort.as_str()))
+        .await;
+    warn_if_effort_is_ignored(state).await;
+    false
+}
+
+async fn warn_if_effort_is_ignored(state: &TuiWorkerState) {
+    let Some(live) = &state.active else {
+        return;
+    };
+    let spec = &live.stack.provider_spec;
+    if !spec_supports_thinking_effort(spec) {
+        let text = format!(
+            "{} has no reasoning effort, so this changes nothing for it.",
+            spec.display_name
+        );
+        state.ui.warning("EFFORT", text).await;
+    }
 }
 
 /// The name of the provider in use, or of the one that the user chose while none runs.
@@ -204,99 +252,62 @@ pub(super) async fn handle_provider_command(
     arg: &str,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> bool {
+    const CODE: &str = "PROVIDER";
     if arg.is_empty() {
-        let statuses = discover_provider_statuses(state.opts.oms_agent_dir.as_deref());
-        let active_id = state
-            .active
-            .as_ref()
-            .map_or("none", |live| live.stack.provider_spec.provider_id.as_str());
-
-        let compiled_count = statuses.iter().filter(|status| status.compiled).count();
-        let ready_count = statuses
-            .iter()
-            .filter(|status| status.compiled && status.configured)
-            .count();
-
-        send_notice(
-            &state.update_tx,
-            NoticeLevel::Warning,
-            "PROVIDER",
-            &format!(
-                "Active: {active_id} · {compiled_count}/{} compiled · {ready_count} ready · Switch: /provider <name>",
-                statuses.len()
-            ),
-        )
-        .await;
-
-        for chunk in statuses.chunks(3) {
-            let line = chunk
-                .iter()
-                .map(|st| {
-                    let badge = match (st.compiled, st.configured) {
-                        (true, true) => "[compiled][ready]".to_owned(),
-                        (true, false) => {
-                            let hint = st.env_hints.first().map_or("unconfigured", String::as_str);
-                            format!("[compiled][set {hint}]")
-                        }
-                        (false, _) => "[not compiled]".to_owned(),
-                    };
-                    format!("{} {badge}", st.kind.as_str())
-                })
-                .collect::<Vec<_>>()
-                .join("  |  ");
-            send_notice(&state.update_tx, NoticeLevel::Warning, "PROVIDER", &line).await;
-        }
-
-        if compiled_count < statuses.len() {
-            send_notice(
-                &state.update_tx,
-                NoticeLevel::Warning,
-                "PROVIDER",
-                "Enable missing provider: `oms-next module enable provider-<name> && oms-next module apply`",
-            )
-            .await;
-        }
+        state.ui.info(CODE, provider_overview(state)).await;
         return false;
     }
 
     let Some(kind) = ProviderKind::parse(arg) else {
-        let names = ProviderKind::ALL
-            .iter()
-            .map(|kind| kind.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        send_notice(
-            &state.update_tx,
-            NoticeLevel::Warning,
-            "PROVIDER",
-            &format!("Unknown provider `{arg}`. Supported: {names}"),
-        )
-        .await;
+        let names: Vec<&str> = ProviderKind::ALL.iter().map(|kind| kind.as_str()).collect();
+        let text = format!(
+            "There is no provider `{arg}`. The providers are {}.",
+            names.join(", ")
+        );
+        state.ui.warning(CODE, text).await;
         return false;
     };
-
     if !kind.is_compiled() {
-        send_multiline_notice(
-            &state.update_tx,
-            NoticeLevel::Warning,
-            "MODULE",
-            &format_enable_hint(kind.feature_name(), None),
-        )
-        .await;
+        state
+            .ui
+            .warning(CODE, format_enable_hint(kind.feature_name(), None))
+            .await;
         return false;
     }
 
-    let mut next_cfg = state.cfg.clone();
-    let mut next_opts = state.opts.clone();
     let previous = current_provider(state);
     let name = provider_name(kind, arg);
-    if previous != Some(name) {
-        next_opts.endpoint_override = None;
-        next_cfg.endpoint_override = None;
-    }
-    next_opts.provider_override = Some(name.to_owned());
+    let mut change = StackChange::none(state);
+    choose_provider(&mut change, name, previous);
     // The catalog names its own default model.
-    next_opts.model_override = (name == kind.as_str()).then(|| kind.default_model().to_owned());
+    change.opts.model_override = (name == kind.as_str()).then(|| kind.default_model().to_owned());
+    switch_model(state, change, CODE, shutdown_rx).await
+}
 
-    hot_swap_stack(state, next_cfg, next_opts, None, "PROVIDER", shutdown_rx).await
+fn provider_overview(state: &TuiWorkerState) -> String {
+    let active = state
+        .active
+        .as_ref()
+        .map_or("none", |live| live.stack.provider_spec.provider_id.as_str());
+    let statuses = provider_statuses(state);
+    let mut lines = vec![format!("Provider: {active}")];
+    lines.extend(statuses.iter().map(|status| {
+        let readiness = match (status.compiled, status.configured) {
+            (true, true) => "ready".to_owned(),
+            (true, false) => match status.env_hints.first() {
+                Some(hint) => format!("needs {hint}"),
+                None => "needs credentials".to_owned(),
+            },
+            (false, _) => "not in this build".to_owned(),
+        };
+        format!("  {:<12} {readiness}", status.kind.as_str())
+    }));
+    lines.push("Switch with `/provider <name>`.".to_owned());
+    if statuses.iter().any(|status| !status.compiled) {
+        lines.push(
+            "Add one to this build with `oms-next module enable provider-<name> && oms-next module apply`."
+                .to_owned(),
+        );
+    }
+    lines.join("\n")
 }

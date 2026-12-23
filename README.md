@@ -75,6 +75,7 @@ export ANTHROPIC_API_KEY=...
 oms-next module enable anthropic files shell --apply   # save the choice and rebuild
 oms-next doctor                                        # check modules, credentials and sandbox support
 oms-next                                               # open the terminal UI
+oms-next -c                                            # go on with the last session
 oms-next run "Explain what this project does"          # run one turn without the UI
 ```
 

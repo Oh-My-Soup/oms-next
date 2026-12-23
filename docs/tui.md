@@ -2,35 +2,111 @@
 
 Run `oms-next` or `oms-next tui`. Startup options are listed in the [command line reference](cli.md#agent).
 
+```bash
+oms-next         # start a new session
+oms-next -c      # go on with the last one
+oms-next -r      # choose one from a list
+oms-next -r 12   # go on with session 12
+```
+
 ## Slash commands
 
-Type `/` to open the command list.
+Type `/` to open the command list. `/help` shows all commands in groups.
+
+### Sessions
+
+Every session is saved while you work. Its number is what `-r`, `/resume` and `oms-next session list` use.
+
+| Command | Action |
+| --- | --- |
+| `/resume` | Choose a saved session from a list |
+| `/resume <number>`, `/resume last` | Go on with this session, or with the last one besides the open one |
+| `/new`, `/fresh` | Start a new session |
+| `/rename <title>` | Name the session |
+| `/branch` | List the branches of the session |
+| `/branch new` | Copy the conversation into a new branch, and go on there |
+| `/branch <number>` | Go on with another branch |
+| `/fork [title]` | Copy the conversation into a new session, and go on there |
+| `/tree` | Show what the session was forked from, its forks and its branches |
+| `/session` | Show the number, title, branch and age of the session |
+| `/export [path]` | Write the session into a new file of the workspace |
+
+An opened session shows its stored messages, up to the last 1000 of them or 2 MiB of text. The model still gets all of them. If the session was last used in another workspace, a warning says so. It belongs to the current workspace from then on.
+
+`/export` writes `oms-session-<number>.md` unless you give a path. A name that ends with `.jsonl` gives the whole session in the format of [`session export-v4`](cli.md#sessions). It never replaces a file, and refuses a path outside of the workspace or through a symlink.
+
+### Model and agent
 
 | Command | Action |
 | --- | --- |
 | `/model [target]` | Show the active model, or switch. The target is a model ID, `provider/model[:effort]`, or an effort level |
 | `/provider [name]` | List providers, or switch to one with its default model |
+| `/effort [level]`, `/think [level]` | Show or set the reasoning effort. `/effort <level> save` also writes it into the config |
 | `/mode [name]` | Show or set the mode: `normal`, `plan` or `explore`. Plan and explore restrict the agent to read-only access |
 | `/plan` | Switch between plan and normal mode |
 | `/goal [text]` | Show or set the session goal. `/goal clear` removes it |
 | `/btw <question>` | Ask a side question without adding it to the session |
+
+Effort levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`.
+
+### Context and workspace
+
+| Command | Action |
+| --- | --- |
+| `/context` | Show how full the context window is, and what is in it |
 | `/compact` | Shorten the context sent to the model |
-| `/tools` | List active and available tools |
+| `/usage`, `/stats` | Show turns, tool calls, tokens and speed |
 | `/memory [query]` | Show memory status, or search memory |
+| `/tools` | List active and available tools |
 | `/beads` | Show a task summary and the next ready tasks. Requires the `board` module |
 | `/board` | Show the status of the shared board. Requires the `board` module |
-| `/doctor` | Show modules, provider, tools and session details |
-| `/status`, `/session` | Show the session, model, mode, memory, observer and goal |
-| `/theme [name]` | Change the theme |
-| `/shape [name]` | Change the composer shape |
-| `/expand` | Show or hide full tool output and reasoning |
-| `/clear` | Clear the screen. The saved session is not changed |
-| `/help` | List commands |
-| `/quit`, `/exit` | Exit |
 
 `/beads` and `/board` only show information. Use [`oms-next beads`](cli.md#tasks) to change tasks.
 
-Effort levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`.
+### Program
+
+| Command | Action |
+| --- | --- |
+| `/settings` | Open the [settings](#settings) |
+| `/security`, `/permissions` | Show when you are asked, the [tool rules](cli.md#tool-rules), and the sandbox of the system |
+| `/status` | Show the model, mode, memory, observer, approvals and session |
+| `/doctor` | Show modules, provider, tools and session details |
+| `/reload` | Read the config file again. The session, its goal and the options of the command line stay |
+| `/theme [name]` | Change the theme |
+| `/shape [name]` | Change the composer shape |
+| `/copy` | Copy the last answer |
+| `/expand` | Show or hide full tool output and reasoning |
+| `/clear` | Clear the screen. The saved session is not changed |
+| `/hotkeys` | List keyboard shortcuts |
+| `/help` | List commands |
+| `/quit`, `/exit` | Exit |
+
+`/copy` uses `wl-copy`, `xclip` or `xsel` on Linux, `pbcopy` on macOS and `clip.exe` on Windows. Without one of them, or over SSH, it asks your terminal to copy (OSC 52), which not every terminal allows.
+
+## Settings
+
+`/settings` opens a list. A change takes effect at once, or when the active turn ends, and is saved in the active config file. The session stays open.
+
+| Name | Values |
+| --- | --- |
+| `approval` | [`default`, `prompt-all` or `yolo`](cli.md#tool-rules) |
+| `sandbox` | `workspace` or `off`, for shell commands |
+| `browser-subresources` | `true` or `false`, see [browser origins](cli.md#ssh-hosts-and-browser-origins) |
+| `effort` | An effort level |
+| `mode` | `normal`, `plan` or `explore` |
+| `tools` | `standard`, `safe`, `full` or `none`. By name also a list, such as `files,board` |
+| `memory` | `mnemopi`, `local` or `off` |
+| `observer` | `observational` or `off` |
+| `theme`, `shape` | See [below](#themes) |
+| `expanded` | `on` or `off`. Not saved |
+
+The list also shows the default provider and model, the path of the config file, and the denied tools and restricted paths. Change those in the file, then run `/reload`.
+
+`/settings <name> <value>` changes a setting without the list, `/settings <name>` explains it, and `/settings list` prints all of them.
+
+A value from the command line, for example from `--yolo`, holds only for one run. The settings then say what the config has. `--auto-approve` cannot be saved.
+
+The status bar shows `ASK-ALL`, `YOLO` or `AUTO-APPROVE` while you are asked more or less often than by default.
 
 ## Keyboard shortcuts
 
@@ -73,6 +149,21 @@ Pasting text with several lines inserts it without sending. The Windows console 
 | `Enter` | Run the selected command |
 | `Esc` | Close the list |
 
+### Session list and settings
+
+| Key | Action |
+| --- | --- |
+| `Up`, `Down`, `Ctrl+P`, `Ctrl+N` | Move the selection |
+| `Page Up`, `Page Down`, `Home`, `End` | Move further |
+| Any text | Filter the list |
+| `Backspace`, `Ctrl+W`, `Ctrl+U` | Delete a character, a word or the whole filter |
+| `Enter` | Resume the session, or go to the next value |
+| `Left`, `Right` | Previous or next value |
+| `Space` | Next value, when the filter is empty |
+| `Esc` | Close the list. At the start this begins a new session |
+
+An approval prompt hides an open list until you have answered it.
+
 ### Approval prompts
 
 | Key | Action |
@@ -105,4 +196,4 @@ The prompt shows the tool name, permissions and arguments, with known secrets re
 | `field` | Filled field with accent end caps |
 | `rail` | Filled field with one accent rail |
 
-Using `/theme` or `/shape` saves the current theme and shape to the active config file. The `--theme` and `--shape` options alone do not change it.
+Using `/theme`, `/shape` or the settings saves the new theme or shape to the active config file. The `--theme` and `--shape` options alone do not change it.

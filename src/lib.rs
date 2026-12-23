@@ -21,6 +21,7 @@ pub mod ops;
 pub mod provider_listing;
 pub mod providers;
 pub mod runtime_stack;
+pub mod session_resume;
 mod termination;
 mod tool_config;
 pub mod tool_listing;

@@ -8,14 +8,16 @@ mod cli;
 
 use std::{
     io::{self, Write},
+    num::NonZeroU64,
     path::{Path, PathBuf},
     process::ExitCode,
     time::Duration,
 };
 
-use clap::Parser;
 use oms_admin::terminal_text::{clean_terminal_text, escape_json_controls};
-use oms_contracts::ExecutionContextScope;
+use oms_contracts::{ExecutionContextScope, SessionId};
+#[cfg(feature = "frontend-tui")]
+use oms_next::tui::{FirstSession, TuiLaunch};
 use oms_next::{
     beads_command::{BeadsAction, run_beads_cmd},
     config::{
@@ -38,6 +40,7 @@ use oms_next::{
     },
     provider_listing::{run_bedrock_models_cmd, run_providers_cmd},
     runtime_stack::RuntimeLaunchOptions,
+    session_resume::{SessionRequest, choose_session},
     tool_listing::run_tools_cmd,
 };
 use oms_platform_user::{canonicalize, user_name};
@@ -149,15 +152,12 @@ fn approval_mode_override(yolo: bool) -> Option<ApprovalModeChoice> {
 
 #[cfg(feature = "frontend-tui")]
 fn build_launch_options_from_tui(args: &TuiArgs) -> OmsResult<RuntimeLaunchOptions> {
-    if matches!(args.session_id, Some(0)) {
-        return Err("--session-id must be >= 1".to_owned());
-    }
     let explicit_data_dir = args.data_dir.is_some();
     Ok(RuntimeLaunchOptions {
         workspace: args.workspace.clone().unwrap_or_else(default_workspace),
         data_dir: data_dir_or_default(args.data_dir.clone())?,
         explicit_data_dir,
-        session_id: args.session_id,
+        session_id: None,
         branch_id: None,
         require_existing_session: false,
         provider_override: args.provider.clone(),
@@ -176,16 +176,31 @@ fn build_launch_options_from_tui(args: &TuiArgs) -> OmsResult<RuntimeLaunchOptio
     })
 }
 
+/// The session that the options of the terminal UI ask for.
+#[cfg(feature = "frontend-tui")]
+fn first_session(args: &TuiArgs) -> FirstSession {
+    let request = match (args.continue_last, args.resume, args.session_id) {
+        (_, Some(None), _) => return FirstSession::Choose,
+        (_, Some(Some(id)), _) => SessionRequest::Existing(SessionId::new(id.get())),
+        (true, None, _) => SessionRequest::Latest,
+        (false, None, id) => session_by_id(id),
+    };
+    FirstSession::Open(request)
+}
+
+fn session_by_id(id: Option<NonZeroU64>) -> SessionRequest {
+    id.map_or(SessionRequest::New, |id| {
+        SessionRequest::OpenOrCreate(SessionId::new(id.get()))
+    })
+}
+
 fn build_launch_options_from_run(args: &RunArgs) -> OmsResult<RuntimeLaunchOptions> {
-    if matches!(args.session_id, Some(0)) {
-        return Err("--session-id must be >= 1".to_owned());
-    }
     let explicit_data_dir = args.data_dir.is_some();
     Ok(RuntimeLaunchOptions {
         workspace: args.workspace.clone().unwrap_or_else(default_workspace),
         data_dir: data_dir_or_default(args.data_dir.clone())?,
         explicit_data_dir,
-        session_id: args.session_id,
+        session_id: None,
         branch_id: None,
         require_existing_session: false,
         provider_override: args.provider.clone(),
@@ -238,7 +253,7 @@ fn print_note(note: Option<&str>) {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::from_command_line();
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -301,7 +316,10 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
     }
 
     match cli.command {
-        None => dispatch_bare_default(cfg, config_override, json_out).await,
+        None => match cli.tui {
+            Some(args) => dispatch_tui(cfg, config_override, args).await,
+            None => dispatch_bare_default(cfg, config_override, json_out).await,
+        },
         Some(Commands::Tui(args)) => dispatch_tui(cfg, config_override, args).await,
         Some(Commands::Init(args)) => run_init_wizard_with_path(
             &mut cfg,
@@ -355,7 +373,13 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             )
         }
         Some(Commands::Run(args)) => {
-            let opts = build_launch_options_from_run(&args)?;
+            let mut opts = build_launch_options_from_run(&args)?;
+            let request = if args.continue_last {
+                SessionRequest::Latest
+            } else {
+                session_by_id(args.session_id)
+            };
+            print_note(choose_session(request, &mut opts)?.notice());
             print_note(opts.config_yolo_notice(&cfg));
             Box::pin(run_single_turn(&cfg, opts, &args.prompt, json_out)).await
         }
@@ -686,16 +710,14 @@ async fn dispatch_tui(
 ) -> OmsResult<()> {
     #[cfg(feature = "frontend-tui")]
     {
-        let opts = build_launch_options_from_tui(&args)?;
-        Box::pin(oms_next::tui::run_interactive_tui(
-            cfg,
-            config_path,
-            opts,
-            args.offline,
-            args.theme,
-            args.shape,
-        ))
-        .await
+        let launch = TuiLaunch {
+            opts: build_launch_options_from_tui(&args)?,
+            session: first_session(&args),
+            offline: args.offline,
+            theme: args.theme,
+            shape: args.shape,
+        };
+        Box::pin(oms_next::tui::run_interactive_tui(cfg, config_path, launch)).await
     }
 
     #[cfg(not(feature = "frontend-tui"))]
