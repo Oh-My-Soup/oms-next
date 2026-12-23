@@ -9,6 +9,7 @@ use oms_contracts::{
 use oms_frontend_tui::{
     ApprovalIndicator, InteractiveRuntimeUpdate, NoticeLevel, SettingKey, ThinkingEffort,
 };
+use oms_platform_user::canonicalize;
 use oms_storage_sqlite::SqliteSessionStore;
 
 use super::{
@@ -196,6 +197,7 @@ async fn a_session_that_cannot_be_opened_leaves_the_open_one_in_use() {
             true,
         )
         .unwrap();
+    drop(store);
 
     let text = worker.answer("/resume 1", NoticeLevel::Warning).await;
     assert!(text.contains("frozen"), "{text}");
@@ -216,6 +218,7 @@ async fn a_session_that_another_program_has_opened_can_be_resumed_here_again() {
     store
         .replace_lease(SessionId::new(1), writer_id, LeaseEpoch::new(9))
         .unwrap();
+    drop(store);
     worker.prompt("lost").await;
     assert_eq!(worker.stack().coordinator.transcript().len(), 2);
 
@@ -572,7 +575,7 @@ async fn a_session_is_exported_for_people_and_for_an_import() {
     worker.start().await;
     worker.answer("/export", NoticeLevel::Warning).await;
     worker.prompt("first question").await;
-    let workspace = worker.dir.join("workspace").canonicalize().unwrap();
+    let workspace = canonicalize(&worker.dir.join("workspace")).unwrap();
 
     let text = worker.answer("/export", NoticeLevel::Success).await;
     let path = workspace.join("oms-session-1.md");

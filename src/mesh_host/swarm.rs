@@ -305,7 +305,7 @@ mod tests {
         assert!(notices[0].contains("`OMS_MESH_INVITE`"), "{notices:?}");
         drop(alone);
 
-        let _user = desk.bus().register(MemberSpec::operator()).unwrap();
+        let user = desk.bus().register(MemberSpec::operator()).unwrap();
         let command = MeshCommand::parse("token invite --name laptop").unwrap();
         let created = desk.node().execute(&MemberId::operator(), command).await;
         let text = created.unwrap().text;
@@ -317,8 +317,29 @@ mod tests {
             assert!(notices.is_empty(), "{notices:?}");
             assert_eq!(joined.reach(), &at_desk);
             joined.node().connected(SOON).await.unwrap();
+            drop(joined);
         }
-        fs::remove_dir_all(&dir).unwrap();
+        drop(user);
+        drop(desk);
+        // Windows refuses deleting files until background mesh tasks release their handles.
+        let mut last_error = None;
+        for _ in 0..40 {
+            match fs::remove_dir_all(&dir) {
+                Ok(()) => {
+                    last_error = None;
+                    break;
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+        assert!(
+            last_error.is_none(),
+            "failed removing `{}`: {last_error:?}",
+            dir.display()
+        );
     }
 
     #[cfg(feature = "tool-board")]
