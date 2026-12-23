@@ -54,6 +54,14 @@ pub(crate) const NOTHING_SAVED: &str =
     "There is no saved session to continue, so this is a new one.";
 pub(crate) const FROM_ELSEWHERE: &str = "This session is from another workspace. It now belongs to this one, and files that it mentions may not be here.";
 
+/// How the title of a session begins that belongs to a subagent. Such a session can be opened by its
+/// number, but nobody looks for it, so it is in no list of sessions to go on with.
+pub(crate) const SUBAGENT_TITLE: &str = "↳ ";
+
+pub(crate) fn is_subagent_title(title: Option<&str>) -> bool {
+    title.is_some_and(|title| title.starts_with(SUBAGENT_TITLE))
+}
+
 /// Set the session in `opts` to the one that `request` asks for.
 ///
 /// Fails if the session cannot be opened, before anything of the runtime was started.
@@ -65,7 +73,9 @@ pub fn choose_session(
         SessionRequest::New => return Ok(SessionOrigin::New),
         SessionRequest::Latest => {
             let latest = match open_session_store(&opts.data_dir)? {
-                Some(store) => latest_session(&store, &workspace_scope(opts)?, None)?,
+                Some(store) => {
+                    latest_session(&store, &opts.data_dir, &workspace_scope(opts)?, None)?
+                }
                 None => None,
             };
             match latest {
@@ -114,16 +124,27 @@ pub(crate) fn open_session_store(data_dir: &Path) -> OmsResult<Option<SqliteSess
         .map_err(|error| format!("failed to open `{}`: {error}", path.display()))
 }
 
-/// The session that was used last, besides `open`: in the workspace with the scope `here`, or else
-/// in any other.
+/// The session that the user used last, besides `open`: in the workspace with the scope `here`, or
+/// else in any other. `store` is the one of `data_dir`.
 pub(crate) fn latest_session(
     store: &SqliteSessionStore,
+    data_dir: &Path,
     here: &ExecutionContextScope,
     open: Option<SessionId>,
 ) -> OmsResult<Option<SessionHeader>> {
+    // The first connection is busy while it goes through the sessions.
+    let titles = open_session_store(data_dir)?;
+    let is_of_subagent = |header: &SessionHeader| {
+        titles
+            .as_ref()
+            .and_then(|titles| titles.get_title(header.session_id).ok())
+            .is_some_and(|title| is_subagent_title(title.as_deref()))
+    };
     let find = |accepts: &dyn Fn(&SessionHeader) -> bool| {
         store
-            .latest_session(|header| Some(header.session_id) != open && accepts(header))
+            .latest_session(|header| {
+                Some(header.session_id) != open && accepts(header) && !is_of_subagent(header)
+            })
             .map_err(|error| format!("failed looking for the last session: {error}"))
     };
     match find(&|header| !is_from_elsewhere(header, here))? {
@@ -187,6 +208,7 @@ mod tests {
     use oms_store::project_context_scope;
 
     use super::*;
+    use crate::mesh_options::MeshOptions;
 
     /// Two workspaces with one data directory.
     struct Folders(PathBuf);
@@ -253,6 +275,7 @@ mod tests {
                 approval_mode_override: None,
                 explicit_store_modules: Vec::new(),
                 oms_agent_dir: None,
+                mesh: MeshOptions::default(),
             };
             let origin = choose_session(request, &mut opts)?;
             let is_stored = matches!(origin, SessionOrigin::Resumed { .. });
@@ -287,6 +310,8 @@ mod tests {
         folders.save(3, "here", Some("First"));
         folders.save(4, "here", Some("Second"));
         folders.save(5, "elsewhere", Some("Newest"));
+        // Newer still, but not of the user.
+        folders.save(6, "here", Some("↳ Scout: code reader"));
         let latest = folders.choose(SessionRequest::Latest);
         assert_eq!(latest, Ok((resumed(false), Some(4))));
         assert_eq!(

@@ -112,6 +112,7 @@ pub(super) async fn start_stack(
             &opts,
             Arc::clone(&state.approval_impl),
             state.ui.clone(),
+            &state.mesh,
         )) => launched,
     };
     let live = match launched {

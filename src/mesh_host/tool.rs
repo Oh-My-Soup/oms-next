@@ -1,0 +1,322 @@
+//! The tool with which an agent starts subagents and talks to the others: `swarm`, also named
+//! `mesh`.
+
+use std::sync::{Arc, Weak};
+
+use async_trait::async_trait;
+use oms_contracts::{
+    ApprovalSeverity, CapabilitySpec, ConflictFootprint, MountMode, NetworkProtocol,
+    RedirectPolicy, ResourceHandleId, SchedulingClass, SecretHandleId, SpeculationClass,
+    ToolDescriptor, ToolInvocation, ToolOutput,
+};
+use oms_mesh::{
+    address::MemberId,
+    command::{MeshCommand, TOOL_NAMES, tool_schema},
+};
+use oms_sdk::{SdkError, Tool, ToolExecutionContext};
+use serde_json::{Value, json};
+
+use super::{
+    inbox::{Inbox, shortened},
+    swarm::Swarm,
+};
+
+/// Longest output of one call.
+const MAX_OUTPUT_BYTES: usize = 128 * 1024;
+
+const ABOUT: &str = "Work together with other agents. `add` starts a subagent with a task. It runs beside you with at most your rights, and its result comes back to you as a message. `post` writes to a member or to a `#channel`, `read` shows a channel, `wait` waits for an answer, `steer` interrupts a subagent, `kill` ends one, and `status` shows who is there. What others write to you also appears by itself behind the output of your tools. A subagent does not know what you know, so put everything that it needs into its task, and give no two the same files to change. `kill` those that you no longer need.";
+
+/// The tool of one member. All its members use the same swarm, each under its own name.
+pub(super) struct SwarmTool {
+    descriptor: ToolDescriptor,
+    /// Nothing that runs in the swarm keeps it alive.
+    swarm: Weak<Swarm>,
+    member: MemberId,
+    inbox: Arc<Inbox>,
+}
+
+impl SwarmTool {
+    /// The tool under both of its names. Only one of them explains itself, because the model reads
+    /// the descriptions with every request.
+    pub(super) fn under_both_names(
+        swarm: &Weak<Swarm>,
+        inbox: &Arc<Inbox>,
+        member: &MemberId,
+        after_turn: &str,
+    ) -> [Self; 2] {
+        TOOL_NAMES.map(|name| {
+            let (description, input_schema_json) = if name == "swarm" {
+                (format!("{ABOUT} {after_turn}"), tool_schema())
+            } else {
+                (
+                    "Another name of the tool `swarm`, with the same arguments.".to_owned(),
+                    json!({
+                        "type": "object",
+                        "properties": {"op": {"type": "string"}},
+                        "required": ["op"],
+                    }),
+                )
+            };
+            Self {
+                descriptor: ToolDescriptor {
+                    tool_id: name.to_owned(),
+                    description,
+                    input_schema_json,
+                    // It changes no file, so it also works in the modes for reading. The footprint
+                    // keeps its calls in order.
+                    scheduling_class: SchedulingClass::Read,
+                    conflict_footprint: None,
+                    approval_severity: ApprovalSeverity::Low,
+                    speculation_class: SpeculationClass::None,
+                    mount_mode: MountMode::TopLevel,
+                    required_capabilities: Vec::new(),
+                },
+                swarm: Weak::clone(swarm),
+                member: member.clone(),
+                inbox: Arc::clone(inbox),
+            }
+        })
+    }
+
+    async fn run(&self, command: MeshCommand) -> ToolOutput {
+        let waits = match &command {
+            // The model and its provider would keep the secret for ever.
+            MeshCommand::Invite { .. } => {
+                return failure(
+                    "An invitation is a secret, so only the user can create one, with `/swarm token invite`.",
+                );
+            }
+            MeshCommand::Read { channel: None, .. } => true,
+            // What waits here already has left the mailbox, so nothing would end this wait.
+            MeshCommand::Wait { .. } => self.inbox.has_waiting(),
+            _ => false,
+        };
+        if waits {
+            let mail = self.inbox.next_batch();
+            return ToolOutput::text(if mail.is_empty() {
+                "Nothing new.".to_owned()
+            } else {
+                mail.text()
+            });
+        }
+        let Some(swarm) = self.swarm.upgrade() else {
+            return failure("The swarm has ended.");
+        };
+        match swarm.node().execute(&self.member, command).await {
+            Ok(output) => ToolOutput::text(shortened(output.text, MAX_OUTPUT_BYTES)),
+            Err(error) => failure(&error.to_string()),
+        }
+    }
+}
+
+fn failure(text: &str) -> ToolOutput {
+    ToolOutput {
+        is_error: true,
+        ..ToolOutput::text(text)
+    }
+}
+
+fn parse(arguments: &Value) -> Result<MeshCommand, SdkError> {
+    MeshCommand::from_tool(arguments).map_err(|error| SdkError::InvalidArgument(error.to_string()))
+}
+
+/// What a command can do beyond this conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// It only reads or writes messages.
+    Talk,
+    /// It starts a subagent here, which gets a part of the rights of this agent.
+    Subagent,
+    /// It makes another machine do something.
+    OtherMachine,
+    /// It uses the credential of this node, or decides who may do what in the mesh.
+    Credential,
+}
+
+impl Reach {
+    fn of(command: &MeshCommand) -> Self {
+        match command {
+            MeshCommand::Spawn { member, .. } if member.node.is_none() => Self::Subagent,
+            MeshCommand::Spawn { .. } => Self::OtherMachine,
+            MeshCommand::Steer { member, .. } | MeshCommand::Kill { member, .. }
+                if member.node.is_some() =>
+            {
+                Self::OtherMachine
+            }
+            MeshCommand::Expose(Some(_))
+            | MeshCommand::Withdraw(_)
+            | MeshCommand::Call { .. }
+            | MeshCommand::AddRule { .. }
+            | MeshCommand::RemoveRule(_)
+            | MeshCommand::Revoke { .. }
+            | MeshCommand::BumpPolicyEpoch
+            | MeshCommand::Invite { .. }
+            | MeshCommand::RegisterNode { .. }
+            | MeshCommand::Delegate { .. } => Self::Credential,
+            _ => Self::Talk,
+        }
+    }
+
+    /// The rights that the runtime checks, and the user approves, before the call runs. All of them
+    /// need the right to pass rights on, which only agents have that may start others.
+    fn capabilities(self) -> Result<Vec<CapabilitySpec>, SdkError> {
+        const MESH: &str = "mesh://oms";
+        let delegatable = match self {
+            Self::Talk => return Ok(Vec::new()),
+            Self::Subagent => Vec::new(),
+            Self::OtherMachine => vec![CapabilitySpec::NetworkConnect {
+                origin: MESH.to_owned(),
+                protocol: NetworkProtocol::Tcp,
+                redirect_policy: RedirectPolicy::default(),
+            }],
+            Self::Credential => vec![CapabilitySpec::SecretUse {
+                secret_handle: SecretHandleId::new("mesh-credential")?,
+                destination_origin: MESH.to_owned(),
+                operation: "mesh".to_owned(),
+            }],
+        };
+        Ok(vec![CapabilitySpec::Delegate {
+            delegatable,
+            max_depth: 1,
+        }])
+    }
+}
+
+/// Whether a command changes nothing, not even what has been read.
+const fn only_looks(command: &MeshCommand) -> bool {
+    matches!(
+        command,
+        MeshCommand::Help
+            | MeshCommand::Status
+            | MeshCommand::Peers
+            | MeshCommand::ListChannels
+            | MeshCommand::Read {
+                channel: Some(_),
+                ..
+            }
+            | MeshCommand::Expose(None)
+            | MeshCommand::Discover(_)
+            | MeshCommand::ShowPolicy
+            | MeshCommand::ShowToken
+            | MeshCommand::InspectToken(_)
+    )
+}
+
+#[async_trait]
+impl Tool for SwarmTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        self.descriptor.clone()
+    }
+
+    fn invocation_capabilities(&self, arguments: &Value) -> Result<Vec<CapabilitySpec>, SdkError> {
+        Reach::of(&parse(arguments)?).capabilities()
+    }
+
+    /// Calls of one answer take effect in their order: a message can only reach a subagent that
+    /// was started before.
+    fn invocation_footprint(&self, arguments: &Value) -> Option<ConflictFootprint> {
+        let swarm = vec![ResourceHandleId::new("swarm").ok()?];
+        let looks = parse(arguments).is_ok_and(|command| only_looks(&command));
+        let (read_resources, write_resources) = if looks {
+            (swarm, Vec::new())
+        } else {
+            (Vec::new(), swarm)
+        };
+        Some(ConflictFootprint {
+            read_resources,
+            write_resources,
+            exclusive_lock_keys: Vec::new(),
+        })
+    }
+
+    async fn execute(
+        &self,
+        invocation: ToolInvocation,
+        ctx: ToolExecutionContext,
+    ) -> Result<ToolOutput, SdkError> {
+        let command = parse(&invocation.arguments_json)?;
+        let mut cancel = ctx.cancel;
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(SdkError::Cancelled("the turn was cancelled".to_owned())),
+            output = self.run(command) => Ok(output),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_mesh::one::{MeshOne, MeshOneConfig};
+
+    use super::*;
+
+    fn reach(arguments: &Value) -> Reach {
+        Reach::of(&parse(arguments).unwrap_or_else(|error| panic!("{arguments}: {error}")))
+    }
+
+    #[test]
+    fn only_what_goes_beyond_messages_needs_rights() {
+        for (arguments, expected) in [
+            (json!({"op": "status"}), Reach::Talk),
+            (
+                json!({"op": "post", "to": "#main", "text": "hi"}),
+                Reach::Talk,
+            ),
+            (json!({"op": "kill", "member": "Scout"}), Reach::Talk),
+            (json!({"op": "token show"}), Reach::Talk),
+            (
+                json!({"op": "add", "member": "Scout", "task": "look"}),
+                Reach::Subagent,
+            ),
+            (
+                json!({"op": "add", "member": "laptop/Scout", "task": "look"}),
+                Reach::OtherMachine,
+            ),
+            (
+                json!({"op": "steer", "member": "laptop/Scout", "note": "stop"}),
+                Reach::OtherMachine,
+            ),
+            (
+                json!({"op": "call", "service": "mcp://x", "operation": "y"}),
+                Reach::Credential,
+            ),
+            (json!({"op": "policy bump"}), Reach::Credential),
+            (
+                json!({"op": "policy allow", "subject": "*", "caps": "all", "target": "*"}),
+                Reach::Credential,
+            ),
+        ] {
+            assert_eq!(reach(&arguments), expected, "{arguments}");
+            let capabilities = expected.capabilities().unwrap();
+            assert_eq!(capabilities.is_empty(), expected == Reach::Talk);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_that_changes_something_waits_for_the_calls_before_it() {
+        let mesh = MeshOne::start(MeshOneConfig::in_memory()).await.unwrap();
+        let inbox = Inbox::new(mesh.bus().clone(), MemberId::main());
+        let tools =
+            SwarmTool::under_both_names(&Weak::new(), &Arc::new(inbox), &MemberId::main(), "");
+        for tool in &tools {
+            let writes = |arguments: Value| {
+                let footprint = tool.invocation_footprint(&arguments).unwrap();
+                assert_ne!(
+                    footprint.read_resources.is_empty(),
+                    footprint.write_resources.is_empty()
+                );
+                !footprint.write_resources.is_empty()
+            };
+            assert!(!writes(json!({"op": "status"})));
+            assert!(!writes(json!({"op": "read", "channel": "#main"})));
+            for arguments in [
+                json!({"op": "read"}),
+                json!({"op": "wait"}),
+                json!({"op": "add", "member": "Scout", "task": "look"}),
+                json!({"op": "no such thing"}),
+            ] {
+                assert!(writes(arguments.clone()), "{arguments}");
+            }
+        }
+    }
+}

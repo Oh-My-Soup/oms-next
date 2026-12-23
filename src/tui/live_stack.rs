@@ -18,10 +18,15 @@ use tokio::{
     task::JoinHandle,
 };
 
+#[cfg(feature = "mesh")]
+use super::swarm::{SwarmDesk, SwarmNews};
 use super::ui::Ui;
 use crate::{
     config::{OmsNextConfig, OmsResult},
-    runtime_stack::{ActiveRuntimeStack, RuntimeLaunchOptions, build_runtime_stack},
+    runtime_stack::{
+        ActiveRuntimeStack, Client, MeshKeeper, RuntimeLaunchOptions, StackRole,
+        build_runtime_stack,
+    },
 };
 
 const FORWARDER_SYNC_TIMEOUT: Duration = Duration::from_millis(50);
@@ -74,6 +79,11 @@ pub(super) struct LiveStackHandle {
     pub(super) stack: ActiveRuntimeStack,
     pub(super) event_forwarder: JoinHandle<()>,
     pub(super) metrics: Arc<TurnForwardMetrics>,
+    /// `None` if the swarm did not start.
+    #[cfg(feature = "mesh")]
+    pub(super) desk: Option<SwarmDesk>,
+    #[cfg(feature = "mesh")]
+    news: Option<SwarmNews>,
 }
 
 pub(super) async fn launch_live_stack(
@@ -81,6 +91,7 @@ pub(super) async fn launch_live_stack(
     opts: &RuntimeLaunchOptions,
     approval_impl: Arc<dyn TrustedApprovalChannel>,
     ui: Ui,
+    mesh: &MeshKeeper,
 ) -> OmsResult<LiveStackHandle> {
     let (coord_event_tx, mut coord_event_rx) =
         broadcast::channel::<EngineEvent>(DEFAULT_EVENT_CHANNEL_CAPACITY);
@@ -95,6 +106,7 @@ pub(super) async fn launch_live_stack(
         approval_impl,
         Some(coord_event_tx),
         None,
+        StackRole::Main(mesh, Client::TerminalUi),
     ))
     .await?;
 
@@ -102,6 +114,14 @@ pub(super) async fn launch_live_stack(
     while let Ok(event) = coord_event_rx.try_recv() {
         ui.send(InteractiveRuntimeUpdate::Engine(event)).await;
     }
+
+    #[cfg(feature = "mesh")]
+    let desk = stack
+        .swarm
+        .as_ref()
+        .map(|member| SwarmDesk::new(member.swarm(), ui.clone(), stack.redactor.clone()));
+    #[cfg(feature = "mesh")]
+    let news = desk.clone().map(SwarmNews::start);
 
     let metrics = Arc::new(TurnForwardMetrics::new());
     let metrics_for_events = Arc::clone(&metrics);
@@ -186,6 +206,10 @@ pub(super) async fn launch_live_stack(
         stack,
         event_forwarder,
         metrics,
+        #[cfg(feature = "mesh")]
+        desk,
+        #[cfg(feature = "mesh")]
+        news,
     })
 }
 
@@ -194,6 +218,11 @@ pub(super) async fn teardown_live_stack(active: Option<LiveStackHandle>) -> Opti
     let mut live = active?;
     let notices = live.stack.shutdown_gracefully().await.notices();
     drop(live.stack);
+    // The user sees which subagents have ended with it.
+    #[cfg(feature = "mesh")]
+    if let Some(news) = live.news {
+        news.end().await;
+    }
     let abort = live.event_forwarder.abort_handle();
     if tokio::time::timeout(Duration::from_secs(2), live.event_forwarder)
         .await

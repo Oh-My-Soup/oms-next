@@ -51,7 +51,7 @@ impl Ui {
         self.notice(NoticeLevel::Error, code, message.into()).await;
     }
 
-    async fn notice(&self, level: NoticeLevel, code: &str, message: String) {
+    pub(super) async fn notice(&self, level: NoticeLevel, code: &str, message: String) {
         self.send(InteractiveRuntimeUpdate::Notice {
             level,
             code: code.to_owned(),

@@ -71,7 +71,7 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: BedrockCommands,
     },
-    /// List all 11 opt-in tool packs (compiled vs dynamically store-installable).
+    /// List all 12 opt-in tool packs (compiled vs dynamically store-installable).
     Tools,
     /// Inspect active memory backend status or run a recall query.
     Memory {
@@ -171,6 +171,15 @@ pub(crate) struct TuiArgs {
     /// Built-in composer frame shape (`band`, `box`, `claude`, `pi`, `borderless`, `rule`, `field`, `rail`).
     #[arg(long)]
     pub(crate) shape: Option<String>,
+    /// Let other machines join the swarm at this address (`host:port`). Without it no port is open.
+    #[arg(long, value_name = "ADDR", conflicts_with = "mesh_control_plane")]
+    pub(crate) mesh_listen: Option<String>,
+    /// Join the mesh with its control plane at this address (`host:port`). The first time, `OMS_MESH_INVITE` must hold an invitation.
+    #[arg(long, value_name = "ADDR")]
+    pub(crate) mesh_control_plane: Option<String>,
+    /// Name of this machine in the mesh.
+    #[arg(long, value_name = "NAME")]
+    pub(crate) mesh_node_name: Option<String>,
     /// Answer yes to every approval request, also for restricted paths.
     #[arg(long)]
     pub(crate) auto_approve: bool,
@@ -215,7 +224,7 @@ pub(crate) struct InitArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ModuleCommands {
-    /// List all 25 opt-in modules with compile-time and profile status.
+    /// List all 26 opt-in modules with compile-time and profile status.
     List,
     /// Enable one or more opt-in modules in your profile.
     Enable {
@@ -700,6 +709,12 @@ mod tests {
             assert!(args("--yolo").yolo);
             assert!(args("--auto-approve").auto_approve);
             assert!(args("--offline").offline);
+            assert_eq!(
+                args("--mesh-listen 0.0.0.0:7700 --mesh-node-name desk").mesh_listen,
+                Some("0.0.0.0:7700".to_owned())
+            );
+            let joining = args("--mesh-control-plane hub:7700");
+            assert_eq!(joining.mesh_control_plane, Some("hub:7700".to_owned()));
             for options in ["-c", "--continue"] {
                 assert!(args(options).continue_last, "{options}");
             }
@@ -760,6 +775,14 @@ mod tests {
             ("--yolo tui", ErrorKind::ArgumentConflict),
             ("-c doctor", ErrorKind::ArgumentConflict),
             ("-c -r", ErrorKind::ArgumentConflict),
+            (
+                "--mesh-listen 127.0.0.1:0 --mesh-control-plane hub:1",
+                ErrorKind::ArgumentConflict,
+            ),
+            (
+                "run --mesh-listen 127.0.0.1:0 hello",
+                ErrorKind::UnknownArgument,
+            ),
             ("-c --session-id 3", ErrorKind::ArgumentConflict),
             ("tui -r 3 --session-id 3", ErrorKind::ArgumentConflict),
             ("run -c --session-id 3 hello", ErrorKind::ArgumentConflict),

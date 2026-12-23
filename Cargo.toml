@@ -43,6 +43,7 @@ full = [
     "frontend-acp",
     "frontend-tui",
     "memory-mnemopi",
+    "mesh",
     "middleware-core",
     "observer-observational",
 ]
@@ -69,8 +70,9 @@ provider-vertex = ["dep:oms-provider-vertex"]
 provider-openrouter = ["dep:oms-provider-openrouter"]
 provider-xai = ["dep:oms-provider-xai"]
 
-# Opt-in Static Tools (any tool but the MCP bridge can also be loaded from a signed store without compiling it in)
+# Opt-in Static Tools (any tool but the MCP bridge and the mesh can also be loaded from a signed store without compiling it in)
 all-tools = [
+    "mesh",
     "tool-board",
     "tool-browser",
     "tool-dap",
@@ -94,6 +96,9 @@ tool-re-disasm = ["dep:oms-tool-re-disasm"]
 tool-ssh = ["dep:oms-tool-ssh"]
 tool-browser = ["dep:oms-tool-browser"]
 tool-desktop = ["dep:oms-tool-desktop"]
+
+# Opt-in swarm: subagents and their channels in this process, and a zero-trust mesh with other machines
+mesh = ["dep:oms-mesh"]
 
 # Opt-in Memory, Observer, Middleware & Frontends
 memory-mnemopi = ["dep:oms-memory-mnemopi"]
@@ -141,6 +146,9 @@ oms-tool-re-disasm = { path = "../oms-tool-re-disasm", optional = true }
 oms-tool-ssh = { path = "../oms-tool-ssh", optional = true }
 oms-tool-browser = { path = "../oms-tool-browser", optional = true }
 oms-tool-desktop = { path = "../oms-tool-desktop", optional = true }
+
+# Optional swarm of subagents
+oms-mesh = { path = "../oms-mesh/crates/oms-mesh", optional = true }
 
 # Optional Memory, Observer, Middleware & Frontends
 oms-memory-mnemopi = { path = "../oms-memory-mnemopi", optional = true }

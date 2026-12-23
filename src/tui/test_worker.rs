@@ -2,6 +2,8 @@
 
 #[path = "../../tests/support/ollama.rs"]
 mod ollama;
+#[path = "../../tests/support/ollama_server.rs"]
+pub(super) mod ollama_server;
 
 use std::{fs, path::PathBuf, sync::Arc};
 
@@ -18,6 +20,7 @@ use super::{
     LaunchFlags, TuiWorkerState,
     commands::handle_runtime_command,
     live_stack::teardown_live_stack,
+    own_turns::OwnTurns,
     prompt::handle_user_prompt,
     settings::{SettingChanges, apply_setting_changes, snapshot},
     stack_switch::SessionTarget,
@@ -27,7 +30,8 @@ use super::{
 };
 use crate::{
     config::{MemoryBackendChoice, ObserverChoice, OmsNextConfig, ToolPackPreset},
-    runtime_stack::{ActiveRuntimeStack, RuntimeLaunchOptions},
+    mesh_options::MeshOptions,
+    runtime_stack::{ActiveRuntimeStack, MeshKeeper, RuntimeLaunchOptions},
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -85,6 +89,7 @@ impl TestWorker {
             approval_mode_override: None,
             explicit_store_modules: Vec::new(),
             oms_agent_dir: Some(dir.clone()),
+            mesh: MeshOptions::default(),
         };
         let (update_tx, updates) = mpsc::channel(1024);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -101,6 +106,8 @@ impl TestWorker {
             ui: Ui::new(update_tx),
             turn_cancel_rx: watch::channel(None).1,
             active: None,
+            mesh: MeshKeeper::default(),
+            own_turns: OwnTurns::default(),
             current_effort: ThinkingEffort::High,
             offline: false,
             offline_reason: None,
@@ -197,6 +204,18 @@ impl TestWorker {
         // Windows cannot delete files that are open.
         drop(self.state);
         fs::remove_dir_all(&self.dir).unwrap();
+    }
+
+    /// Its folder, what it works with, and what it tells the interface.
+    #[cfg(all(feature = "mesh", feature = "tool-board", feature = "tool-files"))]
+    pub(super) fn into_parts(
+        self,
+    ) -> (
+        PathBuf,
+        TuiWorkerState,
+        mpsc::Receiver<InteractiveRuntimeUpdate>,
+    ) {
+        (self.dir, self.state, self.updates)
     }
 }
 

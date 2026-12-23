@@ -148,11 +148,12 @@ pub(super) async fn announce_session(state: &TuiWorkerState, opening: Opening) {
 
 /// The session that the user names: by its number, or as the last one besides the open one.
 fn find_session(state: &TuiWorkerState, arg: &str) -> OmsResult<SessionHeader> {
-    let store = open_session_store(&state.opts.data_dir)?;
+    let data_dir = &state.opts.data_dir;
+    let store = open_session_store(data_dir)?;
     if arg.eq_ignore_ascii_case("last") {
         let open = state.open_session().map(|(session_id, _)| session_id);
         let latest = match &store {
-            Some(store) => latest_session(store, &workspace_scope(&state.opts)?, open)?,
+            Some(store) => latest_session(store, data_dir, &workspace_scope(&state.opts)?, open)?,
             None => None,
         };
         return latest.ok_or_else(|| "There is no other saved session.".to_owned());

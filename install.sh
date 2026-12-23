@@ -34,6 +34,7 @@ ALL_PROVIDER_FEATURES=(
 
 ALL_TOOL_FEATURES=(
   tool-files
+  tool-edit
   tool-shell
   tool-board
   tool-mcp-bridge
@@ -43,6 +44,7 @@ ALL_TOOL_FEATURES=(
   tool-ssh
   tool-browser
   tool-desktop
+  mesh
 )
 
 ALL_FEATURES=(
@@ -71,7 +73,7 @@ Options:
                                   anthropic  (tui, provider-anthropic, tool-files, tool-shell)
                                   google     (tui, provider-google, tool-files)
                                   local      (tui, provider-ollama, tool-files, tool-board, memory-mnemopi)
-                                  full       (all 24 optional modules)
+                                  full       (all 26 optional modules)
   --release                     Build optimized release binary (default: fast debug build)
   --prefix <dir>                Install prefix (default: $HOME/.local)
   --non-interactive, -y, --yes  Skip interactive prompts
@@ -107,6 +109,7 @@ resolve_module_token() {
     xai|grok|provider-xai|oms-provider-xai) printf '%s\n' "provider-xai" ;;
 
     files|tool-files|oms-tool-files|oms/tool-files) printf '%s\n' "tool-files" ;;
+    edit|hashline|tool-edit|oms-tool-edit|oms/tool-edit) printf '%s\n' "tool-edit" ;;
     shell|tool-shell|oms-tool-shell|oms/tool-shell) printf '%s\n' "tool-shell" ;;
     board|beads|tool-board|oms-tool-board|oms/tool-board) printf '%s\n' "tool-board" ;;
     mcp|mcp-bridge|tool-mcp-bridge|oms-tool-mcp-bridge|oms/tool-mcp-bridge) printf '%s\n' "tool-mcp-bridge" ;;
@@ -116,6 +119,7 @@ resolve_module_token() {
     ssh|tool-ssh|oms-tool-ssh|oms/tool-ssh) printf '%s\n' "tool-ssh" ;;
     browser|tool-browser|oms-tool-browser|oms/tool-browser) printf '%s\n' "tool-browser" ;;
     desktop|tool-desktop|oms-tool-desktop|oms/tool-desktop) printf '%s\n' "tool-desktop" ;;
+    mesh|swarm|oms-mesh) printf '%s\n' "mesh" ;;
 
     mnemopi|memory-mnemopi|oms-memory-mnemopi) printf '%s\n' "memory-mnemopi" ;;
     observational|observer-observational|oms-observer-observational) printf '%s\n' "observer-observational" ;;
@@ -304,8 +308,8 @@ BANNER
   fi
 
   printf '\n5) Static Tools (comma-separated, `none`, or `all-tools`):\n' >&2
-  printf '   files, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, desktop\n' >&2
-  printf '   (Tip: all but mcp can also be installed dynamically from signed stores without compiling them in.)\n' >&2
+  printf '   files, edit, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, desktop, mesh\n' >&2
+  printf '   (Tip: all but mcp and mesh can also be installed dynamically from signed stores without compiling them in.)\n' >&2
   tool_choice="$(prompt_line '   Select static tools' 'none')"
   if [ "$tool_choice" != "none" ]; then
     picked+=("$tool_choice")
@@ -503,7 +507,7 @@ cat <<EOF
 Next steps:
   oms-next              # Launch the 1:1 interactive TUI (or CLI summary if headless)
   oms-next doctor       # Inspect Verus kernels, confinement, providers, tools & modules
-  oms-next module list  # View all 24 opt-in modules and add/remove anytime
+  oms-next module list  # View all 26 opt-in modules and add/remove anytime
   oms-next init         # Re-run the interactive module & provider picker
 EOF
 

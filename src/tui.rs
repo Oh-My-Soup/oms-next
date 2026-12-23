@@ -9,17 +9,23 @@
 mod clipboard;
 mod commands;
 mod export;
+#[cfg(feature = "tool-board")]
+mod forum;
 mod history;
 mod live_stack;
 mod model_commands;
+mod own_turns;
 mod prompt;
 mod reports;
 mod security;
 mod session_commands;
 mod session_list;
 mod settings;
+mod side_commands;
 mod stack_switch;
 mod startup;
+#[cfg(feature = "mesh")]
+mod swarm;
 #[cfg(test)]
 #[cfg(feature = "provider-ollama")]
 mod test_worker;
@@ -45,6 +51,7 @@ use tokio::sync::{mpsc, watch};
 use self::{
     clipboard::run_clipboard,
     live_stack::LiveStackHandle,
+    own_turns::OwnTurns,
     session_commands::{announce_session, send_session_list},
     settings::send_settings,
     stack_switch::SessionTarget,
@@ -58,7 +65,7 @@ use crate::{
         ApprovalModeChoice, ExecutionModeChoice, OmsNextConfig, OmsResult, detect_git_status,
     },
     ops::print_notices,
-    runtime_stack::{RuntimeLaunchOptions, SESSION_SAVE_LIMIT, scrub_with_redactor},
+    runtime_stack::{MeshKeeper, RuntimeLaunchOptions, SESSION_SAVE_LIMIT, scrub_with_redactor},
     session_resume::{
         FROM_ELSEWHERE, NOTHING_SAVED, SessionOrigin, SessionRequest, choose_session,
         open_session_store,
@@ -140,6 +147,9 @@ struct TuiWorkerState {
     /// The run that the user cancels with `Esc`.
     turn_cancel_rx: watch::Receiver<Option<RunId>>,
     active: Option<LiveStackHandle>,
+    /// Keeps the swarm of the session while the runtime is replaced.
+    mesh: MeshKeeper,
+    own_turns: OwnTurns,
     current_effort: ThinkingEffort,
     offline: bool,
     /// Why no model runs. `None` also before the first one was started.
@@ -316,6 +326,8 @@ pub async fn run_interactive_tui(
         ui: ui.clone(),
         turn_cancel_rx,
         active: None,
+        mesh: MeshKeeper::from_environment(),
+        own_turns: OwnTurns::default(),
         current_effort: ThinkingEffort::High,
         offline,
         offline_reason: offline.then(|| OFFLINE_REASON.to_owned()),

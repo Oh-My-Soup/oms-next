@@ -47,8 +47,8 @@ use crate::{
     config::{OmsNextConfig, OmsResult},
     ops::print_notices,
     runtime_stack::{
-        ActiveRuntimeStack, RuntimeLaunchOptions, SESSION_SAVE_LIMIT, StackError,
-        allocate_next_session_id, build_runtime_stack, scrub_with_redactor,
+        ActiveRuntimeStack, Client, MeshKeeper, RuntimeLaunchOptions, SESSION_SAVE_LIMIT,
+        StackError, StackRole, allocate_next_session_id, build_runtime_stack, scrub_with_redactor,
     },
     termination::interrupted,
 };
@@ -180,6 +180,7 @@ impl LiveAcpBackend {
             approval_channel,
             Some(event_tx.clone()),
             None,
+            StackRole::Main(&MeshKeeper::default(), Client::Ide),
         )
         .await
         .map_err(|error| match error {
@@ -576,7 +577,10 @@ mod tests {
     use tokio::{task::JoinHandle, time::timeout};
 
     use super::*;
-    use crate::config::{MemoryBackendChoice, ObserverChoice, ToolPackPreset};
+    use crate::{
+        config::{MemoryBackendChoice, ObserverChoice, ToolPackPreset},
+        mesh_options::MeshOptions,
+    };
 
     /// Options for sessions below `dir` whose provider is at `address`.
     fn launch_options(dir: &Path, address: &str) -> RuntimeLaunchOptions {
@@ -602,6 +606,7 @@ mod tests {
             approval_mode_override: None,
             explicit_store_modules: Vec::new(),
             oms_agent_dir: None,
+            mesh: MeshOptions::default(),
         }
     }
 

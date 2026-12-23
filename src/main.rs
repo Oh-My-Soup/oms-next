@@ -27,6 +27,7 @@ use oms_next::{
     doctor::run_doctor,
     init_wizard::run_init_wizard_with_path,
     memory_command::{run_memory_cmd, run_memory_forget},
+    mesh_options::MeshOptions,
     module_selection::{
         apply_module_selection, remove_replaced_programs, run_module_disable_with_path,
         run_module_enable_with_path, run_module_list,
@@ -173,6 +174,12 @@ fn build_launch_options_from_tui(args: &TuiArgs) -> OmsResult<RuntimeLaunchOptio
         auto_approve: args.auto_approve,
         approval_mode_override: approval_mode_override(args.yolo),
         oms_agent_dir: args.oms_agent_dir.clone(),
+        mesh: MeshOptions {
+            uses_network: true,
+            listen: args.mesh_listen.clone(),
+            control_plane: args.mesh_control_plane.clone(),
+            node_name: args.mesh_node_name.clone(),
+        },
     })
 }
 
@@ -216,6 +223,7 @@ fn build_launch_options_from_run(args: &RunArgs) -> OmsResult<RuntimeLaunchOptio
         auto_approve: args.auto_approve,
         approval_mode_override: approval_mode_override(args.yolo),
         oms_agent_dir: args.oms_agent_dir.clone(),
+        mesh: MeshOptions::default(),
     })
 }
 
@@ -242,6 +250,7 @@ fn build_launch_options_from_acp(args: &AcpArgs) -> OmsResult<RuntimeLaunchOptio
         auto_approve: args.auto_approve,
         approval_mode_override: None,
         oms_agent_dir: args.oms_agent_dir.clone(),
+        mesh: MeshOptions::default(),
     })
 }
 

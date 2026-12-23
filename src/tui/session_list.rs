@@ -7,6 +7,7 @@ use std::{
 
 use oms_contracts::{BranchId, SessionId};
 use oms_frontend_tui::{SessionEntry, format_age};
+use oms_sdk::SdkError;
 use oms_storage_sqlite::{BranchSummary, SessionSummary, SqliteSessionStore};
 
 use super::{
@@ -16,7 +17,7 @@ use super::{
 use crate::{
     config::OmsResult,
     inspection::format_scope_label,
-    session_resume::{is_from_elsewhere, open_session_store, workspace_scope},
+    session_resume::{is_from_elsewhere, is_subagent_title, open_session_store, workspace_scope},
 };
 
 /// Most sessions in the picker.
@@ -33,11 +34,9 @@ pub(super) async fn list_sessions(state: &TuiWorkerState) -> OmsResult<(Vec<Sess
         return Ok((Vec::new(), false));
     };
     // Counting the messages of many long sessions takes a while.
-    let listed = tokio::task::spawn_blocking(move || {
-        store.list_recent_sessions(MAX_LISTED.saturating_add(1))
-    })
-    .await
-    .map_err(|error| format!("the search for sessions stopped: {error}"))?;
+    let listed = tokio::task::spawn_blocking(move || recent_sessions(&store))
+        .await
+        .map_err(|error| format!("the search for sessions stopped: {error}"))?;
     let mut summaries =
         listed.map_err(|error| format!("The saved sessions were not read: {error}"))?;
     let has_more = summaries.len() > MAX_LISTED;
@@ -70,6 +69,21 @@ pub(super) async fn list_sessions(state: &TuiWorkerState) -> OmsResult<(Vec<Sess
         })
         .collect();
     Ok((entries, has_more))
+}
+
+/// The sessions of the user, at least one more than the picker lists if there are so many. Those of
+/// subagents lie between them.
+fn recent_sessions(store: &SqliteSessionStore) -> Result<Vec<SessionSummary>, SdkError> {
+    let mut limit = MAX_LISTED.saturating_add(1);
+    loop {
+        let mut summaries = store.list_recent_sessions(limit)?;
+        let is_all = summaries.len() < limit;
+        summaries.retain(|summary| !is_subagent_title(summary.title.as_deref()));
+        if is_all || summaries.len() > MAX_LISTED {
+            return Ok(summaries);
+        }
+        limit = limit.saturating_mul(4);
+    }
 }
 
 /// One line for each branch. The open one is marked.

@@ -15,6 +15,9 @@ pub mod doctor;
 pub mod init_wizard;
 mod inspection;
 pub mod memory_command;
+#[cfg(feature = "mesh")]
+mod mesh_host;
+pub mod mesh_options;
 pub mod module_selection;
 pub mod modules;
 pub mod ops;

@@ -12,8 +12,8 @@ use super::{
 use crate::{
     modules::format_enable_hint,
     providers::{
-        ProviderKind, ProviderStatus, ResolvedProviderSpec, discover_provider_statuses,
-        parse_model_target_for_provider, provider_name, spec_supports_thinking_effort,
+        ProviderKind, ProviderStatus, ResolvedProviderSpec, choose_model, choose_provider,
+        discover_provider_statuses, provider_name, spec_supports_thinking_effort,
     },
 };
 
@@ -31,34 +31,14 @@ pub(super) async fn handle_model_command(
         return switch_effort(state, effort, shutdown_rx).await;
     }
 
-    let previous = current_provider(state);
-    // When the active provider is OpenRouter (whose model IDs routinely carry vendor
-    // prefixes like `anthropic/claude-sonnet-4`), preserve distinct vendor prefixes and strip
-    // ONLY a matching `openrouter/` outer prefix.
-    let explicit_for_parse =
-        (previous == Some(ProviderKind::OpenRouter.as_str())).then_some(ProviderKind::OpenRouter);
-    let (parsed_kind, model_id, parsed_effort) =
-        parse_model_target_for_provider(arg, explicit_for_parse);
-    if let Some(kind) = parsed_kind.filter(|kind| !kind.is_compiled()) {
-        state
-            .ui
-            .warning("MODEL", format_enable_hint(kind.feature_name(), None))
-            .await;
-        return false;
-    }
-
     let mut change = StackChange::none(state);
-    if let Some(kind) = parsed_kind {
-        choose_provider(&mut change, provider_name(kind, arg), previous);
-    }
-    change.opts.model_override = Some(if model_id.is_empty() {
-        parsed_kind.map_or_else(|| arg.to_owned(), |kind| kind.default_model().to_owned())
-    } else {
-        model_id
-    });
-    if let Some(effort) = parsed_effort.as_deref().and_then(ThinkingEffort::parse) {
-        change.opts.thinking_effort_override = Some(effort.as_str().to_owned());
-        change.effort = Some(effort);
+    let current = current_provider(state);
+    match choose_model(&mut change.cfg, &mut change.opts, arg, current) {
+        Ok(effort) => change.effort = effort.as_deref().and_then(ThinkingEffort::parse),
+        Err(problem) => {
+            state.ui.warning("MODEL", problem).await;
+            return false;
+        }
     }
     switch_model(state, change, "MODEL", shutdown_rx).await
 }
@@ -108,15 +88,6 @@ fn model_overview(state: &TuiWorkerState) -> String {
 
 fn provider_statuses(state: &TuiWorkerState) -> Vec<ProviderStatus> {
     discover_provider_statuses(state.opts.oms_agent_dir.as_deref())
-}
-
-/// Use another provider. An endpoint belongs to the provider that it was given for.
-fn choose_provider(change: &mut StackChange, name: &str, previous: Option<&str>) {
-    if previous != Some(name) {
-        change.opts.endpoint_override = None;
-        change.cfg.endpoint_override = None;
-    }
-    change.opts.provider_override = Some(name.to_owned());
 }
 
 async fn switch_model(
@@ -275,10 +246,10 @@ pub(super) async fn handle_provider_command(
         return false;
     }
 
-    let previous = current_provider(state);
     let name = provider_name(kind, arg);
     let mut change = StackChange::none(state);
-    choose_provider(&mut change, name, previous);
+    let current = current_provider(state);
+    choose_provider(&mut change.cfg, &mut change.opts, name, current);
     // The catalog names its own default model.
     change.opts.model_override = (name == kind.as_str()).then(|| kind.default_model().to_owned());
     switch_model(state, change, CODE, shutdown_rx).await

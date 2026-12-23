@@ -39,6 +39,8 @@ mod model_target;
 ))]
 mod replay;
 mod resolution;
+#[cfg(any(feature = "frontend-tui", feature = "mesh"))]
+mod switch;
 
 #[cfg(feature = "provider-anthropic")]
 mod anthropic;
@@ -71,6 +73,8 @@ pub(crate) use self::discovery::{aws_credential_process_allowed, non_empty_env};
 #[cfg(feature = "observer-observational")]
 pub(crate) use self::endpoints::hide_url_secrets;
 pub(crate) use self::resolution::{ResolvedProviderSpec, resolve_active_provider_spec_with_effort};
+#[cfg(any(feature = "frontend-tui", feature = "mesh"))]
+pub(crate) use self::switch::choose_model;
 pub use self::{
     discovery::{ProviderStatus, discover_provider_statuses},
     kind::ProviderKind,
@@ -80,6 +84,7 @@ pub use self::{
 pub(crate) use self::{
     kind::{provider_name, spec_supports_thinking_effort},
     model_target::parse_model_target_for_provider,
+    switch::choose_provider,
 };
 use crate::config::OmsResult;
 #[cfg(not(all(

@@ -23,7 +23,7 @@ Requires Rust 1.100.1. On Windows you also need the C++ build tools of Visual St
 ```bash
 for repo in oms-next oms-contracts oms-engine oms-platform \
   oms-provider-{openai,anthropic,google,bedrock,ollama,azure,vertex,openrouter,xai} \
-  oms-tool-{files,shell,board,mcp-bridge,lsp,dap,re-disasm,ssh,browser,desktop} \
+  oms-tool-{files,edit,shell,board,mcp-bridge,lsp,dap,re-disasm,ssh,browser,desktop} oms-mesh \
   oms-memory-mnemopi oms-observer-observational oms-middleware-core \
   oms-frontend-{tui,acp}; do
   git clone "https://github.com/Oh-My-Soup/$repo"
@@ -59,7 +59,7 @@ If PowerShell does not run scripts, use `powershell -ExecutionPolicy Bypass -Fil
 
 Presets are `openai`, `anthropic`, `google`, `local` and `full`. Builds are debug unless you pass `--release` or `-Release`. See `./install.sh --help` or `.\install.ps1 -Help` for the other options.
 
-Both installers set `tools = "standard"`, which loads only files, board and shell. For any other tool, run `oms-next module enable <alias>` afterwards.
+Both installers set `tools = "standard"`, which loads only files, edit, board, shell and mesh. For any other tool, run `oms-next module enable <alias>` afterwards.
 
 You can also use Cargo directly. The default build has the terminal UI and no providers or tools.
 
@@ -95,6 +95,7 @@ Use the alias with `oms-next module enable` or the `--modules` option of the ins
 | `openrouter` | [oms-provider-openrouter](https://github.com/Oh-My-Soup/oms-provider-openrouter) | OpenRouter |
 | `xai` | [oms-provider-xai](https://github.com/Oh-My-Soup/oms-provider-xai) | xAI Grok |
 | `files` | [oms-tool-files](https://github.com/Oh-My-Soup/oms-tool-files) | Read files and list directories |
+| `edit` | [oms-tool-edit](https://github.com/Oh-My-Soup/oms-tool-edit) | Edit files, after a check that the agent knows their current content |
 | `shell` | [oms-tool-shell](https://github.com/Oh-My-Soup/oms-tool-shell) | Run shell commands in the workspace |
 | `board` | [oms-tool-board](https://github.com/Oh-My-Soup/oms-tool-board) | Task tracker (beads) and shared board for agents |
 | `mcp` | [oms-tool-mcp-bridge](https://github.com/Oh-My-Soup/oms-tool-mcp-bridge) | MCP client library, adds no tools to a session yet |
@@ -104,6 +105,7 @@ Use the alias with `oms-next module enable` or the `--modules` option of the ins
 | `ssh` | [oms-tool-ssh](https://github.com/Oh-My-Soup/oms-tool-ssh) | Remote commands over SSH, on hosts in your `known_hosts` |
 | `browser` | [oms-tool-browser](https://github.com/Oh-My-Soup/oms-tool-browser) | Browser automation, needs `OMS_BROWSER_CDP_URL` |
 | `desktop` | [oms-tool-desktop](https://github.com/Oh-My-Soup/oms-tool-desktop) | Desktop control against an in-memory simulator |
+| `mesh` | [oms-mesh](https://github.com/Oh-My-Soup/oms-mesh) | [Subagents](docs/cli.md#subagents) that work beside the agent and talk to each other, also on [other machines](docs/cli.md#other-machines) |
 | `mnemopi` | [oms-memory-mnemopi](https://github.com/Oh-My-Soup/oms-memory-mnemopi) | Local memory with ranked recall |
 | `observational` | [oms-observer-observational](https://github.com/Oh-My-Soup/oms-observer-observational) | Session events over WebSocket, set `OMS_OBSERVER_WS_URL` to a `ws://` address |
 | `middleware` | [oms-middleware-core](https://github.com/Oh-My-Soup/oms-middleware-core) | Tool gating in plan and explore modes |
@@ -115,6 +117,8 @@ Use the alias with `oms-next module enable` or the `--modules` option of the ins
 Native tools installed from a signed module store run in separate processes in the sandbox of the system, with no network and no direct access to your files. They do not start if the system cannot sandbox them. Tools compiled into the binary run in the main process.
 
 The commands of the `shell` tool run in a sandbox: they can write to the workspace, and have no network and no access to the rest of your home directory, except installed toolchains. A call can ask for more, which needs your approval. Language servers and debug adapters are confined too, unless you turn that off for one. None of this exists on Windows: there a command, server or adapter runs only if you allow it to run without a sandbox. The commands that `ssh` runs on another machine are not sandboxed. In the config you can choose when you are asked, turn the shell sandbox off, deny tools and restrict paths, see [tool rules](docs/cli.md#tool-rules).
+
+[Subagents](docs/cli.md#subagents) never have more rights than the agent that started them, and when they need an approval, you are asked too. They open no port unless you give them an address. Another machine can join only with an invitation from you, and what it starts on yours can only read the workspace.
 
 API keys come from environment variables or the `~/.oms/agent` catalog. If `models.yml` in that directory exists but cannot be used, or does not have the model that you ask for, `oms-next` stops with an error instead of sending your prompts to another provider. To use another provider, name it with `--provider` or as `default_provider` in `config.toml`. Bedrock also uses the AWS credential chain. Keys are not written to `config.toml`, and the active provider's key, if read from the environment, is redacted from prompts, model output, tool arguments and tool output. Keys shorter than 8 bytes are not redacted, because a placeholder key such as `local` would garble normal text.
 

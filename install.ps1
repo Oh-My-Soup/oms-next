@@ -30,8 +30,8 @@ $ProviderFeatures = @(
     'provider-ollama', 'provider-azure', 'provider-vertex', 'provider-openrouter', 'provider-xai'
 )
 $ToolFeatures = @(
-    'tool-files', 'tool-shell', 'tool-board', 'tool-mcp-bridge', 'tool-lsp', 'tool-dap',
-    'tool-re-disasm', 'tool-ssh', 'tool-browser', 'tool-desktop'
+    'tool-files', 'tool-edit', 'tool-shell', 'tool-board', 'tool-mcp-bridge', 'tool-lsp',
+    'tool-dap', 'tool-re-disasm', 'tool-ssh', 'tool-browser', 'tool-desktop', 'mesh'
 )
 $OtherFeatures = @(
     'memory-mnemopi', 'observer-observational', 'middleware-core', 'frontend-tui', 'frontend-acp'
@@ -52,6 +52,8 @@ $Aliases = @{
     'gemini'        = 'provider-google'
     'grok'          = 'provider-xai'
     'beads'         = 'tool-board'
+    'hashline'      = 'tool-edit'
+    'swarm'         = 'mesh'
     'mcp'           = 'tool-mcp-bridge'
     'mnemopi'       = 'memory-mnemopi'
     'observational' = 'observer-observational'
@@ -62,7 +64,7 @@ $Aliases = @{
 foreach ($feature in $ProviderFeatures) {
     $Aliases[$feature.Substring('provider-'.Length)] = $feature
 }
-foreach ($feature in $ToolFeatures) {
+foreach ($feature in $ToolFeatures -like 'tool-*') {
     $Aliases[$feature.Substring('tool-'.Length)] = $feature
     $Aliases["oms/$feature"] = $feature
 }
@@ -87,7 +89,7 @@ Options:
                              anthropic  (tui, provider-anthropic, tool-files, tool-shell)
                              google     (tui, provider-google, tool-files)
                              local      (tui, provider-ollama, tool-files, tool-board, memory-mnemopi)
-                             full       (all 24 optional modules)
+                             full       (all 26 optional modules)
   -Release                 Build an optimized binary (default: fast debug build)
   -Prefix <dir>            Install prefix (default: %LOCALAPPDATA%\Programs\oms-next)
   -NonInteractive, -y      Do not ask questions
@@ -167,7 +169,7 @@ function Read-Selection {
 
     Write-Host ''
     Write-Host '5) Tools (comma-separated, `none`, or `all-tools`):'
-    Write-Host '   files, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, desktop'
+    Write-Host '   files, edit, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, desktop, mesh'
     $picked += Read-Line '   Select tools' 'none'
 
     Write-Host ''

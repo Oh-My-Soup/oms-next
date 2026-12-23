@@ -1,6 +1,9 @@
 //! Turns `denied_tools` and `restricted_paths` of the user config into the approval policy.
 
-use std::path::{Component, Path, PathBuf, is_separator};
+use std::{
+    iter,
+    path::{Component, Path, PathBuf, is_separator},
+};
 
 use oms_platform_user::{canonicalize, home_dir};
 use oms_runtime::ApprovalPolicyConfig;
@@ -22,7 +25,10 @@ pub(super) fn approval_policy(
     let home = home_dir();
     ApprovalPolicyConfig {
         mode: mode.policy_mode(),
-        user_denied_tools: denied_tools(cfg).map(str::to_owned).collect(),
+        user_denied_tools: denied_tools(cfg)
+            .flat_map(all_names)
+            .map(str::to_owned)
+            .collect(),
         restricted_paths: cfg
             .restricted_paths
             .iter()
@@ -40,6 +46,16 @@ fn denied_tools(cfg: &OmsNextConfig) -> impl Iterator<Item = &str> {
         .iter()
         .map(|name| name.trim())
         .filter(|name| !name.is_empty())
+}
+
+/// `name`, and the other name of the same tool if it has two. Whoever denies one means the tool.
+fn all_names(name: &str) -> impl Iterator<Item = &str> {
+    let other = match name {
+        "mesh" => Some("swarm"),
+        "swarm" => Some("mesh"),
+        _ => None,
+    };
+    iter::once(name).chain(other)
 }
 
 /// A notice for every denied name that no tool has, because such a rule protects nothing.

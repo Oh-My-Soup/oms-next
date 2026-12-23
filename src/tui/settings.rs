@@ -2,7 +2,10 @@
 
 mod value;
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    path::PathBuf,
+};
 
 use oms_frontend_tui::{
     ApprovalIndicator, ComposerShapeId, InteractiveRuntimeUpdate, SettingChange, SettingKey,
@@ -47,21 +50,23 @@ impl SettingChanges {
         self.values.insert(key, change.value);
     }
 
-    /// Add the changes that already wait in the queue, so that going through the values of a
-    /// setting starts one runtime and not one for each value. Returns the first other request.
+    /// Add the changes that are next in line, so that going through the values of a setting starts
+    /// one runtime and not one for each value. The first other request goes back to `waiting`,
+    /// which comes before `requests`.
     pub(super) fn add_waiting(
         &mut self,
+        waiting: &mut VecDeque<WorkerRequest>,
         requests: &mut mpsc::Receiver<WorkerRequest>,
-    ) -> Option<WorkerRequest> {
-        while let Ok(request) = requests.try_recv() {
+    ) {
+        while let Some(request) = waiting.pop_front().or_else(|| requests.try_recv().ok()) {
             match request {
                 WorkerRequest::ChangeSetting { key, change } => self.add(key, change),
                 other @ (WorkerRequest::Prompt(_) | WorkerRequest::Command(_)) => {
-                    return Some(other);
+                    waiting.push_front(other);
+                    return;
                 }
             }
         }
-        None
     }
 
     /// The values that exist, and why the others were refused.
@@ -379,6 +384,7 @@ pub(super) fn snapshot(state: &TuiWorkerState) -> SettingsSnapshot {
         provider.note = Some(format!("in use: {}", spec.provider_name()));
         model.note = Some(format!("in use: {}", spec.model_id));
     }
+    let mesh = &state.opts.mesh;
 
     SettingsSnapshot {
         rows: vec![
@@ -420,6 +426,21 @@ pub(super) fn snapshot(state: &TuiWorkerState) -> SettingsSnapshot {
                 SettingKey::RestrictedPaths,
                 none_or_list(&saved.restricted_paths),
             ),
+            fixed_row(
+                SettingKey::MeshListen,
+                saved.mesh_listen.as_deref(),
+                mesh.listen.as_deref(),
+            ),
+            fixed_row(
+                SettingKey::MeshControlPlane,
+                saved.mesh_control_plane.as_deref(),
+                mesh.control_plane.as_deref(),
+            ),
+            fixed_row(
+                SettingKey::MeshNodeName,
+                saved.mesh_node_name.as_deref(),
+                mesh.node_name.as_deref(),
+            ),
         ],
         approval: indicator(state),
         applied_change: state.applied_change,
@@ -444,6 +465,15 @@ fn choice_row(key: SettingKey, used: &str, saved: &str) -> SettingRow {
     let mut row = SettingRow::editable(key, used);
     if used != saved {
         row.note = Some(format!("only for now, the config has `{saved}`"));
+    }
+    row
+}
+
+/// A setting that is not changed here. The row says if an option of the command line replaces it.
+fn fixed_row(key: SettingKey, saved: Option<&str>, option: Option<&str>) -> SettingRow {
+    let mut row = SettingRow::read_only(key, saved.unwrap_or("not set"));
+    if let Some(option) = option {
+        row.note = Some(format!("in this run `{option}`, from the command line"));
     }
     row
 }
@@ -479,14 +509,17 @@ mod tests {
         ] {
             request_tx.try_send(request).unwrap();
         }
+        let mut waiting = VecDeque::from([setting(SettingKey::ShellSandbox, 0, "off")]);
         let mut changes = SettingChanges::new(SettingKey::ApprovalMode, change(1, "prompt-all"));
-        assert_eq!(changes.add_waiting(&mut requests), Some(prompt));
+        changes.add_waiting(&mut waiting, &mut requests);
+        assert_eq!(waiting, [prompt]);
         assert_eq!(changes.last_number, 3);
         let (values, problems) = changes.check();
         assert_eq!(
             values,
             [
                 SettingValue::ApprovalMode(ApprovalModeChoice::Yolo),
+                SettingValue::ShellSandbox(ShellSandboxChoice::Off),
                 SettingValue::Memory(MemoryBackendChoice::Off),
             ]
         );

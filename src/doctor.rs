@@ -33,10 +33,10 @@ use crate::{
 };
 
 /// Total formally verified Verus kernels in the `Oh-My-Soup` v2 architecture.
-const TOTAL_VERUS_KERNELS: usize = 8;
+const TOTAL_VERUS_KERNELS: usize = 9;
 
-/// Total machine-checked Verus proofs across all 8 kernels.
-const TOTAL_VERUS_PROOFS: usize = 1_329;
+/// Total machine-checked Verus proofs across all 9 kernels.
+const TOTAL_VERUS_PROOFS: usize = 1_522;
 
 #[derive(Debug, Serialize)]
 struct VerusKernelStatus {
@@ -294,6 +294,14 @@ fn verus_kernel_statuses() -> VerusSummary {
             required_feature: Some("memory-mnemopi"),
             runtime_consumer: "oms-memory-mnemopi",
             role: "Mnemopi 5-voice RRF fusion, belief ledger & conservative reward counters",
+        },
+        VerusKernelStatus {
+            name: "oms-mesh-kernel",
+            linked: cfg!(feature = "mesh"),
+            integrated: cfg!(feature = "mesh"),
+            required_feature: Some("mesh"),
+            runtime_consumer: "oms-mesh",
+            role: "swarm wait cycles, wake-ups, mailboxes, delegated rights & replay fences",
         },
     ];
     let linked_kernels = kernels.iter().filter(|kernel| kernel.linked).count();

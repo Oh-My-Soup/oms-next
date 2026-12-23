@@ -59,7 +59,10 @@ impl SettingValue {
             | SettingKey::DefaultModel
             | SettingKey::ConfigPath
             | SettingKey::DeniedTools
-            | SettingKey::RestrictedPaths => {
+            | SettingKey::RestrictedPaths
+            | SettingKey::MeshListen
+            | SettingKey::MeshControlPlane
+            | SettingKey::MeshNodeName => {
                 return Err(format!("`{}` cannot be changed here.", key.name()));
             }
         };

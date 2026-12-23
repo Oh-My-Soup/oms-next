@@ -58,7 +58,7 @@ pub struct ModuleCatalogEntry {
     pub compiled: bool,
 }
 
-/// Complete catalog of all 25 optional `Oh-My-Soup/oms-*` modules with compile-time status.
+/// Complete catalog of all 26 optional `Oh-My-Soup/oms-*` modules with compile-time status.
 pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
     vec![
         // --- Slot 1: Providers (9 independent repos) ---
@@ -143,7 +143,7 @@ pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
             description: "xAI Grok API (regional endpoints, conversation affinity)",
             compiled: cfg!(feature = "provider-xai"),
         },
-        // --- Slot 3: Tools (11 independent repos; all but `mcp` also dynamically loadable from stores) ---
+        // --- Slot 3: Tools (12 independent repos; all but `mcp` and `mesh` also dynamically loadable from stores) ---
         ModuleCatalogEntry {
             feature: "tool-files",
             short_name: "files",
@@ -243,6 +243,15 @@ pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
             description: "Coordinate-safe desktop observation & gated computer use",
             compiled: cfg!(feature = "tool-desktop"),
         },
+        ModuleCatalogEntry {
+            feature: "mesh",
+            short_name: "mesh",
+            repo: "oms-mesh",
+            slot: ModuleSlot::Tool,
+            store_module_id: None,
+            description: "Swarm of subagents with chat channels, also across machines (zero-trust agent mesh)",
+            compiled: cfg!(feature = "mesh"),
+        },
         // --- Slot 2: Memory & Observer ---
         ModuleCatalogEntry {
             feature: "memory-mnemopi",
@@ -304,8 +313,8 @@ pub fn compiled_module_features() -> Vec<&'static str> {
 }
 
 /// Resolve a user-provided name (short alias, feature flag, or repo name) to canonical feature name(s).
-/// Also accepts aliases `beads` -> `tool-board`, `mcp-bridge` -> `tool-mcp-bridge`, `all-providers`,
-/// `all-tools`, and `full`.
+/// Also accepts aliases `beads` -> `tool-board`, `mcp-bridge` -> `tool-mcp-bridge`, `swarm` -> `mesh`,
+/// `all-providers`, `all-tools`, and `full`.
 pub fn resolve_module_features(input: &str) -> OmsResult<Vec<&'static str>> {
     let norm = input.trim().to_ascii_lowercase();
     match norm.as_str() {
@@ -324,6 +333,7 @@ pub fn resolve_module_features(input: &str) -> OmsResult<Vec<&'static str>> {
             .map(|entry| entry.feature)
             .collect()),
         "beads" => Ok(vec!["tool-board"]),
+        "swarm" => Ok(vec!["mesh"]),
         "hashline" | "hashline-edit" => Ok(vec!["tool-edit"]),
         "mcp-bridge" | "oms/tool-mcp-bridge" => Ok(vec!["tool-mcp-bridge"]),
         "gemini" => Ok(vec!["provider-google"]),

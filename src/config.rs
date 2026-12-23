@@ -212,7 +212,7 @@ pub enum ToolPackPreset {
     Standard,
     /// Read-only files + Beads/Board (zero shell execution).
     Safe,
-    /// All compiled tool modules enabled (`files`, `shell`, `board`, `lsp`, `dap`, `re-disasm`, `ssh`, `browser`, `desktop`).
+    /// All compiled tool modules enabled (`files`, `shell`, `board`, `lsp`, `dap`, `re-disasm`, `ssh`, `browser`, `desktop`, `mesh`).
     Full,
     /// Zero built-in tools (chat-only or store-loaded `--module` tools only).
     None,
@@ -321,6 +321,17 @@ pub struct OmsNextConfig {
     /// Whether browser pages may load scripts, images and other files from any public address.
     #[serde(default)]
     pub browser_public_subresources: bool,
+    /// Address (`host:port`) where nodes on other machines can join the swarm of the terminal UI.
+    /// Without it no port is open.
+    #[serde(default)]
+    pub mesh_listen: Option<String>,
+    /// Address of the control plane of a mesh that the terminal UI joins. It wins over
+    /// `mesh_listen`. The invitation comes from `OMS_MESH_INVITE` and never belongs in this file.
+    #[serde(default)]
+    pub mesh_control_plane: Option<String>,
+    /// Name of this node in the mesh.
+    #[serde(default)]
+    pub mesh_node_name: Option<String>,
     /// Built-in TUI theme (`dark`, `light`, `alabaster`, `amethyst`).
     #[serde(default = "default_theme")]
     pub theme: String,
@@ -399,6 +410,9 @@ impl Default for OmsNextConfig {
             ssh_hosts: Vec::new(),
             browser_origins: Vec::new(),
             browser_public_subresources: false,
+            mesh_listen: None,
+            mesh_control_plane: None,
+            mesh_node_name: None,
             theme: default_theme(),
             composer_shape: default_shape(),
             oms_agent_dir: None,

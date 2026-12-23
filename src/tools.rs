@@ -13,13 +13,28 @@
 
 mod assembly;
 mod authority;
+#[cfg(all(
+    feature = "tool-board",
+    any(feature = "frontend-tui", feature = "mesh")
+))]
+mod board_identity;
+
+#[cfg(feature = "tool-board")]
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+#[cfg(feature = "mesh")]
+pub(crate) use self::assembly::{AssembledTools, has_tool_pack};
+#[cfg(all(
+    feature = "tool-board",
+    any(feature = "frontend-tui", feature = "mesh")
+))]
+pub(crate) use self::board_identity::BoardIdentity;
 pub(crate) use self::{assembly::assemble_tools, authority::build_authority_layers};
 
 /// Names of the tools that the packs below can register.
-pub(crate) const BUILT_IN_TOOL_IDS: [&str; 13] = [
+pub(crate) const BUILT_IN_TOOL_IDS: [&str; 15] = [
     "beads",
     "board",
     "browser",
@@ -30,9 +45,11 @@ pub(crate) const BUILT_IN_TOOL_IDS: [&str; 13] = [
     "edit",
     "list_dir",
     "lsp",
+    "mesh",
     "read_file",
     "shell",
     "ssh",
+    "swarm",
 ];
 
 /// Metadata describing an opt-in static (and dynamically loadable) tool pack.
@@ -46,7 +63,7 @@ pub struct ToolPackInfo {
     pub description: &'static str,
 }
 
-/// Complete catalog of all 11 opt-in tool packs with compile-time presence flags.
+/// Complete catalog of all 12 opt-in tool packs with compile-time presence flags.
 pub fn all_tool_infos() -> Vec<ToolPackInfo> {
     vec![
         ToolPackInfo {
@@ -126,7 +143,20 @@ pub fn all_tool_infos() -> Vec<ToolPackInfo> {
             compiled: cfg!(feature = "tool-desktop"),
             description: "Coordinate-safe desktop observation & gated computer use",
         },
+        ToolPackInfo {
+            short_name: "mesh",
+            feature: "mesh",
+            store_module_id: None,
+            compiled: cfg!(feature = "mesh"),
+            description: "Swarm of subagents with chat channels, also across machines",
+        },
     ]
+}
+
+/// Where the board of a data directory is.
+#[cfg(feature = "tool-board")]
+pub(crate) fn board_database(data_dir: &Path) -> PathBuf {
+    data_dir.join("board.sqlite")
 }
 
 /// Whether a list of tools can have this name in it.
@@ -148,6 +178,7 @@ fn normalize_tool_pack_name(raw: &str) -> Option<&'static str> {
         "ssh" | "tool-ssh" | "oms/tool-ssh" => Some("ssh"),
         "browser" | "tool-browser" | "oms/tool-browser" => Some("browser"),
         "desktop" | "tool-desktop" | "oms/tool-desktop" => Some("desktop"),
+        "mesh" | "swarm" | "oms-mesh" => Some("mesh"),
         _ => None,
     }
 }
@@ -157,9 +188,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_tool_infos_lists_eleven_packs() {
+    fn all_tool_infos_lists_twelve_packs() {
         let infos = all_tool_infos();
-        assert_eq!(infos.len(), 11);
+        assert_eq!(infos.len(), 12);
         assert!(infos.iter().any(|info| info.short_name == "files"));
         assert!(infos.iter().any(|info| info.short_name == "edit"));
         assert!(infos.iter().any(|info| info.short_name == "board"));
@@ -185,6 +216,10 @@ mod tests {
             oms_tool_edit::EDIT_TOOL_ID,
             #[cfg(feature = "tool-lsp")]
             oms_tool_lsp::LSP_TOOL_ID,
+            #[cfg(feature = "mesh")]
+            oms_mesh::command::TOOL_NAMES[0],
+            #[cfg(feature = "mesh")]
+            oms_mesh::command::TOOL_NAMES[1],
             #[cfg(feature = "tool-re-disasm")]
             oms_tool_re_disasm::DISASM_TOOL_ID,
             #[cfg(feature = "tool-shell")]

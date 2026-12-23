@@ -87,11 +87,7 @@ pub(super) async fn handle_user_prompt(
         cancel_tx.send_replace(true);
     });
 
-    let turn_res = live
-        .stack
-        .coordinator
-        .run_turn_cancellable(&prompt, cancel_signal)
-        .await;
+    let turn_res = live.stack.run_turn(&prompt, cancel_signal).await;
     cancel_watcher.abort();
 
     match turn_res {
@@ -167,6 +163,9 @@ pub(super) async fn handle_user_prompt(
         }
         Err(err) => {
             state.usage.add_failed_turn(started.elapsed());
+            if matches!(err, RuntimeError::Cancelled) {
+                state.own_turns.stop();
+            }
             // `oms-runtime` unconditionally emits `EngineEvent::TurnFailed` on error.
             // Wait briefly for the forwarder to deliver it; only synthesize a fallback
             // `TurnFailed` if broadcast lag prevented delivery so `Working…` always clears.

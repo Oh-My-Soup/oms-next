@@ -1,16 +1,32 @@
-//! The task that runs prompts, commands and changes of settings, one after the other.
+//! The task that runs prompts, commands and changes of settings, one after the other. Commands
+//! about other agents also run while a turn does.
+
+use std::{collections::VecDeque, future::pending, pin::pin};
 
 use oms_frontend_tui::WorkerRequest;
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    TuiWorkerState,
+    REQUEST_QUEUE, TuiWorkerState,
     commands::handle_runtime_command,
     live_stack::teardown_live_stack,
+    own_turns::NextTurn,
     prompt::handle_user_prompt,
     settings::{SettingChanges, apply_setting_changes, save_setting_changes, send_settings},
+    side_commands::SideCommands,
     wait_for_shutdown,
 };
+
+/// Requests that arrived while a turn was running.
+type Waiting = VecDeque<WorkerRequest>;
+
+/// What the worker does next.
+enum Work {
+    Request(WorkerRequest),
+    /// Another agent has written to the main agent.
+    OwnTurn,
+    End,
+}
 
 /// Work on `requests` until the program ends. Returns what the user should know about the session
 /// that was open.
@@ -19,18 +35,35 @@ pub(super) async fn run_worker(
     mut requests: mpsc::Receiver<WorkerRequest>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Option<String> {
-    let mut waiting = None;
+    let mut waiting = Waiting::new();
     loop {
-        let request = tokio::select! {
+        let work = tokio::select! {
             biased;
-            () = wait_for_shutdown(&mut shutdown_rx) => break,
-            request = next_request(&mut waiting, &mut requests) => request,
-        };
-        let is_ending = match request {
-            Some(WorkerRequest::Prompt(prompt)) => {
-                handle_user_prompt(&mut state, prompt, &mut shutdown_rx).await
+            () = wait_for_shutdown(&mut shutdown_rx) => Work::End,
+            request = next_request(&mut waiting, &mut requests) => {
+                request.map_or(Work::End, Work::Request)
             }
-            Some(WorkerRequest::Command(command)) => {
+            () = main_agent_is_asked(&state) => Work::OwnTurn,
+        };
+        #[cfg(feature = "mesh")]
+        if let (Work::Request(_), Some(live)) = (&work, &state.active) {
+            if let Some(desk) = &live.desk {
+                desk.user_is_here();
+            }
+        }
+        let is_ending = match work {
+            Work::Request(WorkerRequest::Prompt(prompt)) => {
+                state.own_turns.user_is_here();
+                run_turn(
+                    &mut state,
+                    prompt,
+                    &mut requests,
+                    &mut waiting,
+                    &mut shutdown_rx,
+                )
+                .await
+            }
+            Work::Request(WorkerRequest::Command(command)) => {
                 Box::pin(handle_runtime_command(
                     &mut state,
                     &command,
@@ -38,12 +71,32 @@ pub(super) async fn run_worker(
                 ))
                 .await
             }
-            Some(WorkerRequest::ChangeSetting { key, change }) => {
+            Work::Request(WorkerRequest::ChangeSetting { key, change }) => {
                 let mut changes = SettingChanges::new(key, change);
-                waiting = changes.add_waiting(&mut requests);
+                changes.add_waiting(&mut waiting, &mut requests);
                 Box::pin(apply_setting_changes(&mut state, changes, &mut shutdown_rx)).await
             }
-            None => true,
+            Work::OwnTurn => match state.own_turns.next() {
+                // The messages are the prompt.
+                NextTurn::Now => {
+                    run_turn(
+                        &mut state,
+                        String::new(),
+                        &mut requests,
+                        &mut waiting,
+                        &mut shutdown_rx,
+                    )
+                    .await
+                }
+                NextTurn::Later(reason) => {
+                    postpone_turn(&state).await;
+                    if let Some(reason) = reason {
+                        state.ui.info("SWARM", reason).await;
+                    }
+                    false
+                }
+            },
+            Work::End => true,
         };
         if is_ending {
             break;
@@ -66,11 +119,110 @@ pub(super) async fn run_worker(
 }
 
 async fn next_request(
-    waiting: &mut Option<WorkerRequest>,
+    waiting: &mut Waiting,
     requests: &mut mpsc::Receiver<WorkerRequest>,
 ) -> Option<WorkerRequest> {
-    match waiting.take() {
+    match waiting.pop_front() {
         Some(request) => Some(request),
         None => requests.recv().await,
+    }
+}
+
+/// Resolves when another agent has written to the main agent.
+#[cfg(feature = "mesh")]
+async fn main_agent_is_asked(state: &TuiWorkerState) {
+    match state
+        .active
+        .as_ref()
+        .and_then(|live| live.stack.swarm.as_ref())
+    {
+        Some(member) => member.is_asked().await,
+        None => pending().await,
+    }
+}
+
+#[cfg(not(feature = "mesh"))]
+async fn main_agent_is_asked(_: &TuiWorkerState) {
+    pending::<()>().await;
+}
+
+#[cfg_attr(
+    not(feature = "mesh"),
+    expect(
+        clippy::unused_async,
+        unused_variables,
+        reason = "without a swarm nobody writes to the agent"
+    )
+)]
+async fn postpone_turn(state: &TuiWorkerState) {
+    #[cfg(feature = "mesh")]
+    if let Some(member) = state
+        .active
+        .as_ref()
+        .and_then(|live| live.stack.swarm.as_ref())
+    {
+        member.postpone().await;
+    }
+}
+
+/// Run a turn, and beside it the commands that do not need the runtime. All other requests go to
+/// `waiting`. Returns whether the program is ending.
+async fn run_turn(
+    state: &mut TuiWorkerState,
+    prompt: String,
+    requests: &mut mpsc::Receiver<WorkerRequest>,
+    waiting: &mut Waiting,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    let commands = SideCommands::of(state);
+    let mut is_ending_rx = shutdown_rx.clone();
+    let (command_tx, mut command_rx) = mpsc::channel::<String>(REQUEST_QUEUE);
+    let mut side_work = pin!(async {
+        while let Some(command) = command_rx.recv().await {
+            commands.run(&command).await;
+        }
+    });
+    let is_ending = {
+        let mut turn = pin!(handle_user_prompt(state, prompt, shutdown_rx));
+        loop {
+            tokio::select! {
+                biased;
+                is_ending = &mut turn => break is_ending,
+                // It goes on for as long as there can be another command.
+                () = &mut side_work => {}
+                Some(request) = requests.recv(), if waiting.len() < REQUEST_QUEUE => {
+                    if let Some(request) = start_beside(request, waiting, &command_tx) {
+                        waiting.push_back(request);
+                    }
+                }
+            }
+        }
+    };
+    drop(command_tx);
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut is_ending_rx) => true,
+        () = side_work => is_ending,
+    }
+}
+
+/// Run a request beside the turn, or return it if it has to wait.
+fn start_beside(
+    request: WorkerRequest,
+    waiting: &Waiting,
+    commands: &mpsc::Sender<String>,
+) -> Option<WorkerRequest> {
+    // What waits can end the session that the command is meant for.
+    let may_overtake = waiting
+        .iter()
+        .all(|request| matches!(request, WorkerRequest::Prompt(_)));
+    match request {
+        WorkerRequest::Command(command) if may_overtake && SideCommands::include(&command) => {
+            commands
+                .try_send(command)
+                .err()
+                .map(|error| WorkerRequest::Command(error.into_inner()))
+        }
+        request => Some(request),
     }
 }

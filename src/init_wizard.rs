@@ -215,9 +215,11 @@ pub fn run_init_wizard_with_path(
             current_tools.join(",")
         };
         println!("\n5) Static Tools (comma-separated, `none`, or `all-tools`):");
-        println!("   files, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, desktop");
         println!(
-            "   (All but `mcp` can also be installed dynamically from signed stores without compiling them in.)"
+            "   files, edit, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, desktop, mesh"
+        );
+        println!(
+            "   (All but `mcp` and `mesh` can also be installed dynamically from signed stores without compiling them in.)"
         );
         let tools_answer = prompt_stdin_line("   Select static tools", &tools_default)?;
         picked.extend(parse_csv_modules(&tools_answer)?);

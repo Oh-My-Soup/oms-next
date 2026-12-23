@@ -4,22 +4,12 @@ use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use oms_contracts::{AuthorizationDomain, ExecutionContextScope, PolicyEpoch};
 use oms_runtime::{ToolHost, ToolRegistry, WasmComponentConfig};
-#[cfg(any(
-    feature = "tool-board",
-    feature = "tool-browser",
-    feature = "tool-dap",
-    feature = "tool-desktop",
-    feature = "tool-edit",
-    feature = "tool-files",
-    feature = "tool-lsp",
-    feature = "tool-re-disasm",
-    feature = "tool-shell",
-    feature = "tool-ssh"
-))]
 use oms_sdk::Tool;
 use oms_security_runtime::ConfinedFsCapBroker;
 use oms_store::StoreManager;
 
+#[cfg(feature = "tool-board")]
+use super::board_database;
 use super::{all_tool_infos, normalize_tool_pack_name};
 #[cfg(any(
     feature = "tool-browser",
@@ -48,14 +38,31 @@ pub(crate) struct AssembledTools {
     pub skipped_notices: Vec<String>,
 }
 
+#[cfg(feature = "mesh")]
+impl AssembledTools {
+    /// Add a tool that knows more about the session than this module does.
+    pub(crate) fn add(&mut self, tool: Arc<dyn Tool>) -> OmsResult<()> {
+        let name = tool.descriptor().tool_id;
+        register(&mut self.registry, &std::convert::identity, &name, tool)?;
+        self.active_tool_ids.push(name);
+        Ok(())
+    }
+}
+
+/// Whether a session with this selection gets the tools of `pack`, if they are compiled in.
+#[cfg(feature = "mesh")]
+pub(crate) fn has_tool_pack(preset: &ToolPackPreset, pack: &str) -> bool {
+    requested_tool_packs(preset, &mut Vec::new()).contains(&pack)
+}
+
 fn requested_tool_packs(
     preset: &ToolPackPreset,
     skipped_notices: &mut Vec<String>,
 ) -> Vec<&'static str> {
     match preset {
         ToolPackPreset::None => Vec::new(),
-        ToolPackPreset::Safe => vec!["files", "board"],
-        ToolPackPreset::Standard => vec!["files", "edit", "board", "shell"],
+        ToolPackPreset::Safe => with_swarm(vec!["files", "board"]),
+        ToolPackPreset::Standard => with_swarm(vec!["files", "edit", "board", "shell"]),
         ToolPackPreset::Full => vec![
             "files",
             "edit",
@@ -68,6 +75,7 @@ fn requested_tool_packs(
             "browser",
             "desktop",
             "mcp",
+            "mesh",
         ],
         ToolPackPreset::Custom(items) => {
             let mut seen = BTreeSet::new();
@@ -91,6 +99,15 @@ fn requested_tool_packs(
     }
 }
 
+/// Agents can work together wherever that is possible. Without the module, only those are told how
+/// to get it who ask for everything.
+fn with_swarm(mut packs: Vec<&'static str>) -> Vec<&'static str> {
+    if cfg!(feature = "mesh") {
+        packs.push("mesh");
+    }
+    packs
+}
+
 /// Why `pack` is left out when the workspace is the home directory, or `None` if it does not work on
 /// the files of the workspace.
 fn home_directory_notice(pack: &str) -> Option<&'static str> {
@@ -111,7 +128,11 @@ fn home_directory_notice(pack: &str) -> Option<&'static str> {
     }
 }
 
+/// Changes a tool before a session gets it.
+type Adapt<'a> = &'a (dyn Fn(Arc<dyn Tool>) -> Arc<dyn Tool> + Sync);
+
 #[cfg(any(
+    feature = "mesh",
     feature = "tool-board",
     feature = "tool-browser",
     feature = "tool-dap",
@@ -123,16 +144,22 @@ fn home_directory_notice(pack: &str) -> Option<&'static str> {
     feature = "tool-shell",
     feature = "tool-ssh"
 ))]
-fn register(registry: &mut ToolRegistry, name: &str, tool: Arc<dyn Tool>) -> OmsResult<()> {
+fn register(
+    registry: &mut ToolRegistry,
+    adapt: Adapt<'_>,
+    name: &str,
+    tool: Arc<dyn Tool>,
+) -> OmsResult<()> {
     registry
-        .register_static(tool)
+        .register_static(adapt(tool))
         .map_err(|error| format!("failed registering {name} tool: {error}"))
 }
 
 /// Assemble compiled static tools matching `preset` plus any explicit and authorized active
 /// OS-confined modules installed in `store_mgr`.
 ///
-/// `automatic_approval` says that nobody is asked before a call runs.
+/// `automatic_approval` says that nobody is asked before a call runs. `adapt` changes every tool
+/// that is compiled in.
 #[expect(
     clippy::too_many_arguments,
     reason = "the only caller has each of these values on its own, and passes each once"
@@ -166,6 +193,7 @@ pub(crate) async fn assemble_tools(
     explicit_store_modules: &[String],
     cfg: &OmsNextConfig,
     automatic_approval: bool,
+    adapt: Adapt<'_>,
 ) -> OmsResult<AssembledTools> {
     let mut registry = ToolRegistry::new();
     registry.watch_grants(store_mgr.grant_store().clone());
@@ -218,24 +246,21 @@ pub(crate) async fn assemble_tools(
                 };
                 #[cfg(not(feature = "tool-edit"))]
                 let read_tool: Arc<dyn Tool> = Arc::new(oms_tool_files::ReadFileTool);
-                register(&mut registry, "read_file", read_tool)?;
-                register(
-                    &mut registry,
-                    "list_dir",
-                    Arc::new(oms_tool_files::ListDirTool),
-                )?;
+                register(&mut registry, adapt, "read_file", read_tool)?;
+                let list_tool = Arc::new(oms_tool_files::ListDirTool);
+                register(&mut registry, adapt, "list_dir", list_tool)?;
             }
             #[cfg(feature = "tool-edit")]
             "edit" => {
                 let edit_tool = oms_tool_edit::HashlineEditTool::with_store(edit_store.clone());
-                register(&mut registry, "edit", Arc::new(edit_tool))?;
+                register(&mut registry, adapt, "edit", Arc::new(edit_tool))?;
             }
             #[cfg(feature = "tool-board")]
             "board" => {
                 let beads_tool = oms_tool_board::BeadsToolExecutor::new(workspace);
-                register(&mut registry, "beads", Arc::new(beads_tool))?;
+                register(&mut registry, adapt, "beads", Arc::new(beads_tool))?;
 
-                let board_path = data_dir.join("board.sqlite");
+                let board_path = board_database(data_dir);
                 let mut board_cfg = oms_tool_board::BoardStoreConfig::new(board_path.clone());
                 if expose_workspace_root {
                     board_cfg = board_cfg.with_workspace_root(workspace);
@@ -247,7 +272,7 @@ pub(crate) async fn assemble_tools(
                     )
                 })?;
                 let board_tool = oms_tool_board::BoardToolExecutor::new(board_store);
-                register(&mut registry, "board", Arc::new(board_tool))?;
+                register(&mut registry, adapt, "board", Arc::new(board_tool))?;
             }
             #[cfg(feature = "tool-shell")]
             "shell" => {
@@ -259,7 +284,7 @@ pub(crate) async fn assemble_tools(
                     skipped_notices.push(notice.to_owned());
                 }
                 let shell_tool = oms_tool_shell::ShellTool::new(config);
-                register(&mut registry, "shell", Arc::new(shell_tool))?;
+                register(&mut registry, adapt, "shell", Arc::new(shell_tool))?;
             }
             #[cfg(feature = "tool-lsp")]
             "lsp" => {
@@ -270,7 +295,7 @@ pub(crate) async fn assemble_tools(
                     &mut skipped_notices,
                 )));
                 processes.watch_language_servers(Arc::clone(&lsp_tool));
-                register(&mut registry, "lsp", lsp_tool)?;
+                register(&mut registry, adapt, "lsp", lsp_tool)?;
             }
             #[cfg(feature = "tool-dap")]
             "dap" => {
@@ -281,13 +306,13 @@ pub(crate) async fn assemble_tools(
                     &mut skipped_notices,
                 )));
                 processes.watch_debug_adapters(Arc::clone(&dap_tool));
-                register(&mut registry, "dap", dap_tool)?;
+                register(&mut registry, adapt, "dap", dap_tool)?;
             }
             #[cfg(feature = "tool-re-disasm")]
             "re-disasm" => {
                 let config = oms_tool_re_disasm::DisasmToolConfig::new(workspace);
                 let disasm_tool = oms_tool_re_disasm::DisasmTool::new(config);
-                register(&mut registry, "disasm", Arc::new(disasm_tool))?;
+                register(&mut registry, adapt, "disasm", Arc::new(disasm_tool))?;
             }
             #[cfg(feature = "tool-ssh")]
             "ssh" => {
@@ -297,7 +322,7 @@ pub(crate) async fn assemble_tools(
                     automatic_approval,
                     &mut skipped_notices,
                 ));
-                register(&mut registry, "ssh", Arc::new(ssh_tool))?;
+                register(&mut registry, adapt, "ssh", Arc::new(ssh_tool))?;
             }
             #[cfg(feature = "tool-browser")]
             "browser" => {
@@ -313,7 +338,7 @@ pub(crate) async fn assemble_tools(
                             automatic_approval,
                             &mut skipped_notices,
                         ));
-                    register(&mut registry, "browser", Arc::new(browser_tool))?;
+                    register(&mut registry, adapt, "browser", Arc::new(browser_tool))?;
                 } else {
                     skipped_notices.push(
                         "Skipped `browser` tool: set `OMS_BROWSER_CDP_URL` (e.g. `ws://127.0.0.1:9222/devtools/browser`) to attach a CDP browser."
@@ -331,8 +356,8 @@ pub(crate) async fn assemble_tools(
                 let observe_tool =
                     oms_tool_desktop::DesktopObserveTool::new(Arc::clone(&supervisor));
                 let desktop_tool = oms_tool_desktop::DesktopTool::from_supervisor(supervisor);
-                register(&mut registry, "desktop_observe", Arc::new(observe_tool))?;
-                register(&mut registry, "desktop", Arc::new(desktop_tool))?;
+                register(&mut registry, adapt, "desktop_observe", Arc::new(observe_tool))?;
+                register(&mut registry, adapt, "desktop", Arc::new(desktop_tool))?;
             }
             #[cfg(feature = "tool-mcp-bridge")]
             "mcp" => skipped_notices.push(format!(
@@ -340,6 +365,7 @@ pub(crate) async fn assemble_tools(
                 oms_tool_mcp_bridge::MODULE_ID,
                 oms_tool_mcp_bridge::MCP_PROTOCOL_VERSION,
             )),
+            // The caller adds the tool of the pack `mesh`.
             _ => {}
         }
     }
@@ -457,6 +483,7 @@ mod tests {
                 &[],
                 &OmsNextConfig::default(),
                 false,
+                &std::convert::identity,
             )
             .await
             .unwrap()

@@ -272,11 +272,7 @@ pub(super) async fn run_prompt(
     // calls ended.
     steering_guard.turn_starts();
     let turn_res = {
-        let mut turn = pin!(
-            stack
-                .coordinator
-                .run_turn_cancellable(&prompt_text, cancel_signal)
-        );
+        let mut turn = pin!(stack.run_turn(&prompt_text, cancel_signal));
         tokio::select! {
             biased;
             result = &mut turn => result,

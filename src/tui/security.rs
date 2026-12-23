@@ -55,8 +55,9 @@ pub(super) async fn handle_security_command(state: &TuiWorkerState) {
         format!("  SSH               {ssh}"),
         format!("  Browser           {browser}"),
         format!("  Files of a page   {public_files}"),
-        "Sandbox of this system for modules and shell commands".to_owned(),
     ];
+    lines.extend(swarm_lines(state));
+    lines.push("Sandbox of this system for modules and shell commands".to_owned());
     let sandbox = sandbox_lines();
     match &sandbox {
         Ok([backend, enforced, missing]) => lines.extend([
@@ -82,6 +83,69 @@ pub(super) async fn handle_security_command(state: &TuiWorkerState) {
             )
             .await;
     }
+}
+
+/// What subagents may do, and how far the swarm reaches.
+#[cfg(feature = "mesh")]
+fn swarm_lines(state: &TuiWorkerState) -> Vec<String> {
+    use crate::{
+        mesh_host::MAX_SUBAGENTS,
+        mesh_options::{MeshReach, MeshSettings},
+    };
+
+    let member = state
+        .active
+        .as_ref()
+        .and_then(|live| live.stack.swarm.as_ref());
+    let (reach, addresses) = if let Some(member) = member {
+        (member.swarm().reach().clone(), member.swarm().addresses())
+    } else {
+        let settings = MeshSettings::new(&state.cfg, &state.opts.mesh);
+        (settings.reach, Vec::new())
+    };
+    let mut lines = vec![
+        "Subagents".to_owned(),
+        format!(
+            "  Rights            at most {MAX_SUBAGENTS} at a time, none with more rights than the agent that started it"
+        ),
+        "  Questions         come to you as well, with the name of the subagent in front"
+            .to_owned(),
+    ];
+    let others = match reach {
+        MeshReach::Process => {
+            lines.push(
+                "  Other machines    none: the swarm stays in this process and has no open port"
+                    .to_owned(),
+            );
+            return lines;
+        }
+        MeshReach::Listen(address) => {
+            let address = if addresses.is_empty() {
+                address
+            } else {
+                addresses.join(", ")
+            };
+            format!("can join at {address} (`mesh_listen`) with an invitation from you")
+        }
+        MeshReach::Join(address) => {
+            format!("those of the mesh at {address} (`mesh_control_plane`)")
+        }
+    };
+    lines.extend([
+        format!("  Other machines    {others}"),
+        "  What they may do  only what a rule of the mesh allows, see `/swarm policy`. Subagents that they start here can only read the workspace"
+            .to_owned(),
+        "  Agents here       write to members of other machines without a question".to_owned(),
+    ]);
+    lines
+}
+
+#[cfg(not(feature = "mesh"))]
+fn swarm_lines(_: &TuiWorkerState) -> Vec<String> {
+    vec![
+        "Subagents".to_owned(),
+        "  Rights            this build has no subagents (module `mesh`)".to_owned(),
+    ]
 }
 
 /// What a tool can reach whose calls name a host. The list from the config is the limit only while

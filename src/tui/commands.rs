@@ -17,6 +17,7 @@ use super::{
         handle_resume_command, handle_session_command, handle_tree_command,
     },
     settings::handle_reload_command,
+    side_commands::SideCommands,
     stack_switch::{StackChange, StackStart, hot_swap_stack, show_no_runtime},
     ui::{counted, grouped},
     usage::{handle_context_command, handle_usage_command},
@@ -24,19 +25,27 @@ use super::{
 };
 use crate::{config::ExecutionModeChoice, runtime_stack::scrub_with_redactor};
 
+/// The name of a command in lower case, and what stands behind it.
+pub(super) fn split_command(command: &str) -> (String, &str) {
+    let command = command.trim();
+    let (name, arg) = command
+        .split_once(char::is_whitespace)
+        .unwrap_or((command, ""));
+    (name.to_ascii_lowercase(), arg.trim())
+}
+
 /// Run one command. Returns whether the program is ending.
 pub(super) async fn handle_runtime_command(
     state: &mut TuiWorkerState,
     raw_cmd: &str,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> bool {
-    let trimmed = raw_cmd.trim();
-    let (name, arg) = trimmed
-        .split_once(char::is_whitespace)
-        .unwrap_or((trimmed, ""));
-    let arg = arg.trim();
-
-    match name.to_ascii_lowercase().as_str() {
+    if SideCommands::include(raw_cmd) {
+        SideCommands::of(state).run(raw_cmd).await;
+        return false;
+    }
+    let (name, arg) = split_command(raw_cmd);
+    match name.as_str() {
         "/model" => return Box::pin(handle_model_command(state, arg, shutdown_rx)).await,
         "/provider" | "/providers" => {
             return Box::pin(handle_provider_command(state, arg, shutdown_rx)).await;

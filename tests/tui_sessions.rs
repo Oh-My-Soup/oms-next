@@ -7,6 +7,8 @@
 
 #[path = "support/ollama.rs"]
 mod ollama;
+#[path = "support/ollama_server.rs"]
+mod ollama_server;
 #[path = "support/terminal.rs"]
 mod terminal;
 #[path = "support/user_dirs.rs"]

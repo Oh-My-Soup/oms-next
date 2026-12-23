@@ -16,7 +16,7 @@ The options of `tui` also work without a command, for example `oms-next -c` or `
 | Linux and macOS | Windows | Contents |
 | --- | --- | --- |
 | `~/.config/oms-next/config.toml` | `%APPDATA%\oms-next\config.toml` | Enabled modules, model and UI preferences |
-| `~/.local/share/oms-next` | `%LOCALAPPDATA%\oms-next` | Sessions, memory and installed store modules |
+| `~/.local/share/oms-next` | `%LOCALAPPDATA%\oms-next` | Sessions, memory, installed store modules, and the keys of a [mesh](#other-machines) |
 | `~/.local/share/oms` | `%LOCALAPPDATA%\oms` | Grants for store modules, shared with the `oms` command |
 | `~/.local/bin/oms-next` | `%LOCALAPPDATA%\Programs\oms-next\bin\oms-next.exe` | The program that `module apply` installs |
 
@@ -73,7 +73,7 @@ shell_sandbox = "workspace"
 | Key | Effect |
 | --- | --- |
 | `approval_mode` | When you are asked before a tool runs. `default`: if it changes something, runs a program, uses a secret or leaves your machine. `prompt-all`: always. `yolo`: never, except for restricted paths. `--yolo` turns the last one on for one run. There is no key for `--auto-approve` |
-| `denied_tools` | Tools that are always refused, also with `--yolo` and `--auto-approve`. Use the names that `/tools` shows, for example `read_file` or `shell` |
+| `denied_tools` | Tools that are always refused, also with `--yolo` and `--auto-approve`. Use the names that `/tools` shows, for example `read_file` or `shell`. `swarm` and `mesh` are one tool, so each name denies both |
 | `restricted_paths` | A call that names a path in one of these places always asks, also with `--yolo`. Paths are relative to the workspace, absolute, or start with `~/`, and upper and lower case count as the same. A path that cannot be compared, for example one with `..`, asks too. So does a store module that can use files and names no path, or a folder that contains one of these places |
 | `shell_sandbox` | `workspace` (default) or `off`. With `off`, shell commands have all your rights. With `workspace`, a single command can ask to run without the sandbox, and the prompt then says `NO SANDBOX`. `--auto-approve` and `--yolo` refuse that |
 | `shell_program` | Absolute path of the POSIX shell that runs the commands. The default is `/bin/sh`, and on Windows the `bash.exe` of Git for Windows |
@@ -168,10 +168,13 @@ oms-next acp --workspace . --tools standard
 | `--yolo` | `tui`, `run` | Skip approval prompts, except for [restricted paths](#tool-rules). Wins over `approval_mode` in the config |
 | `--theme <name>`, `--shape <name>` | `tui` | [Appearance](tui.md#themes) for this session |
 | `--offline` | `tui` | Start without a provider |
+| `--mesh-listen <addr>` | `tui` | Let [other machines](#other-machines) join at this address |
+| `--mesh-control-plane <addr>` | `tui` | Join the mesh of [another machine](#other-machines) |
+| `--mesh-node-name <name>` | `tui` | Name of this machine in the mesh |
 
 Only one of `-c`, `-r` and `--session-id` can be used. A resumed session that was last used in another workspace belongs to the current one from then on.
 
-`standard` is files, board and shell. `safe` allows only file reads, so the board tools are loaded but refused. `full` is every tool. Only tools that are compiled in are loaded.
+`standard` is files, edit, board, shell and mesh. `safe` allows only file reads, also for subagents, so the board tools are loaded but refused. `full` is every tool. Only tools that are compiled in are loaded.
 
 `run` and `acp` cannot ask for approval, so they deny any request that needs it unless you pass `--auto-approve` (or `--yolo` with `run`), or set `approval_mode = "yolo"`.
 
@@ -182,6 +185,53 @@ SIGINT, SIGTERM and SIGHUP end `tui`, `run` and `acp`, cancel the active turn an
 With the `observational` module and an address for it, `tui`, `run` and `acp` say at exit how many events did not reach the server, and why. `/status` shows the count of the open session, and `oms-next doctor` that of the last one.
 
 `run` removes terminal control sequences from model and tool text before printing it. With `--json` the answer keeps them, escaped.
+
+## Subagents
+
+With the `mesh` module, the agent can start other agents and give each of them a task. A subagent works beside the agent, in a session of its own, and its result comes back by itself. They can all write to each other, directly or in channels such as `#main`. In the terminal UI [you can take part](tui.md#other-agents).
+
+- The tool for this is `swarm`, also named `mesh`. Starting a subagent needs no approval. To keep the agent from it, add `swarm` to [`denied_tools`](#tool-rules).
+- A subagent has at most the rights of the agent that started it, and the same tools and [tool rules](#tool-rules). When it needs an approval, the same happens as for that agent. In the terminal UI, the prompt then begins with `Subagent <name>:`.
+- It uses the model of that agent, unless it is started with another one, given as `provider/model[:effort]`.
+- At most 16 subagents run at a time. One that is allowed to can start others, down to the third level. A turn of a subagent ends after 64 requests to the model.
+- With the `board` module, a subagent starts with what the board knows about its task: what has worked, and which mistakes to avoid. It writes to the board under its own name, and can vote on what others wrote.
+- `session list` shows the sessions of subagents with `↳` in front of the title. `-c` and the lists to choose from leave them out.
+
+All subagents end with the session, and with `run` after its turn. With `acp`, a result that comes after the turn waits for your next prompt.
+
+### Other machines
+
+A swarm stays in its process and opens no port, unless you start the terminal UI with an address. Then members of other machines can take part, and have names such as `laptop/Scout`.
+
+Start the first machine with an address:
+
+```bash
+oms-next --mesh-listen 0.0.0.0:7946
+```
+
+Create an invitation there with `/swarm token invite --name laptop --caps discover,send-a2a,spawn-worker`. It works once, for one hour, and says what the other machine may do. Join with it from the second one:
+
+```bash
+export OMS_MESH_INVITE="omsmesh-invite1-..."   # line breaks from copying do no harm
+oms-next --mesh-control-plane first-machine:7946
+```
+
+Later the second machine needs only the address.
+
+| Key in `config.toml` | Option | Description |
+| --- | --- | --- |
+| `mesh_listen` | `--mesh-listen` | Other machines can join at this address, given as `host:port` |
+| `mesh_control_plane` | `--mesh-control-plane` | Address of the machine whose mesh this one joins. If the config has both addresses, this one counts |
+| `mesh_node_name` | `--mesh-node-name` | Name of this machine when it is new in a mesh. A name in the invitation wins. The default is `home` for the machine that listens |
+
+An address on the command line replaces both of the config. If the connection fails, the terminal UI says why, and the swarm stays in its process.
+
+- The rules of the mesh say what another machine may do on yours, and nothing is allowed without one. `/swarm policy` shows them.
+- A subagent that somebody on another machine starts on yours can only read the workspace. It gets nothing from the board, and with `--auto-approve` everything that needs an approval is denied. Still, it can send away what it reads, so give `spawn-worker` only to machines that you trust.
+- Your agent can write to members of other machines without a question. Starting something there needs your approval.
+- The invitation is read only from `OMS_MESH_INVITE`, is never written to `config.toml`, and is redacted like an API key.
+
+The [documentation of oms-mesh](https://github.com/Oh-My-Soup/oms-mesh) explains the rules, how to use a separate router, and the limits.
 
 ## Inspect
 
