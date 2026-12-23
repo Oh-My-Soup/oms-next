@@ -50,6 +50,14 @@ impl Agent {
             .unwrap_or_else(|| self.cfg.tool_pack())
     }
 
+    pub(super) fn has_board(&self) -> bool {
+        board_is_allowed(
+            &self.tool_pack(),
+            &self.cfg.denied_tools,
+            self.authority.effective().flags.fs_write,
+        )
+    }
+
     /// Whether the member with this record, which is this agent, can start subagents.
     pub(super) fn can_start_subagents(&self, record: &MemberRecord) -> bool {
         record.capabilities.contains(MeshCap::SPAWN_WORKER)
@@ -178,6 +186,28 @@ fn node_name(bus: &ChannelBus, node: NodeId) -> String {
         .map_or_else(|| node.short(), |(_, name, _)| name.to_string())
 }
 
+fn board_is_allowed(pack: &ToolPackPreset, denied_tools: &[String], can_write: bool) -> bool {
+    has_tool_pack(pack, "board")
+        && !denied_tools
+            .iter()
+            .any(|tool| tool.eq_ignore_ascii_case("board"))
+        && can_write
+}
+
 fn invalid(what: &'static str, reason: String) -> MeshError {
     MeshError::Invalid { what, reason }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denied_or_read_only_agents_do_not_receive_board_memory() {
+        let pack = ToolPackPreset::Standard;
+        assert!(board_is_allowed(&pack, &[], true));
+        assert!(!board_is_allowed(&pack, &["board".to_owned()], true));
+        assert!(!board_is_allowed(&pack, &[], false));
+        assert!(!board_is_allowed(&ToolPackPreset::None, &[], true));
+    }
 }

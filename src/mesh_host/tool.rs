@@ -80,10 +80,10 @@ impl SwarmTool {
 
     async fn run(&self, command: MeshCommand) -> ToolOutput {
         let waits = match &command {
-            // The model and its provider would keep the secret for ever.
-            MeshCommand::Invite { .. } => {
+            // The model and its provider would keep these secrets for ever.
+            MeshCommand::Invite { .. } | MeshCommand::ShowToken => {
                 return failure(
-                    "An invitation is a secret, so only the user can create one, with `/swarm token invite`.",
+                    "Mesh credentials are secrets. Only the user can inspect them or create invitations with `/swarm token` commands.",
                 );
             }
             MeshCommand::Read { channel: None, .. } => true,
@@ -149,6 +149,7 @@ impl Reach {
             | MeshCommand::AddRule { .. }
             | MeshCommand::RemoveRule(_)
             | MeshCommand::Revoke { .. }
+            | MeshCommand::WithdrawInvite(_)
             | MeshCommand::BumpPolicyEpoch
             | MeshCommand::Invite { .. }
             | MeshCommand::RegisterNode { .. }
@@ -290,6 +291,18 @@ mod tests {
             let capabilities = expected.capabilities().unwrap();
             assert_eq!(capabilities.is_empty(), expected == Reach::Talk);
         }
+    }
+
+    #[tokio::test]
+    async fn the_model_facing_tool_never_returns_the_mesh_credential() {
+        let mesh = MeshOne::start(MeshOneConfig::in_memory()).await.unwrap();
+        let inbox = Arc::new(Inbox::new(mesh.bus().clone(), MemberId::main()));
+        let tool = SwarmTool::under_both_names(&Weak::new(), &inbox, &MemberId::main(), "")
+            .into_iter()
+            .next()
+            .unwrap();
+        let output = tool.run(MeshCommand::ShowToken).await;
+        assert!(output.is_error);
     }
 
     #[tokio::test]

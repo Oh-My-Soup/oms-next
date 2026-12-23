@@ -103,6 +103,9 @@ pub(super) async fn start_stack(
         session,
         effort,
     } = change;
+    if session != SessionTarget::Keep {
+        opts.goal_override = None;
+    }
     session.select(&mut opts);
     let launched = tokio::select! {
         biased;
@@ -293,6 +296,20 @@ mod tests {
         worker.run("/model second").await;
         assert_eq!(worker.stack().session_id, session_id);
         assert_eq!(worker.stack().provider_spec.model_id, "second");
+        worker.close().await;
+    }
+
+    #[tokio::test]
+    async fn changing_sessions_clears_the_previous_session_goal() {
+        let mut worker = TestWorker::new("session-goal");
+        worker.start().await;
+        worker
+            .answer("/goal win", oms_frontend_tui::NoticeLevel::Success)
+            .await;
+        assert_eq!(worker.state.opts.goal_override.as_deref(), Some("win"));
+        worker.prompt("use this session").await;
+        worker.run("/new").await;
+        assert_eq!(worker.state.opts.goal_override, None);
         worker.close().await;
     }
 }

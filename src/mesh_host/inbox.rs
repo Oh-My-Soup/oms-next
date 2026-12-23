@@ -61,12 +61,24 @@ struct Waiting {
 
 impl Waiting {
     fn push(&mut self, text: String) {
+        self.push_at(text, false);
+    }
+
+    fn push_front(&mut self, text: String) {
+        self.push_at(text, true);
+    }
+
+    fn push_at(&mut self, text: String, front: bool) {
         let text = shortened(text, MAX_BATCH_BYTES);
         let bytes = self.bytes.saturating_add(text.len());
         if bytes > MAX_WAITING_BYTES {
             self.missed = self.missed.saturating_add(1);
+            return;
+        }
+        self.bytes = bytes;
+        if front {
+            self.texts.push_front(text);
         } else {
-            self.bytes = bytes;
             self.texts.push_back(text);
         }
     }
@@ -109,9 +121,7 @@ impl Inbox {
                     ),
                     MAX_BATCH_BYTES,
                 );
-                let mut waiting = self.waiting();
-                waiting.bytes = waiting.bytes.saturating_add(text.len());
-                waiting.texts.push_front(text);
+                self.waiting().push_front(text);
             }
         }
     }
@@ -164,7 +174,8 @@ impl Inbox {
 
     /// Whether messages wait here that are no longer in the mailbox.
     pub(super) fn has_waiting(&self) -> bool {
-        !self.waiting().texts.is_empty()
+        let waiting = self.waiting();
+        !waiting.texts.is_empty() || waiting.missed > 0
     }
 
     /// Keep a batch that did not reach the model.
@@ -242,5 +253,21 @@ impl Tool for WithMail {
             }
         }
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn priority_messages_cannot_grow_the_waiting_queue_past_its_limit() {
+        let mut waiting = Waiting::default();
+        let message = "x".repeat(MAX_BATCH_BYTES);
+        for _ in 0..(MAX_WAITING_BYTES / MAX_BATCH_BYTES + 10) {
+            waiting.push_front(message.clone());
+        }
+        assert!(waiting.bytes <= MAX_WAITING_BYTES);
+        assert!(waiting.missed > 0);
     }
 }

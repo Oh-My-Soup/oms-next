@@ -200,7 +200,7 @@ impl TestWorker {
     }
 
     pub(super) async fn close(mut self) {
-        teardown_live_stack(self.state.active.take()).await;
+        Box::pin(teardown_live_stack(self.state.active.take())).await;
         // Windows cannot delete files that are open.
         drop(self.state);
         fs::remove_dir_all(&self.dir).unwrap();

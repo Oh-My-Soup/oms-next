@@ -91,7 +91,7 @@ async fn open_session(
         ),
         can_talk: has_tool_pack(&pack, "mesh"),
         can_start_subagents: agent.can_start_subagents(record),
-        has_board: has_tool_pack(&pack, "board") && agent.authority.effective().flags.fs_write,
+        has_board: agent.has_board(),
     };
     let session = SubagentSession {
         authority: agent.authority,
@@ -137,7 +137,7 @@ async fn with_memory(
     use super::shared_memory::recall;
     use crate::config::resolve_workspace_policy;
 
-    if agent.guest_of.is_some() {
+    if agent.guest_of.is_some() || !agent.has_board() {
         return instructions;
     }
     let opts = &agent.opts;
