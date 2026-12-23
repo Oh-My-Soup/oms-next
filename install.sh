@@ -379,7 +379,7 @@ MODULES_TOML="$(format_toml_modules)"
 ESCAPED_SOURCE_DIR="${SCRIPT_DIR//\\/\\\\}"
 ESCAPED_SOURCE_DIR="${ESCAPED_SOURCE_DIR//\"/\\\"}"
 
-# Print the tool rules of the old config, so that a new install does not drop them.
+# Print the tool rules and the mesh of the old config, so that a new install does not drop them.
 kept_tool_rules() {
   [ -f "$CONFIG_PATH" ] || return 0
   awk '
@@ -403,7 +403,7 @@ kept_tool_rules() {
       kept = /^[ \t]*\[\[[ \t]*(language_servers|debug_adapters)[ \t]*\]\]/
     }
     {
-      if (depth == 0 && !in_table) kept = /^[ \t]*(approval_mode|denied_tools|restricted_paths|shell_sandbox|shell_program|ssh_hosts|browser_origins|browser_public_subresources)[ \t]*=/
+      if (depth == 0 && !in_table) kept = /^[ \t]*(approval_mode|denied_tools|restricted_paths|shell_sandbox|shell_program|ssh_hosts|browser_origins|browser_public_subresources|mesh_listen|mesh_control_plane|mesh_node_name)[ \t]*=/
       if (kept) print
       depth = depth_after($0, depth)
     }
@@ -421,6 +421,20 @@ check_unique_keys() {
     printf 'error: the new config would have a key twice: %s\n' "$repeated" >&2
     printf 'The old config `%s` is unchanged. Remove the key there and run the installer again.\n' "$CONFIG_PATH" >&2
     return 1
+  fi
+}
+
+# Cargo reads every repo that Cargo.toml names, also those of modules that are not selected.
+check_sibling_repos() {
+  local parent name missing=""
+  parent="$(dirname -- "$SCRIPT_DIR")"
+  while IFS= read -r name; do
+    [ -d "${parent%/}/${name}" ] ||
+      missing+="  git clone https://github.com/Oh-My-Soup/${name} \"${parent%/}/${name}\""$'\n'
+  done <<< "$(sed -n 's|.*[{ ]path = "\.\./\([^/"]*\).*|\1|p' "${SCRIPT_DIR}/Cargo.toml" | LC_ALL=C sort -u)"
+  if [ -n "$missing" ]; then
+    printf 'error: Cargo needs repos that are missing next to this one. The config is unchanged. Get them and run the installer again:\n%s' "$missing" >&2
+    exit 1
   fi
 }
 
@@ -493,6 +507,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   exit 0
 fi
 
+check_sibling_repos
 write_config
 "$CARGO_BIN" "${CARGO_ARGS[@]}"
 

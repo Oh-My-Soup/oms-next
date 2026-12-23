@@ -208,7 +208,7 @@ function Get-BracketDepth([string]$Line, [int]$Depth) {
     return $Depth
 }
 
-# The tool rules of the old config, so that a new install does not drop them.
+# The tool rules and the mesh of the old config, so that a new install does not drop them.
 function Get-KeptToolRules([string]$Path) {
     $rules = @()
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return , $rules }
@@ -221,7 +221,7 @@ function Get-KeptToolRules([string]$Path) {
             $kept = $line -cmatch '^[ \t]*\[\[[ \t]*(language_servers|debug_adapters)[ \t]*\]\]'
         }
         elseif ($depth -eq 0 -and -not $inTable) {
-            $kept = $line -cmatch '^[ \t]*(approval_mode|denied_tools|restricted_paths|shell_sandbox|shell_program|ssh_hosts|browser_origins|browser_public_subresources)[ \t]*='
+            $kept = $line -cmatch '^[ \t]*(approval_mode|denied_tools|restricted_paths|shell_sandbox|shell_program|ssh_hosts|browser_origins|browser_public_subresources|mesh_listen|mesh_control_plane|mesh_node_name)[ \t]*='
         }
         if ($kept) { $rules += $line }
         $depth = Get-BracketDepth $line $depth
@@ -247,6 +247,24 @@ function Assert-UniqueKeys([string[]]$Lines) {
 function ConvertTo-TomlString([string]$Text) {
     if (-not $Text.Contains("'")) { return "'$Text'" }
     return '"' + $Text.Replace('\', '\\').Replace('"', '\"') + '"'
+}
+
+# Cargo reads every repo that Cargo.toml names, also those of modules that are not selected.
+function Assert-SiblingRepos {
+    $parent = Split-Path -Parent $PSScriptRoot
+    $manifest = [IO.File]::ReadAllLines((Join-Path $PSScriptRoot 'Cargo.toml'))
+    $names = @($manifest | ForEach-Object {
+            if ($_ -cmatch '[{ ]path = "\.\./([^/"]*)') { $Matches[1] }
+        } | Sort-Object -Unique)
+    $missing = @($names | ForEach-Object {
+            $repo = Join-Path $parent $_
+            if (-not (Test-Path -LiteralPath $repo -PathType Container)) {
+                "  git clone https://github.com/Oh-My-Soup/$_ `"$repo`""
+            }
+        })
+    if ($missing.Count -gt 0) {
+        throw "Cargo needs repos that are missing next to this one. The config is unchanged. Get them and run the installer again:`n" + ($missing -join "`n")
+    }
 }
 
 function Write-Config([string[]]$Lines) {
@@ -435,6 +453,7 @@ if ($DryRun) {
     return
 }
 
+Assert-SiblingRepos
 Show-MissingCompiler
 Write-Config $configLines
 
