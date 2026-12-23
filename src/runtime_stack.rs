@@ -54,8 +54,8 @@ use self::{
 };
 use crate::{
     config::{
-        self, ExecutionModeChoice, MemoryBackendChoice, ObserverChoice, OmsNextConfig, OmsResult,
-        ToolPackPreset,
+        self, ApprovalModeChoice, ExecutionModeChoice, MemoryBackendChoice, ObserverChoice,
+        OmsNextConfig, OmsResult, ToolPackPreset,
     },
     providers::{self, ResolvedProviderSpec, ThinkingDeltaHook},
     tool_processes::ToolProcesses,
@@ -133,10 +133,6 @@ impl ShutdownReport {
 
 /// Options controlling how a durable session is started or resumed.
 #[derive(Debug, Clone)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "public options struct; each bool is an independent launch flag that callers set by name"
-)]
 pub struct RuntimeLaunchOptions {
     pub workspace: PathBuf,
     pub data_dir: PathBuf,
@@ -153,10 +149,36 @@ pub struct RuntimeLaunchOptions {
     pub observer_override: Option<ObserverChoice>,
     pub mode_override: Option<ExecutionModeChoice>,
     pub goal_override: Option<String>,
+    /// Answer yes to every question, also for restricted paths.
     pub auto_approve: bool,
-    pub yolo: bool,
+    pub approval_mode_override: Option<ApprovalModeChoice>,
     pub explicit_store_modules: Vec<String>,
     pub oms_agent_dir: Option<PathBuf>,
+}
+
+impl RuntimeLaunchOptions {
+    /// When the agent asks before it uses a tool.
+    pub fn approval_mode(&self, cfg: &OmsNextConfig) -> ApprovalModeChoice {
+        self.approval_mode_override.unwrap_or(cfg.approval_mode)
+    }
+
+    /// Whether ordinary calls run without anybody being asked. Then nobody sees which rights a
+    /// call wants, so the tools get no more than the config allows.
+    fn approves_unseen(&self, cfg: &OmsNextConfig) -> bool {
+        self.auto_approve
+            || match self.approval_mode(cfg) {
+                ApprovalModeChoice::Yolo => true,
+                ApprovalModeChoice::Default | ApprovalModeChoice::PromptAll => false,
+            }
+    }
+
+    /// What to tell a user who gave no option for it: the config lets tools run without a question.
+    pub fn config_yolo_notice(&self, cfg: &OmsNextConfig) -> Option<&'static str> {
+        let is_from_config = self.approval_mode_override.is_none() && !self.auto_approve;
+        (is_from_config && self.approves_unseen(cfg)).then_some(
+            "The config has `approval_mode = \"yolo\"`, so tools run without a question, except for restricted paths.",
+        )
+    }
 }
 
 /// Live wired runtime stack ready for CLI, TUI, or ACP turn execution.
@@ -600,7 +622,7 @@ async fn try_build_runtime_stack(
         Arc::clone(&fs_broker),
         &opts.explicit_store_modules,
         cfg,
-        opts.auto_approve || opts.yolo,
+        opts.approves_unseen(cfg),
     )
     .await?;
     assembled
@@ -621,7 +643,7 @@ async fn try_build_runtime_stack(
     coord_cfg.authorization_domain = auth_domain;
     coord_cfg.system_instructions = system_instructions;
     coord_cfg.native_correlation_policy = built_provider.spec.kind.native_correlation_policy();
-    coord_cfg.approval_policy = approval_policy(cfg, &opts.workspace, opts.yolo);
+    coord_cfg.approval_policy = approval_policy(cfg, &opts.workspace, opts.approval_mode(cfg));
 
     let effective_approval: Arc<dyn TrustedApprovalChannel> = if opts.auto_approve {
         Arc::new(AutoApproveTrustedChannel)
@@ -764,7 +786,7 @@ mod tests {
             mode_override: None,
             goal_override: None,
             auto_approve: false,
-            yolo: false,
+            approval_mode_override: None,
             explicit_store_modules: Vec::new(),
             oms_agent_dir: None,
         };

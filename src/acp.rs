@@ -599,7 +599,7 @@ mod tests {
             mode_override: None,
             goal_override: None,
             auto_approve: false,
-            yolo: false,
+            approval_mode_override: None,
             explicit_store_modules: Vec::new(),
             oms_agent_dir: None,
         }

@@ -21,6 +21,7 @@ use std::{
 
 pub use oms_admin::{git_status::detect_git_status, private_file::write_private_file};
 use oms_contracts::ExecutionContextScope;
+use oms_kernel::ApprovalMode;
 use oms_platform_user::{canonicalize, config_home, home_dir};
 use oms_store::project_context_scope;
 use serde::{Deserialize, Serialize};
@@ -129,6 +130,49 @@ impl ExecutionModeChoice {
     }
 }
 
+/// When the agent asks before it uses a tool.
+///
+/// In every mode `denied_tools` are refused, and a call on one of the `restricted_paths` asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApprovalModeChoice {
+    /// Before a call that writes, runs a program or uses the network.
+    #[default]
+    Default,
+    /// Before every call.
+    PromptAll,
+    /// Never.
+    Yolo,
+}
+
+impl ApprovalModeChoice {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "default" => Some(Self::Default),
+            "prompt-all" | "prompt_all" => Some(Self::PromptAll),
+            "yolo" => Some(Self::Yolo),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::PromptAll => "prompt-all",
+            Self::Yolo => "yolo",
+        }
+    }
+
+    /// The mode in the approval policy of the runtime.
+    pub(crate) const fn policy_mode(self) -> ApprovalMode {
+        match self {
+            Self::Default => ApprovalMode::Default,
+            Self::PromptAll => ApprovalMode::PromptAll,
+            Self::Yolo => ApprovalMode::Yolo,
+        }
+    }
+}
+
 /// Whether the commands of the `shell` tool run in a sandbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -229,6 +273,10 @@ pub struct OmsNextConfig {
     /// Initial execution mode (`normal`, `plan`, `explore`).
     #[serde(default)]
     pub mode: ExecutionModeChoice,
+    /// When the agent asks before it uses a tool (`default`, `prompt-all`, `yolo`). `--yolo` wins
+    /// over it for one run. `--auto-approve` has no key, so that a file cannot turn it on.
+    #[serde(default)]
+    pub approval_mode: ApprovalModeChoice,
     /// Names of tools that are refused in every mode, also with `--yolo` and `--auto-approve`.
     #[serde(default)]
     pub denied_tools: Vec<String>,
@@ -324,6 +372,7 @@ impl Default for OmsNextConfig {
             observer_ws_url: None,
             tools: default_tool_pack_str(),
             mode: ExecutionModeChoice::Normal,
+            approval_mode: ApprovalModeChoice::default(),
             denied_tools: Vec::new(),
             restricted_paths: Vec::new(),
             shell_sandbox: ShellSandboxChoice::default(),
@@ -551,6 +600,7 @@ mod tests {
         assert_eq!(config.restricted_paths, ["secrets"]);
         assert_eq!(config.shell_sandbox, ShellSandboxChoice::Off);
         assert_eq!(config.missing_shell_sandbox_notice(), None);
+        assert_eq!(config.approval_mode, ApprovalModeChoice::Default);
 
         config.save_to_path(&path).unwrap();
         assert_eq!(OmsNextConfig::load_from_path(&path).unwrap(), config);
@@ -563,8 +613,29 @@ mod tests {
             !SHELL_SANDBOX_AVAILABLE
         );
 
-        fs::write(&path, "shell_sandbox = \"none\"\n").unwrap();
-        assert!(OmsNextConfig::load_from_path(&path).is_err());
+        for unknown in ["shell_sandbox = \"none\"\n", "approval_mode = \"never\"\n"] {
+            fs::write(&path, unknown).unwrap();
+            assert!(OmsNextConfig::load_from_path(&path).is_err(), "{unknown}");
+        }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_approval_mode_is_saved_as_the_text_that_selects_it() {
+        for choice in [
+            ApprovalModeChoice::Default,
+            ApprovalModeChoice::PromptAll,
+            ApprovalModeChoice::Yolo,
+        ] {
+            assert_eq!(ApprovalModeChoice::parse(choice.as_str()), Some(choice));
+            let config = OmsNextConfig {
+                approval_mode: choice,
+                ..OmsNextConfig::default()
+            };
+            let text = toml::to_string(&config).unwrap();
+            let line = format!("approval_mode = \"{}\"\n", choice.as_str());
+            assert!(text.contains(&line), "{text}");
+            assert_eq!(toml::from_str::<OmsNextConfig>(&text), Ok(config));
+        }
     }
 }

@@ -219,7 +219,7 @@ function Get-KeptToolRules([string]$Path) {
             $kept = $line -cmatch '^[ \t]*\[\[[ \t]*(language_servers|debug_adapters)[ \t]*\]\]'
         }
         elseif ($depth -eq 0 -and -not $inTable) {
-            $kept = $line -cmatch '^[ \t]*(denied_tools|restricted_paths|shell_sandbox|shell_program|ssh_hosts|browser_origins|browser_public_subresources)[ \t]*='
+            $kept = $line -cmatch '^[ \t]*(approval_mode|denied_tools|restricted_paths|shell_sandbox|shell_program|ssh_hosts|browser_origins|browser_public_subresources)[ \t]*='
         }
         if ($kept) { $rules += $line }
         $depth = Get-BracketDepth $line $depth

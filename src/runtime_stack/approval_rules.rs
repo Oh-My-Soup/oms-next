@@ -2,28 +2,26 @@
 
 use std::path::{Component, Path, PathBuf, is_separator};
 
-use oms_kernel::ApprovalMode;
 use oms_platform_user::{canonicalize, home_dir};
 use oms_runtime::ApprovalPolicyConfig;
 
-use crate::{config::OmsNextConfig, tools::BUILT_IN_TOOL_IDS};
+use crate::{
+    config::{ApprovalModeChoice, OmsNextConfig},
+    tools::BUILT_IN_TOOL_IDS,
+};
 
 /// The approval policy of a session in `workspace`.
 ///
-/// The runtime refuses a denied tool in every mode. For a restricted path it always asks, also
-/// with `--yolo`.
+/// The runtime refuses a denied tool in every mode. For a restricted path it always asks, also in
+/// the mode `yolo`.
 pub(super) fn approval_policy(
     cfg: &OmsNextConfig,
     workspace: &Path,
-    yolo: bool,
+    mode: ApprovalModeChoice,
 ) -> ApprovalPolicyConfig {
     let home = home_dir();
     ApprovalPolicyConfig {
-        mode: if yolo {
-            ApprovalMode::Yolo
-        } else {
-            ApprovalMode::Default
-        },
+        mode: mode.policy_mode(),
         user_denied_tools: denied_tools(cfg).map(str::to_owned).collect(),
         restricted_paths: cfg
             .restricted_paths
@@ -120,6 +118,8 @@ fn push_form(forms: &mut Vec<String>, path: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use oms_kernel::ApprovalMode;
+
     use super::*;
 
     fn config(denied_tools: &[&str], restricted_paths: &[&str]) -> OmsNextConfig {
@@ -143,16 +143,20 @@ mod tests {
     }
 
     #[test]
-    fn denied_tools_reach_the_policy_in_every_mode() {
-        let cfg = config(&[" shell ", ""], &[]);
-        for yolo in [false, true] {
-            let policy = approval_policy(&cfg, Path::new(&absolute("/no/such/workspace")), yolo);
+    fn the_rules_reach_the_policy_in_every_mode() {
+        let cfg = config(&[" shell ", ""], &["secrets"]);
+        for (choice, mode) in [
+            (ApprovalModeChoice::Default, ApprovalMode::Default),
+            (ApprovalModeChoice::PromptAll, ApprovalMode::PromptAll),
+            (ApprovalModeChoice::Yolo, ApprovalMode::Yolo),
+        ] {
+            let policy = approval_policy(&cfg, Path::new(&absolute("/no/such/workspace")), choice);
             assert_eq!(
                 policy.user_denied_tools.into_iter().collect::<Vec<_>>(),
                 ["shell"]
             );
-            assert_eq!(policy.mode == ApprovalMode::Yolo, yolo);
-            assert_eq!(policy.restricted_paths, [] as [String; 0]);
+            assert_eq!(policy.mode, mode);
+            assert!(policy.restricted_paths.contains(&"secrets".to_owned()));
         }
     }
 

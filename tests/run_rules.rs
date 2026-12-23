@@ -267,10 +267,16 @@ fn an_ollama_call_without_an_id_runs() {
     assert!(requests[1].contains(NOTE_TEXT), "{}", requests[1]);
 }
 
+/// The mode `yolo` in the config, and the option for one run.
+const YOLO: [(&str, &[&str]); 2] = [
+    ("approval_mode = \"yolo\"\n", &["--observer", "off"]),
+    ("", &["--observer", "off", "--yolo"]),
+];
+
 #[cfg(all(feature = "provider-openai", feature = "tool-files"))]
 #[test]
 fn rules_of_the_config_hold_with_yolo() {
-    for (config, may_read) in [
+    for (rules, may_read) in [
         ("", true),
         ("restricted_paths = [\"other\"]\n", true),
         ("denied_tools = [\"list_dir\"]\n", true),
@@ -278,16 +284,67 @@ fn rules_of_the_config_hold_with_yolo() {
         // `run` has nobody to ask, so a restricted path is refused.
         ("restricted_paths = [\"private\"]\n", false),
     ] {
-        let (url, server) = serve(EVENT_STREAM, openai_bodies());
-        let home = Home::new(config);
-        let output = home.run(
-            "openai",
-            &format!("{url}/v1/chat/completions"),
-            &["--observer", "off", "--yolo"],
-        );
-        assert_eq!(succeeded(&output)["final_text"], "done", "{config}");
-        let requests = server.join().unwrap();
-        assert_eq!(requests[1].contains(NOTE_TEXT), may_read, "{config}");
+        for (mode, options) in YOLO {
+            let config = format!("{mode}{rules}");
+            let (url, server) = serve(EVENT_STREAM, openai_bodies());
+            let home = Home::new(&config);
+            let output = home.run("openai", &format!("{url}/v1/chat/completions"), options);
+            assert_eq!(succeeded(&output)["final_text"], "done", "{config}");
+            let requests = server.join().unwrap();
+            assert_eq!(requests[1].contains(NOTE_TEXT), may_read, "{config}");
+        }
+    }
+}
+
+/// `run` has nobody to ask, so it refuses a call that needs an answer. The shell of the test has
+/// no sandbox, which not every computer has.
+#[cfg(all(
+    unix,
+    feature = "provider-openai",
+    feature = "tool-files",
+    feature = "tool-shell"
+))]
+#[test]
+fn the_config_and_the_options_choose_which_calls_of_a_run_are_refused() {
+    for (mode, option, may_read, may_write, has_note) in [
+        ("default", None, true, false, false),
+        ("default", Some("--yolo"), true, true, false),
+        ("prompt-all", None, false, false, false),
+        ("prompt-all", Some("--yolo"), true, true, false),
+        ("yolo", None, true, true, true),
+        ("yolo", Some("--auto-approve"), true, true, false),
+    ] {
+        let home = Home::new(&format!(
+            "approval_mode = \"{mode}\"\nshell_sandbox = \"off\"\n"
+        ));
+        let run = |tool: &str, arguments: &Value| {
+            let (url, server) = serve(EVENT_STREAM, openai_call_bodies(tool, arguments));
+            let mut options = vec!["--observer", "off"];
+            options.extend(option);
+            let output = home.run_with_tools(
+                "files,shell",
+                "openai",
+                &format!("{url}/v1/chat/completions"),
+                &options,
+            );
+            assert_eq!(
+                succeeded(&output)["final_text"],
+                "done",
+                "{mode} {option:?}"
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.contains("The config has `approval_mode = \"yolo\"`"),
+                has_note,
+                "{mode} {option:?}: {stderr}"
+            );
+            server.join().unwrap().remove(1)
+        };
+        let told = run("read_file", &read_note_arguments());
+        assert_eq!(told.contains(NOTE_TEXT), may_read, "{mode} {option:?}");
+        let told = run("shell", &json!({ "command": "echo x > written" }));
+        let was_written = home.0.join("workspace/written").exists();
+        assert_eq!(was_written, may_write, "{mode} {option:?}: {told}");
     }
 }
 
@@ -529,7 +586,8 @@ fn an_unconfined_server_or_adapter_does_not_start_if_nobody_is_asked() {
             "Skipped the debug adapter `mine`",
         ),
     ] {
-        for option in ["--auto-approve", "--yolo"] {
+        let auto_approve: (&str, &[&str]) = ("", &["--observer", "off", "--auto-approve"]);
+        for (mode, options) in YOLO.into_iter().chain([auto_approve]) {
             let home = Home::new("");
             let marker = home.0.join("workspace/started");
             let entry = format!(
@@ -539,7 +597,7 @@ fn an_unconfined_server_or_adapter_does_not_start_if_nobody_is_asked() {
             fs::write(
                 home.0.join("config.toml"),
                 format!(
-                    "[[language_servers]]\n{entry}[[debug_adapters]]\nname = \"mine\"\n{entry}"
+                    "{mode}[[language_servers]]\n{entry}[[debug_adapters]]\nname = \"mine\"\n{entry}"
                 ),
             )
             .unwrap();
@@ -549,11 +607,11 @@ fn an_unconfined_server_or_adapter_does_not_start_if_nobody_is_asked() {
                 tools,
                 "openai",
                 &format!("{url}/v1/chat/completions"),
-                &["--observer", "off", option],
+                options,
             );
             succeeded(&output);
             server.join().unwrap();
-            assert!(!marker.exists(), "{tool} {option}");
+            assert!(!marker.exists(), "{tool} {mode}{options:?}");
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(stderr.contains(notice), "{stderr}");
         }
@@ -622,7 +680,7 @@ fn the_installer_keeps_the_tool_rules_of_the_old_config() {
         "denied_tools = [\"ssh\", \"browser\"] # both\n",
     ] {
         let old = format!(
-            "{rules}theme = \"light\"\nrestricted_paths = [\"a]b\",\n\"c\\\"[\"]\nssh_hosts = [\"h\"]\nsource_dir = \"/old\"\n\
+            "{rules}theme = \"light\"\nrestricted_paths = [\"a]b\",\n\"c\\\"[\"]\nssh_hosts = [\"h\"]\nsource_dir = \"/old\"\napproval_mode = \"prompt-all\"\n\
              [[language_servers]]\ncommand = \"a\"\nconfined = false\n[other]\nx = 1\n\
              [[language_servers]]\ncommand = \"b\"\n[[debug_adapters]]\nname = \"d\"\ncommand = \"c\"\nargs = [\n\"[x]\"]\n"
         );
@@ -633,6 +691,7 @@ fn the_installer_keeps_the_tool_rules_of_the_old_config() {
             assert_eq!(config.restricted_paths, ["a]b", "c\"["], "{old}");
             assert_eq!(config.theme, "dark", "{old}");
             assert_eq!(config.ssh_hosts, ["h"], "{old}");
+            assert_eq!(config.approval_mode.as_str(), "prompt-all", "{old}");
             let commands: Vec<_> = config
                 .language_servers
                 .iter()

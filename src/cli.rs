@@ -126,10 +126,10 @@ pub(crate) struct TuiArgs {
     /// Built-in composer frame shape (`band`, `box`, `claude`, `pi`, `borderless`, `rule`, `field`, `rail`).
     #[arg(long)]
     pub(crate) shape: Option<String>,
-    /// Auto-approve tool capability requests instead of using the R16 approval dock.
+    /// Answer yes to every approval request, also for restricted paths.
     #[arg(long)]
     pub(crate) auto_approve: bool,
-    /// Full autonomous approval bypass (`--yolo`).
+    /// Never ask for approval, except for restricted paths. Wins over `approval_mode` in the config.
     #[arg(long)]
     pub(crate) yolo: bool,
     /// Run graphical TUI offline without requiring live provider credentials.
@@ -254,10 +254,10 @@ pub(crate) struct RunArgs {
     /// Installed verified confined store module ID(s) to load (repeatable).
     #[arg(long = "module")]
     pub(crate) modules: Vec<String>,
-    /// Auto-approve tool capability requests.
+    /// Answer yes to every approval request, also for restricted paths.
     #[arg(long)]
     pub(crate) auto_approve: bool,
-    /// Full autonomous approval bypass (`--yolo`).
+    /// Never ask for approval. Restricted paths are refused, because nobody can be asked. Wins over `approval_mode` in the config.
     #[arg(long)]
     pub(crate) yolo: bool,
     /// Optional `~/.oms/agent` legacy catalog directory override.
@@ -411,7 +411,7 @@ pub(crate) struct AcpArgs {
     /// Memory backend override (`mnemopi`, `local`, `off`).
     #[arg(long)]
     pub(crate) memory: Option<String>,
-    /// Auto-approve tool capability requests.
+    /// Answer yes to every approval request, also for restricted paths.
     #[arg(long)]
     pub(crate) auto_approve: bool,
     /// Optional `~/.oms/agent` legacy catalog directory override.

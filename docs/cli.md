@@ -62,6 +62,7 @@ Modules can be named by alias, Cargo feature or repo name. `all-providers`, `all
 The keys in this section limit what tools may do. They are read only from your own config, never from files in the workspace.
 
 ```toml
+approval_mode = "default"
 denied_tools = ["ssh", "browser"]
 restricted_paths = ["secrets", "~/.ssh"]
 shell_sandbox = "workspace"
@@ -69,12 +70,15 @@ shell_sandbox = "workspace"
 
 | Key | Effect |
 | --- | --- |
+| `approval_mode` | When you are asked before a tool runs. `default`: if it changes something, runs a program, uses a secret or leaves your machine. `prompt-all`: always. `yolo`: never, except for restricted paths. `--yolo` turns the last one on for one run. There is no key for `--auto-approve` |
 | `denied_tools` | Tools that are always refused, also with `--yolo` and `--auto-approve`. Use the names that `/tools` shows, for example `read_file` or `shell` |
 | `restricted_paths` | A call that names a path in one of these places always asks, also with `--yolo`. Paths are relative to the workspace, absolute, or start with `~/`, and upper and lower case count as the same. A path that cannot be compared, for example one with `..`, asks too. So does a store module that can use files and names no path, or a folder that contains one of these places |
 | `shell_sandbox` | `workspace` (default) or `off`. With `off`, shell commands have all your rights. With `workspace`, a single command can ask to run without the sandbox, and the prompt then says `NO SANDBOX`. `--auto-approve` and `--yolo` refuse that |
 | `shell_program` | Absolute path of the POSIX shell that runs the commands. The default is `/bin/sh`, and on Windows the `bash.exe` of Git for Windows |
 
-`run` and `acp` cannot ask, so they refuse a restricted path. `--auto-approve` answers yes, also for restricted paths. Paths inside a shell command are not checked: to keep shell commands away from a restricted path, deny `shell`.
+`run` and `acp` cannot ask, so they refuse a restricted path. With `approval_mode = "yolo"` in the config they print a note, because tools then run without a question. `--auto-approve` answers yes, also for restricted paths. Paths inside a shell command are not checked: to keep shell commands away from a restricted path, deny `shell`.
+
+Everything in this documentation about `--yolo` also holds for `approval_mode = "yolo"`.
 
 If the system cannot sandbox shell commands, they are refused and the error says so. This is always so on Windows. A command then runs only if it asks to run without the sandbox and you approve that, or with `shell_sandbox = "off"`. `oms-next doctor` shows the active rules.
 
@@ -155,13 +159,13 @@ oms-next acp --workspace . --tools standard
 | `--observer <name>` | `tui`, `run` | `observational` or `off` |
 | `--mode <mode>` | `tui`, `run` | `normal`, `plan` or `explore` |
 | `--module <id>` | `tui`, `run` | Load an installed store module. Repeatable |
-| `--yolo` | `tui`, `run` | Skip approval prompts, except for [restricted paths](#tool-rules) |
+| `--yolo` | `tui`, `run` | Skip approval prompts, except for [restricted paths](#tool-rules). Wins over `approval_mode` in the config |
 | `--theme <name>`, `--shape <name>` | `tui` | [Appearance](tui.md#themes) for this session |
 | `--offline` | `tui` | Start without a provider |
 
 `standard` is files, board and shell. `safe` allows only file reads, so the board tools are loaded but refused. `full` is every tool. Only tools that are compiled in are loaded.
 
-`run` and `acp` cannot ask for approval, so they deny any request that needs it unless you pass `--auto-approve` (or `--yolo` with `run`).
+`run` and `acp` cannot ask for approval, so they deny any request that needs it unless you pass `--auto-approve` (or `--yolo` with `run`), or set `approval_mode = "yolo"`.
 
 SIGINT, SIGTERM and SIGHUP end `tui`, `run` and `acp`, cancel the active turn and kill its running shell commands. On Windows, `Ctrl+C`, `Ctrl+Break`, closing the window and logging off do the same. `run` waits up to three seconds for the turn to record its end, on Windows one second. A second signal ends it at once. A signal that was already ignored at startup, for example SIGHUP under `nohup`, stays ignored.
 

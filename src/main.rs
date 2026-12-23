@@ -19,8 +19,8 @@ use oms_contracts::ExecutionContextScope;
 use oms_next::{
     beads_command::{BeadsAction, run_beads_cmd},
     config::{
-        ExecutionModeChoice, MemoryBackendChoice, ObserverChoice, OmsNextConfig, OmsResult,
-        ToolPackPreset, default_data_dir, resolve_workspace_policy,
+        ApprovalModeChoice, ExecutionModeChoice, MemoryBackendChoice, ObserverChoice,
+        OmsNextConfig, OmsResult, ToolPackPreset, default_data_dir, resolve_workspace_policy,
     },
     doctor::run_doctor,
     init_wizard::run_init_wizard_with_path,
@@ -142,6 +142,11 @@ fn resolve_memory_scope(
     }
 }
 
+/// The approval mode that an option asks for. Without one the config decides.
+fn approval_mode_override(yolo: bool) -> Option<ApprovalModeChoice> {
+    yolo.then_some(ApprovalModeChoice::Yolo)
+}
+
 #[cfg(feature = "frontend-tui")]
 fn build_launch_options_from_tui(args: &TuiArgs) -> OmsResult<RuntimeLaunchOptions> {
     if matches!(args.session_id, Some(0)) {
@@ -166,7 +171,7 @@ fn build_launch_options_from_tui(args: &TuiArgs) -> OmsResult<RuntimeLaunchOptio
         goal_override: None,
         explicit_store_modules: args.modules.clone(),
         auto_approve: args.auto_approve,
-        yolo: args.yolo,
+        approval_mode_override: approval_mode_override(args.yolo),
         oms_agent_dir: args.oms_agent_dir.clone(),
     })
 }
@@ -194,7 +199,7 @@ fn build_launch_options_from_run(args: &RunArgs) -> OmsResult<RuntimeLaunchOptio
         goal_override: None,
         explicit_store_modules: args.modules.clone(),
         auto_approve: args.auto_approve,
-        yolo: args.yolo,
+        approval_mode_override: approval_mode_override(args.yolo),
         oms_agent_dir: args.oms_agent_dir.clone(),
     })
 }
@@ -220,9 +225,16 @@ fn build_launch_options_from_acp(args: &AcpArgs) -> OmsResult<RuntimeLaunchOptio
         goal_override: None,
         explicit_store_modules: Vec::new(),
         auto_approve: args.auto_approve,
-        yolo: false,
+        approval_mode_override: None,
         oms_agent_dir: args.oms_agent_dir.clone(),
     })
+}
+
+/// Tell the user something on stderr, so that stdout stays clean.
+fn print_note(note: Option<&str>) {
+    if let Some(note) = note {
+        print_to_stderr(&format!("note: {note}"));
+    }
 }
 
 fn main() -> ExitCode {
@@ -344,6 +356,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
         }
         Some(Commands::Run(args)) => {
             let opts = build_launch_options_from_run(&args)?;
+            print_note(opts.config_yolo_notice(&cfg));
             Box::pin(run_single_turn(&cfg, opts, &args.prompt, json_out)).await
         }
         Some(Commands::Providers) => run_providers_cmd(&cfg, json_out),
@@ -703,6 +716,7 @@ async fn dispatch_acp(cfg: OmsNextConfig, args: AcpArgs) -> OmsResult<()> {
     #[cfg(feature = "frontend-acp")]
     {
         let opts = build_launch_options_from_acp(&args)?;
+        print_note(opts.config_yolo_notice(&cfg));
         oms_next::acp::run_acp_stdio_server(cfg, opts).await
     }
 

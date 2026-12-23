@@ -170,6 +170,7 @@ struct ObserverSlotReport {
 /// Rules of the user config that limit what tools may do.
 #[derive(Debug, Serialize)]
 struct ToolRulesReport {
+    approval_mode: &'static str,
     denied_tools: Vec<String>,
     restricted_paths: Vec<String>,
     shell_sandbox: &'static str,
@@ -407,6 +408,7 @@ pub fn run_doctor(
     };
 
     let tool_rules = ToolRulesReport {
+        approval_mode: cfg.approval_mode.as_str(),
         denied_tools: cfg.denied_tools.clone(),
         restricted_paths: cfg.restricted_paths.clone(),
         shell_sandbox: cfg.shell_sandbox.as_str(),
@@ -551,6 +553,7 @@ pub fn run_doctor(
     }
 
     println!("\n◆ Tool Rules:");
+    println!("  approval_mode    : {}", report.tool_rules.approval_mode);
     println!("  shell_sandbox    : {}", report.tool_rules.shell_sandbox);
     if let Some(problem) = &report.tool_rules.shell_problem {
         println!("  ! {problem}");

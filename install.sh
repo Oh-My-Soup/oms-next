@@ -399,7 +399,7 @@ kept_tool_rules() {
       kept = /^[ \t]*\[\[[ \t]*(language_servers|debug_adapters)[ \t]*\]\]/
     }
     {
-      if (depth == 0 && !in_table) kept = /^[ \t]*(denied_tools|restricted_paths|shell_sandbox|shell_program|ssh_hosts|browser_origins|browser_public_subresources)[ \t]*=/
+      if (depth == 0 && !in_table) kept = /^[ \t]*(approval_mode|denied_tools|restricted_paths|shell_sandbox|shell_program|ssh_hosts|browser_origins|browser_public_subresources)[ \t]*=/
       if (kept) print
       depth = depth_after($0, depth)
     }
