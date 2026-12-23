@@ -12,9 +12,11 @@
 
 mod commands;
 mod live_stack;
+mod model_commands;
 mod notices;
 mod prompt;
 mod reports;
+mod stack_switch;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
