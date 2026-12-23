@@ -72,7 +72,7 @@ shell_sandbox = "workspace"
 
 | Key | Effect |
 | --- | --- |
-| `approval_mode` | When you are asked before a tool runs. `default`: if it changes something, runs a program, uses a secret or leaves your machine. `prompt-all`: always. `yolo`: never, except for restricted paths. `--yolo` turns the last one on for one run. There is no key for `--auto-approve` |
+| `approval_mode` | When you are asked before a tool runs. `default`: if it changes something, runs a program, uses a secret or leaves your machine. `prompt-all`: always. `yolo`: never, except for restricted paths. `--yolo` turns the last one on for one run. `yolo` is ignored with a note if the config file is in the workspace, because the agent could write it there. There is no key for `--auto-approve` |
 | `denied_tools` | Tools that are always refused, also with `--yolo` and `--auto-approve`. Use the names that `/tools` shows, for example `read_file` or `shell`. `swarm` and `mesh` are one tool, so each name denies both |
 | `restricted_paths` | A call that names a path in one of these places always asks, also with `--yolo`. Paths are relative to the workspace, absolute, or start with `~/`, and upper and lower case count as the same. A path that cannot be compared, for example one with `..`, asks too. So does a store module that can use files and names no path, or a folder that contains one of these places |
 | `shell_sandbox` | `workspace` (default) or `off`. With `off`, shell commands have all your rights. With `workspace`, a single command can ask to run without the sandbox, and the prompt then says `NO SANDBOX`. `--auto-approve` and `--yolo` refuse that |
@@ -190,11 +190,12 @@ With the `observational` module and an address for it, `tui`, `run` and `acp` sa
 
 With the `mesh` module, the agent can start other agents and give each of them a task. A subagent works beside the agent, in a session of its own, and its result comes back by itself. They can all write to each other, directly or in channels such as `#main`. In the terminal UI [you can take part](tui.md#other-agents).
 
-- The tool for this is `swarm`, also named `mesh`. Starting a subagent needs no approval. To keep the agent from it, add `swarm` to [`denied_tools`](#tool-rules).
+- The tool for this is `swarm`, also named `mesh`. Starting a subagent needs no approval, unless it gets a model of another provider than the agent. To keep the agent from it, add `swarm` to [`denied_tools`](#tool-rules).
 - A subagent has at most the rights of the agent that started it, and the same tools and [tool rules](#tool-rules). When it needs an approval, the same happens as for that agent. In the terminal UI, the prompt then begins with `Subagent <name>:`.
 - It uses the model of that agent, unless it is started with another one, given as `provider/model[:effort]`.
-- At most 16 subagents run at a time. One that is allowed to can start others, down to the third level. A turn of a subagent ends after 64 requests to the model.
-- With the `board` module, a subagent starts with what the board knows about its task: what has worked, and which mistakes to avoid. It writes to the board under its own name, and can vote on what others wrote.
+- At most 16 subagents run at a time. One that is allowed to can start others, down to the third level. A turn of a subagent ends after 64 requests to the model. After 50 turns that subagents have started for each other, they wait until you or the agent write to one of them, and a notice says so.
+- Messages of other agents reach a model behind a random code of its session, so a file cannot pass for a message. The model is told that they do not speak for you.
+- With the `board` module, a subagent starts with what agents have written on the board about its task: what has worked, and which mistakes to avoid. This is only what they wrote in the same workspace, and nothing if the workspace is your home directory. The `board` tool and `/forum` show the whole board, which all workspaces of a data directory share. The subagent writes to the board under its own name, and can vote on what others wrote. The agent itself also has one name there for the whole session.
 - `session list` shows the sessions of subagents with `↳` in front of the title. `-c` and the lists to choose from leave them out.
 
 All subagents end with the session, and with `run` after its turn. With `acp`, a result that comes after the turn waits for your next prompt.
@@ -227,8 +228,8 @@ Later the second machine needs only the address.
 An address on the command line replaces both of the config. If the connection fails, the terminal UI says why, and the swarm stays in its process.
 
 - The rules of the mesh say what another machine may do on yours, and nothing is allowed without one. `/swarm policy` shows them.
-- A subagent that somebody on another machine starts on yours can only read the workspace. It gets nothing from the board, and with `--auto-approve` everything that needs an approval is denied. Still, it can send away what it reads, so give `spawn-worker` only to machines that you trust.
-- Your agent can write to members of other machines without a question. Starting something there needs your approval.
+- A subagent that somebody on another machine starts on yours can only read the workspace. It gets nothing from the board, and with `--auto-approve` everything that needs an approval is denied. It uses the model of your agent, and whoever starts it cannot choose another one. Still, it can send away what it reads, so give `spawn-worker` only to machines that you trust.
+- Your agent can write to members of other machines without a question. Starting something there needs your approval, and so does changing the rules of the mesh. With `--yolo` and `--auto-approve` nobody would ask you, so the agent can do neither, and you use `/swarm`.
 - The invitation is read only from `OMS_MESH_INVITE`, is never written to `config.toml`, and is redacted like an API key.
 
 The [documentation of oms-mesh](https://github.com/Oh-My-Soup/oms-mesh) explains the rules, how to use a separate router, and the limits.

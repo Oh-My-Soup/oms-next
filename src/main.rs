@@ -373,6 +373,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
         Some(Commands::Doctor(args)) => {
             let workspace = args.workspace.unwrap_or_else(default_workspace);
             let data_dir = data_dir_or_default(args.data_dir)?;
+            print_note(cfg.ignore_project_yolo(config_override.as_deref(), &workspace));
             run_doctor(
                 &cfg,
                 config_override.as_deref(),
@@ -389,6 +390,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 session_by_id(args.session_id)
             };
             print_note(choose_session(request, &mut opts)?.notice());
+            print_note(cfg.ignore_project_yolo(config_override.as_deref(), &opts.workspace));
             print_note(opts.config_yolo_notice(&cfg));
             Box::pin(run_single_turn(&cfg, opts, &args.prompt, json_out)).await
         }
@@ -464,7 +466,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             };
             run_beads_cmd(&workspace, action, json_out)
         }
-        Some(Commands::Acp(args)) => dispatch_acp(cfg, args).await,
+        Some(Commands::Acp(args)) => dispatch_acp(cfg, config_override, args).await,
         Some(Commands::Store { command }) => match command {
             StoreCommands::InitDev {
                 store_dir,
@@ -743,17 +745,20 @@ async fn dispatch_tui(
         reason = "the function awaits only when this module is compiled in"
     )
 )]
-async fn dispatch_acp(cfg: OmsNextConfig, args: AcpArgs) -> OmsResult<()> {
+async fn dispatch_acp(
+    cfg: OmsNextConfig,
+    config_path: Option<PathBuf>,
+    args: AcpArgs,
+) -> OmsResult<()> {
     #[cfg(feature = "frontend-acp")]
     {
         let opts = build_launch_options_from_acp(&args)?;
-        print_note(opts.config_yolo_notice(&cfg));
-        oms_next::acp::run_acp_stdio_server(cfg, opts).await
+        oms_next::acp::run_acp_stdio_server(cfg, config_path, opts).await
     }
 
     #[cfg(not(feature = "frontend-acp"))]
     {
-        let _ = (cfg, args);
+        let _ = (cfg, config_path, args);
         Err(oms_next::modules::format_enable_hint("frontend-acp", None))
     }
 }

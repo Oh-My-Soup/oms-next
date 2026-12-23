@@ -111,6 +111,7 @@ impl TestWorker {
             current_effort: ThinkingEffort::High,
             offline: false,
             offline_reason: None,
+            missed_session: false,
             usage: SessionUsage::default(),
             seen_notices: Vec::new(),
             applied_change: 0,
@@ -207,7 +208,6 @@ impl TestWorker {
     }
 
     /// Its folder, what it works with, and what it tells the interface.
-    #[cfg(all(feature = "mesh", feature = "tool-board", feature = "tool-files"))]
     pub(super) fn into_parts(
         self,
     ) -> (

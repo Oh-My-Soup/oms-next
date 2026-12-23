@@ -154,6 +154,9 @@ struct TuiWorkerState {
     offline: bool,
     /// Why no model runs. `None` also before the first one was started.
     offline_reason: Option<String>,
+    /// Whether the last command was to open another session or branch, and did not. What the user
+    /// has sent after it must not reach the one that is still open.
+    missed_session: bool,
     usage: SessionUsage,
     /// Notices of the last start, which the user has seen.
     seen_notices: Vec<String>,
@@ -294,6 +297,7 @@ pub async fn run_interactive_tui(
         shape,
     };
     flags.apply_look(&mut cfg);
+    let ignored_yolo = cfg.ignore_project_yolo(config_path.as_deref(), &opts.workspace);
     // This fails before the terminal changes.
     let origin = match session {
         FirstSession::Open(request) => Some(choose_session(request, &mut opts)?),
@@ -331,6 +335,7 @@ pub async fn run_interactive_tui(
         current_effort: ThinkingEffort::High,
         offline,
         offline_reason: offline.then(|| OFFLINE_REASON.to_owned()),
+        missed_session: false,
         usage: SessionUsage::default(),
         seen_notices: Vec::new(),
         applied_change: 0,
@@ -354,6 +359,9 @@ pub async fn run_interactive_tui(
     };
     // The interface shows what this sends in its first frame.
     let must_choose = !start(&mut state, origin, &mut shutdown_rx).await;
+    if let Some(notice) = ignored_yolo {
+        state.ui.warning("APPROVAL", notice).await;
+    }
     send_settings(&mut state).await;
 
     let worker_handle = tokio::spawn(run_worker(state, request_rx, shutdown_rx));

@@ -29,7 +29,8 @@ pub(super) enum SessionTarget {
 }
 
 impl SessionTarget {
-    /// Write the session into `opts`, which name the one that is open.
+    /// Write the session into `opts`, which name the one that is open. The goal is part of a
+    /// session, so another one starts without it.
     pub(super) fn select(self, opts: &mut RuntimeLaunchOptions) {
         match self {
             Self::Keep => {}
@@ -37,17 +38,30 @@ impl SessionTarget {
                 opts.session_id = None;
                 opts.branch_id = None;
                 opts.require_existing_session = false;
+                opts.goal_override = None;
             }
             Self::Existing {
                 session_id,
                 branch_id,
             } => {
-                opts.session_id = Some(session_id.as_u64());
-                opts.branch_id = Some(branch_id.as_u64());
-                opts.require_existing_session = true;
+                if opts.session_id != Some(session_id.as_u64()) {
+                    opts.goal_override = None;
+                }
+                name_stored_session(opts, session_id, branch_id);
             }
         }
     }
+}
+
+/// Let `opts` name a session that is stored.
+fn name_stored_session(
+    opts: &mut RuntimeLaunchOptions,
+    session_id: SessionId,
+    branch_id: BranchId,
+) {
+    opts.session_id = Some(session_id.as_u64());
+    opts.branch_id = Some(branch_id.as_u64());
+    opts.require_existing_session = true;
 }
 
 /// What is different in the next runtime.
@@ -103,9 +117,6 @@ pub(super) async fn start_stack(
         session,
         effort,
     } = change;
-    if session != SessionTarget::Keep {
-        opts.goal_override = None;
-    }
     session.select(&mut opts);
     let launched = tokio::select! {
         biased;
@@ -127,24 +138,17 @@ pub(super) async fn start_stack(
         .or_else(|| ThinkingEffort::parse(&live.stack.provider_spec.thinking_effort))
         .unwrap_or(state.current_effort);
     // The runtime after this one opens the same session.
-    SessionTarget::Existing {
-        session_id: live.stack.session_id,
-        branch_id: live.stack.branch_id,
-    }
-    .select(&mut opts);
+    name_stored_session(&mut opts, live.stack.session_id, live.stack.branch_id);
     state.cfg = cfg;
     state.opts = opts;
     state.offline = false;
     state.offline_reason = None;
-    if session != SessionTarget::Keep {
-        state.usage = SessionUsage::default();
-    }
     show_runtime(&state.ui, &live, state.current_effort).await;
     let notices = live.stack.skipped_notices.clone();
     state.active = Some(live);
 
     if session != SessionTarget::Keep {
-        show_history(state).await;
+        show_opened_session(state).await;
     }
     // The user has seen the others when an earlier runtime started.
     let new_notices: Vec<&str> = notices
@@ -157,6 +161,12 @@ pub(super) async fn start_stack(
     }
     state.seen_notices = notices;
     StackStart::Running
+}
+
+/// Show the session that is open now in place of the one before, and count its usage from here on.
+pub(super) async fn show_opened_session(state: &mut TuiWorkerState) {
+    state.usage = SessionUsage::default();
+    show_history(state).await;
 }
 
 /// Close the runtime and start another one.

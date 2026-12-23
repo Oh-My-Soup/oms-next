@@ -31,7 +31,7 @@ Every session is saved while you work. Its number is what `-r`, `/resume` and `o
 | `/session` | Show the number, title, branch and age of the session |
 | `/export [path]` | Write the session into a new file of the workspace |
 
-An opened session shows its stored messages, up to the last 1000 of them or 2 MiB of text. The model still gets all of them. If the session was last used in another workspace, a warning says so. It belongs to the current workspace from then on.
+An opened session shows its stored messages, up to the last 1000 of them or 2 MiB of text. The model still gets all of them. If the session was last used in another workspace, a warning says so. It belongs to the current workspace from then on. If a session or branch does not open, the prompts and commands that you have already sent for it are not run, and a notice shows them.
 
 `/export` writes `oms-session-<number>.md` unless you give a path. A name that ends with `.jsonl` gives the whole session in the format of [`session export-v4`](cli.md#sessions). It never replaces a file, and refuses a path outside of the workspace or through a symlink.
 
@@ -88,7 +88,9 @@ These commands also work while the agent works. `/swarm` and `/irc` require the 
 | `/forum upvote <post>`, `/forum downvote <post>` | Vote on a post |
 | `/forum karma [name]` | Show how others have voted on what an agent wrote, or who has the most karma |
 
-The transcript shows in short lines who starts and ends, their results, and what they write. After 60 such lines in a minute it only counts them.
+The transcript shows in short lines who starts and ends, their results, and what they write. After 60 such lines in a minute it only counts them. Results of your own subagents on this machine are always shown. Messages to you have a limit of their own, 20 in a minute, and `/swarm read` shows the latest ones. From its second line on, every line of such a message begins with `│`. A subagent with the name `you` is shown as `` agent `you` ``.
+
+A command that needs another machine does not keep you waiting. Its answer appears when it arrives. At most 8 such commands can wait, and they end when the runtime ends, for example when you change the model.
 
 When a subagent is done while the agent has nothing to do, the agent goes on by itself with the result. After `Esc`, and after ten such turns in a row, it waits for your next prompt.
 
@@ -102,7 +104,7 @@ When a subagent is done while the agent has nothing to do, the agent goes on by 
 | `/security`, `/permissions` | Show when you are asked, the [tool rules](cli.md#tool-rules), how far the [swarm](cli.md#subagents) reaches, and the sandbox of the system |
 | `/status` | Show the model, mode, memory, observer, approvals and session |
 | `/doctor` | Show modules, provider, tools and session details |
-| `/reload` | Read the config file again. The session, its goal and the options of the command line stay |
+| `/reload` | Read the config file again. The session, its goal, the options of the command line and what you chose with `/provider`, `/model` and `/mode` stay. The effort comes from the config again. The answer names the model, effort and mode in use |
 | `/theme [name]` | Change the theme |
 | `/shape [name]` | Change the composer shape |
 | `/copy` | Copy the last answer |
@@ -206,7 +208,7 @@ An approval prompt hides an open list until you have answered it.
 | `Page Up`, `Page Down` | Scroll the request text when it does not fit |
 | `Enter` | Confirm the selection |
 
-Pasted text never answers a prompt. Neither does a key that arrives within half a second after the prompt appeared or after another key, so you cannot approve a request by typing on.
+Pasted text and held keys never answer a prompt. Neither does a key that arrives within 0.7 seconds after the prompt appeared, or after a paste or a key that the prompt does not use. While there is text in the input, `Y`, `S`, `J` and `K` do nothing. So you cannot approve a request by typing on.
 
 The prompt shows the tool name, permissions and arguments, with known secrets redacted. If a subagent asks, its name stands in front. Long arguments are cut to 4 KiB in total, with a note after each cut one. At most 64 arguments are shown. A request that is not answered within five minutes is denied.
 

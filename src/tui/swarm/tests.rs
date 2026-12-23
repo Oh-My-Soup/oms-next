@@ -5,6 +5,7 @@ mod scripted_model;
 
 use std::{
     fs,
+    future::pending,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -12,11 +13,14 @@ use std::{
 
 use async_trait::async_trait;
 use oms_contracts::{ApprovalDecision, ApprovalRequest, EngineEvent};
-use oms_frontend_tui::{InteractiveRuntimeUpdate, NoticeLevel, WorkerRequest};
+use oms_frontend_tui::{
+    InteractiveRuntimeUpdate, NoticeLevel, SettingChange, SettingKey, WorkerRequest,
+};
 use oms_mesh::{
     access::MeshAccess,
     address::{MemberId, MemberRef},
-    channels::{MemberEvent, MemberSpec, SpawnRequest},
+    channels::{MemberEvent, MemberHandle, MemberSpec, SpawnRequest, WorkerHost},
+    error::MeshError,
     joined::{JoinConfig, JoinedMesh},
 };
 use oms_runtime::{AutoApproveTrustedChannel, DenyAllApprovalChannel};
@@ -29,8 +33,9 @@ use tokio::{
 };
 
 use self::scripted_model::{Reply, ScriptedModel};
+use super::MAX_ERRANDS;
 use crate::{
-    config::ToolPackPreset,
+    config::{OmsNextConfig, ToolPackPreset},
     mesh_options::MeshOptions,
     tui::{
         test_worker::{ANSWER, SeenNotice, TestWorker, notices, ollama_server},
@@ -49,6 +54,54 @@ fn worker(label: &str, model: &ScriptedModel, tools: &str) -> TestWorker {
         opts.tools_override = Some(ToolPackPreset::parse(tools));
     }
     worker
+}
+
+/// The same worker with a mesh that other machines can join. It is the node `desk`.
+fn networked(mut worker: TestWorker) -> TestWorker {
+    worker.state.opts.mesh = MeshOptions {
+        uses_network: true,
+        listen: Some("127.0.0.1:0".to_owned()),
+        node_name: Some("desk".to_owned()),
+        ..MeshOptions::default()
+    };
+    worker
+}
+
+/// Start the runtime of a [`networked`] worker, and return the address of its mesh.
+async fn start_networked(worker: &mut TestWorker) -> String {
+    worker.start().await;
+    let security = worker.answer("/security", NoticeLevel::Info).await;
+    let (_, rest) = security.split_once("can join at ").unwrap();
+    rest.split_whitespace().next().unwrap().to_owned()
+}
+
+/// Another machine with the name `laptop` that has joined the mesh of `program`.
+async fn join_laptop(
+    program: &mut Program,
+    address: &str,
+    host: Option<Arc<dyn WorkerHost>>,
+) -> JoinedMesh {
+    program
+        .command("/swarm token invite --name laptop --caps discover,send-a2a,spawn-worker")
+        .await;
+    let invitation = program.notice("This invitation works once").await;
+    assert_eq!(invitation.level, NoticeLevel::Success);
+    let invitation = invitation.message.lines().last().unwrap().trim();
+    let access = MeshAccess {
+        data_dir: None,
+        control_plane: Some(address.parse().unwrap()),
+        control_plane_id: None,
+        invite: Some(invitation.parse().unwrap()),
+        name: None,
+    };
+    let laptop = JoinedMesh::start(JoinConfig {
+        host,
+        ..JoinConfig::new(access)
+    })
+    .await
+    .unwrap();
+    laptop.node().connected(SOON).await.unwrap();
+    laptop
 }
 
 /// A worker that does what is sent to it, and what it has told the interface.
@@ -138,10 +191,15 @@ impl Program {
         .await;
     }
 
-    async fn close(self) {
+    /// End the worker, and return its folder.
+    async fn stop(self) -> PathBuf {
         self.shutdown.send_replace(true);
         timeout(SOON, self.task).await.unwrap().unwrap();
-        fs::remove_dir_all(&self.dir).unwrap();
+        self.dir
+    }
+
+    async fn close(self) {
+        fs::remove_dir_all(self.stop().await).unwrap();
     }
 }
 
@@ -290,8 +348,9 @@ async fn the_user_starts_a_subagent_and_sees_what_it_does() {
     assert_eq!(post.message, "#main Scout: Looking");
     let result = program.notice("Scout has finished: ").await;
     assert_eq!(result.level, NoticeLevel::Success);
+    // The second line has a mark, so it does not look like one of the program.
     assert!(
-        result.message.ends_with("parser.rs.\nLine 7."),
+        result.message.ends_with("parser.rs.\n│ Line 7."),
         "{result:?}"
     );
 
@@ -393,44 +452,19 @@ async fn a_subagent_of_another_machine_only_reads() {
         ]),
         _ => Reply::Text(format!("I have read this: {}", request.outputs()[0])),
     });
-    let mut worker = worker("swarm-guest", &model, "files,edit,board,mesh");
+    let mut worker = networked(worker("swarm-guest", &model, "files,edit,board,mesh"));
     worker.state.cfg.restricted_paths = vec!["private".to_owned()];
     worker.state.approval_impl = Arc::new(AutoApproveTrustedChannel);
     worker.state.opts.auto_approve = true;
-    worker.state.opts.mesh = MeshOptions {
-        uses_network: true,
-        listen: Some("127.0.0.1:0".to_owned()),
-        node_name: Some("desk".to_owned()),
-        ..MeshOptions::default()
-    };
     let workspace = worker.dir.join("workspace");
     fs::create_dir_all(workspace.join("private")).unwrap();
     fs::write(workspace.join("notes.txt"), "remember the milk\n").unwrap();
     fs::write(workspace.join("private/key"), "top secret\n").unwrap();
-    worker.start().await;
-    let security = worker.answer("/security", NoticeLevel::Info).await;
-    let (_, rest) = security.split_once("can join at ").unwrap();
-    let address = rest.split_whitespace().next().unwrap().to_owned();
-    let invitation = worker
-        .answer(
-            "/swarm token invite --name laptop --caps discover,send-a2a,spawn-worker",
-            NoticeLevel::Success,
-        )
-        .await;
-    let invitation = invitation.lines().last().unwrap().trim().to_owned();
+    let address = start_networked(&mut worker).await;
     let mut program = Program::of(worker);
 
-    let laptop = JoinedMesh::start(JoinConfig::new(MeshAccess {
-        data_dir: None,
-        control_plane: Some(address.parse().unwrap()),
-        control_plane_id: None,
-        invite: Some(invitation.parse().unwrap()),
-        name: None,
-    }))
-    .await
-    .unwrap();
+    let laptop = join_laptop(&mut program, &address, None).await;
     let bus = laptop.node().bus();
-    laptop.node().connected(SOON).await.unwrap();
     let boss = bus.register(MemberSpec::main()).unwrap();
     program.notice("The node laptop is connected.").await;
     let scout: MemberRef = "desk/Scout".parse().unwrap();
@@ -471,6 +505,67 @@ async fn a_subagent_of_another_machine_only_reads() {
     }
     drop(laptop);
     program.close().await;
+}
+
+/// Says who shall start, and never starts anybody.
+struct Sleeper(mpsc::UnboundedSender<String>);
+
+#[async_trait]
+impl WorkerHost for Sleeper {
+    async fn start(&self, worker: MemberHandle) -> Result<(), MeshError> {
+        self.0.send(worker.id().to_string()).unwrap();
+        pending().await
+    }
+}
+
+/// A command for a machine that does not answer keeps neither the user nor the end waiting.
+#[tokio::test]
+async fn a_machine_that_does_not_answer_stops_nothing() {
+    let model = ScriptedModel::start(|_| Reply::text(ANSWER));
+    let mut worker = networked(worker("swarm-hangs", &model, "none"));
+    let address = start_networked(&mut worker).await;
+    let mut program = Program::of(worker);
+    let (started_tx, mut started) = mpsc::unbounded_channel();
+    let sleeper = Arc::new(Sleeper(started_tx));
+    let laptop = join_laptop(&mut program, &address, Some(sleeper)).await;
+    let _boss = laptop.node().bus().register(MemberSpec::main()).unwrap();
+    program.notice("The node laptop is connected.").await;
+
+    for number in 0..MAX_ERRANDS {
+        program
+            .command(&format!("/swarm add laptop/Scout{number} look"))
+            .await;
+        timeout(SOON, started.recv()).await.unwrap().unwrap();
+    }
+    program.command("/swarm add laptop/Late look").await;
+    let refused = program.notice("still wait for other nodes").await;
+    assert_eq!(refused.level, NoticeLevel::Warning);
+    program.command("/swarm status").await;
+    program.notice("node desk").await;
+    program.prompt("hello").await;
+    program.turn().await;
+
+    // Another runtime gets no answers for the one before, and has room for commands again.
+    program.command("/model second").await;
+    let ended = program.notice("The runtime has ended before").await;
+    assert!(ended.message.contains("8 commands"), "{ended:?}");
+    program.command("/swarm add laptop/Last look").await;
+    let last = timeout(SOON, started.recv()).await.unwrap().unwrap();
+    assert_eq!(last, "Last");
+
+    let change = WorkerRequest::ChangeSetting {
+        key: SettingKey::Theme,
+        change: SettingChange {
+            number: 1,
+            value: "light".to_owned(),
+        },
+    };
+    program.requests.send(change).await.unwrap();
+    let dir = program.stop().await;
+    let saved = OmsNextConfig::load_from_path(&dir.join("config.toml")).unwrap();
+    assert_eq!(saved.theme, "light");
+    drop(laptop);
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The approval of a subagent goes to the same place as that of the main agent, with its name.

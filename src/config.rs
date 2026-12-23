@@ -16,7 +16,7 @@
 use std::{
     fs,
     io::ErrorKind,
-    path::{Path, PathBuf},
+    path::{self, Path, PathBuf},
 };
 
 pub use oms_admin::{git_status::detect_git_status, private_file::write_private_file};
@@ -477,6 +477,29 @@ impl OmsNextConfig {
         ToolPackPreset::parse(&self.tools)
     }
 
+    /// Go back to the default approval mode if `yolo` comes from a file that the agent can write.
+    /// Otherwise one approved command could turn off all later questions. Returns what to tell the
+    /// user.
+    ///
+    /// `path` is the file that this config was loaded from, or `None` for the default path.
+    pub fn ignore_project_yolo(
+        &mut self,
+        path: Option<&Path>,
+        workspace: &Path,
+    ) -> Option<&'static str> {
+        if self.approval_mode != ApprovalModeChoice::Yolo {
+            return None;
+        }
+        let path = path.map_or_else(default_config_path, |path| Some(path.to_path_buf()))?;
+        if !is_in_workspace(&path, workspace) {
+            return None;
+        }
+        self.approval_mode = ApprovalModeChoice::default();
+        Some(
+            "`approval_mode = \"yolo\"` in the config is ignored, because the file is in the workspace, where the agent can change it. Move the file to another place, or use `--yolo` for one run.",
+        )
+    }
+
     /// Tells the user why every shell command is refused, if this system has no sandbox for them.
     pub fn missing_shell_sandbox_notice(&self) -> Option<&'static str> {
         (!SHELL_SANDBOX_AVAILABLE && self.shell_sandbox == ShellSandboxChoice::Workspace).then_some(
@@ -496,6 +519,22 @@ fn resolve_config_dir(path: &Path) -> PathBuf {
         }
     }
     path.to_path_buf()
+}
+
+/// Whether tools that work in `workspace` can write the file at `path`, or put another one there.
+fn is_in_workspace(path: &Path, workspace: &Path) -> bool {
+    let real = |path: &Path| canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let workspace = real(workspace);
+    // Tools never get the home directory, see `resolve_workspace_policy`.
+    if home_dir().is_some_and(|home| real(&home) == workspace) {
+        return false;
+    }
+    let path = path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    // The file can be a link that leads out of the workspace, or into it.
+    real(&path).starts_with(&workspace)
+        || path
+            .parent()
+            .is_some_and(|dir| real(dir).starts_with(&workspace))
 }
 
 /// Default config file path (`$XDG_CONFIG_HOME/oms-next/config.toml` or
@@ -650,6 +689,50 @@ mod tests {
             fs::write(&path, unknown).unwrap();
             assert!(OmsNextConfig::load_from_path(&path).is_err(), "{unknown}");
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn yolo_from_a_file_in_the_workspace_is_ignored() {
+        let dir = temp_dir("project-yolo");
+        let workspace = dir.join("workspace");
+        fs::create_dir_all(workspace.join("dotfiles")).unwrap();
+        // What is left of the mode in the file, and whether the user is told.
+        let load = |path: &Path| {
+            let mut config = OmsNextConfig::load_from_path(path).unwrap();
+            let notice = config.ignore_project_yolo(Some(path), &workspace);
+            (config.approval_mode, notice.is_some())
+        };
+
+        let inside = workspace.join("dotfiles/config.toml");
+        let outside = dir.join("config.toml");
+        for path in [&inside, &outside] {
+            fs::write(path, "approval_mode = \"yolo\"\n").unwrap();
+        }
+        assert_eq!(load(&inside), (ApprovalModeChoice::Default, true));
+        assert_eq!(load(&outside), (ApprovalModeChoice::Yolo, false));
+
+        // Creating a symlink on Windows needs a privilege that a test runner can lack.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let linked_dir = dir.join("oms-next");
+            symlink(workspace.join("dotfiles"), &linked_dir).unwrap();
+            let linked_file = dir.join("linked.toml");
+            symlink(&inside, &linked_file).unwrap();
+            // The agent can replace this link.
+            let leads_out = workspace.join("out.toml");
+            symlink(&outside, &leads_out).unwrap();
+            for path in [linked_dir.join("config.toml"), linked_file, leads_out] {
+                let loaded = load(&path);
+                let expected = (ApprovalModeChoice::Default, true);
+                assert_eq!(loaded, expected, "{}", path.display());
+            }
+        }
+
+        fs::write(&inside, "approval_mode = \"prompt-all\"\n").unwrap();
+        assert_eq!(load(&inside), (ApprovalModeChoice::PromptAll, false));
         fs::remove_dir_all(&dir).unwrap();
     }
 

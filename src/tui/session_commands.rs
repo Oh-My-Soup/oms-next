@@ -29,6 +29,7 @@ const MAX_TITLE_CHARS: usize = 120;
 const FORK_ID_ATTEMPTS: u32 = 16;
 
 const NO_SESSION: &str = "No session is open yet. Write a prompt, or see `/resume`.";
+const UNFINISHED_WORK: &str = "the last turn was cut off, and a copy would not know what became of its calls. Start a model first, for example with `/provider <name>`. It saves what is known, and then you can copy.";
 
 /// The store and the ID of the session and branch that a command is about.
 struct OpenSession {
@@ -47,6 +48,22 @@ impl OpenSession {
             session_id,
             branch_id,
         }))
+    }
+
+    /// Check that every call of the branch has an outcome. The store refuses to copy it otherwise,
+    /// but only after [`Self::change`] has ended the lease of another program.
+    fn check_can_be_copied(&self) -> OmsResult<()> {
+        let dispatches = self.store.load_pending_dispatches(self.session_id);
+        let outcomes = self.store.load_pending_provider_outcomes(self.session_id);
+        let has_open_work = dispatches
+            .map_err(|error| error.to_string())?
+            .iter()
+            .chain(&outcomes.map_err(|error| error.to_string())?)
+            .any(|entry| entry.branch_id == self.branch_id);
+        if has_open_work {
+            return Err(UNFINISHED_WORK.to_owned());
+        }
+        Ok(())
     }
 
     /// Change the stored session while no runtime writes to it. A program that has it open must
@@ -86,6 +103,7 @@ pub(super) async fn handle_resume_command(
         send_session_list(state).await;
         return false;
     }
+    state.missed_session = true;
     let session = match find_session(state, arg) {
         Ok(session) => session,
         Err(problem) => {
@@ -93,7 +111,9 @@ pub(super) async fn handle_resume_command(
             return false;
         }
     };
-    if state.is_open(&session) {
+    // Without a model, this tries again to start one.
+    if state.is_open(&session) && (state.active.is_some() || state.offline) {
+        state.missed_session = false;
         let text = format!("Session {} is open already.", state.session_name());
         state.ui.info(CODE, text).await;
         return false;
@@ -294,6 +314,7 @@ pub(super) async fn handle_branch_command(
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> bool {
     const CODE: &str = "BRANCH";
+    state.missed_session = !arg.is_empty();
     let open = match OpenSession::find(state) {
         Ok(Some(open)) => open,
         Ok(None) => {
@@ -323,7 +344,8 @@ pub(super) async fn handle_branch_command(
         return false;
     }
 
-    let branch_id = if arg.eq_ignore_ascii_case("new") {
+    let is_new = arg.eq_ignore_ascii_case("new");
+    let branch_id = if is_new {
         let is_empty = branches
             .iter()
             .all(|branch| branch.branch_id != open.branch_id || branch.message_count == 0);
@@ -350,6 +372,7 @@ pub(super) async fn handle_branch_command(
             return false;
         };
         if branch.branch_id == open.branch_id {
+            state.missed_session = false;
             state.ui.info(CODE, "This branch is open already.").await;
             return false;
         }
@@ -363,7 +386,16 @@ pub(super) async fn handle_branch_command(
     let opening = open_session(state, target, CODE, shutdown_rx).await;
     match opening {
         Opening::Running | Opening::HistoryOnly => {}
-        Opening::Failed => return false,
+        Opening::Failed => {
+            if is_new {
+                let text = format!(
+                    "The new branch was saved. `/branch {}` opens it.",
+                    branch_id.as_u64()
+                );
+                state.ui.info(CODE, text).await;
+            }
+            return false;
+        }
         Opening::ShuttingDown => return true,
     }
     let text = format!(
@@ -390,6 +422,7 @@ async fn create_branch(state: &mut TuiWorkerState, open: &OpenSession) -> OmsRes
             .await
             .map_err(|error| scrub(live, &error));
     }
+    open.check_can_be_copied()?;
     open.change(SqliteSessionStore::create_branch)
         .map(|(branch_id, _)| branch_id)
         .map_err(|error| error.to_string())
@@ -419,6 +452,7 @@ pub(super) async fn handle_fork_command(
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> bool {
     const CODE: &str = "FORK";
+    state.missed_session = true;
     let label = arg.split_whitespace().collect::<Vec<_>>().join(" ");
     if label.chars().count() > MAX_TITLE_CHARS {
         let text = format!("A title has at most {MAX_TITLE_CHARS} characters.");
@@ -431,7 +465,7 @@ pub(super) async fn handle_fork_command(
     };
     let label = (!label.is_empty()).then_some(label.as_str());
     let forked = match OpenSession::find(state) {
-        Ok(Some(open)) => fork(&open, label),
+        Ok(Some(open)) => fork(state, &open, label).await,
         Ok(None) => {
             state.ui.warning(CODE, NO_SESSION).await;
             return false;
@@ -478,7 +512,17 @@ pub(super) async fn handle_fork_command(
 }
 
 /// Copy the open branch into a new session. `None` if it has no messages.
-fn fork(open: &OpenSession, label: Option<&str>) -> OmsResult<Option<SessionHeader>> {
+async fn fork(
+    state: &mut TuiWorkerState,
+    open: &OpenSession,
+    label: Option<&str>,
+) -> OmsResult<Option<SessionHeader>> {
+    if let Some(live) = state.active.as_mut() {
+        // This records what became of the calls of a cancelled turn.
+        let recorded = live.stack.coordinator.journal_late_evidence().await;
+        recorded.map_err(|error| scrub(live, &error))?;
+    }
+    open.check_can_be_copied()?;
     let branches = open
         .store
         .list_branches(open.session_id)

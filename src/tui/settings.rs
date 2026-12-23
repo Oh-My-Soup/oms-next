@@ -1,5 +1,8 @@
 //! The settings: what is in effect, and what happens when the user changes one.
 
+#[cfg(test)]
+#[cfg(feature = "provider-ollama")]
+mod reload_tests;
 mod value;
 
 use std::{
@@ -16,6 +19,7 @@ use tokio::sync::{mpsc, watch};
 use self::value::SettingValue;
 use super::{
     TuiWorkerState,
+    model_commands::model_name,
     stack_switch::{StackChange, StackStart, hot_swap_stack, show_no_runtime},
 };
 use crate::{
@@ -249,8 +253,33 @@ pub(super) fn config_path(state: &TuiWorkerState) -> Option<PathBuf> {
     state.config_path.clone().or_else(default_config_path)
 }
 
-/// Read the config file again. The options of the command line, the goal and the session stay.
-/// Returns whether the program is ending.
+/// Keep what `/provider`, `/model` and `/mode` have chosen for this run. The conversation must not
+/// go to another server, and the agent must not get rights back, only because of another setting.
+fn keep_choices(state: &TuiWorkerState, cfg: &mut OmsNextConfig, opts: &mut RuntimeLaunchOptions) {
+    let used = &state.opts;
+    opts.mode_override = used.mode_override;
+    let is_from_launch = used.provider_override == opts.provider_override
+        && used.model_override == opts.model_override
+        && used.endpoint_override == opts.endpoint_override;
+    if is_from_launch {
+        return;
+    }
+    // A model that was chosen without a provider belongs to the one that runs now.
+    opts.provider_override = match &state.active {
+        Some(live) => Some(live.stack.provider_spec.provider_name().to_owned()),
+        None => used.provider_override.clone(),
+    };
+    opts.model_override.clone_from(&used.model_override);
+    opts.endpoint_override.clone_from(&used.endpoint_override);
+    // The endpoint of a config only counts for the provider of the same config.
+    cfg.default_provider.clone_from(&state.cfg.default_provider);
+    cfg.default_model.clone_from(&state.cfg.default_model);
+    cfg.endpoint_override
+        .clone_from(&state.cfg.endpoint_override);
+}
+
+/// Read the config file again. The options of the command line, the choices for this run, the goal
+/// and the session stay. Returns whether the program is ending.
 pub(super) async fn handle_reload_command(
     state: &mut TuiWorkerState,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -273,8 +302,10 @@ pub(super) async fn handle_reload_command(
         }
     };
     state.launch.apply_look(&mut cfg);
+    let ignored_yolo = cfg.ignore_project_yolo(Some(&path), &state.opts.workspace);
 
     let mut opts = state.launch.opts.clone();
+    keep_choices(state, &mut cfg, &mut opts);
     opts.goal_override.clone_from(&state.opts.goal_override);
     opts.session_id = state.opts.session_id;
     opts.branch_id = state.opts.branch_id;
@@ -303,13 +334,28 @@ pub(super) async fn handle_reload_command(
             composer_shape: ComposerShapeId::parse(&state.cfg.composer_shape),
         })
         .await;
+    let mode = state.mode().as_str();
+    let in_use = match &state.active {
+        Some(live) => format!(
+            "The model is {} with effort {}, and the mode is {mode}.",
+            model_name(&live.stack.provider_spec),
+            state.current_effort.as_str()
+        ),
+        None => format!("The mode is {mode}."),
+    };
     state
         .ui
         .success(
             CODE,
-            format!("Read `{}`. Its settings are in effect.", path.display()),
+            format!(
+                "Read `{}`. Its settings are in effect. {in_use}",
+                path.display()
+            ),
         )
         .await;
+    if let Some(notice) = ignored_yolo {
+        state.ui.warning("APPROVAL", notice).await;
+    }
     false
 }
 

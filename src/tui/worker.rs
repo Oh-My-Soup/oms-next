@@ -8,12 +8,13 @@ use tokio::sync::{mpsc, watch};
 
 use super::{
     REQUEST_QUEUE, TuiWorkerState,
-    commands::handle_runtime_command,
+    commands::{handle_runtime_command, split_command},
     live_stack::teardown_live_stack,
     own_turns::NextTurn,
     prompt::handle_user_prompt,
     settings::{SettingChanges, apply_setting_changes, save_setting_changes, send_settings},
     side_commands::SideCommands,
+    ui::Ui,
     wait_for_shutdown,
 };
 
@@ -64,12 +65,16 @@ pub(super) async fn run_worker(
                 .await
             }
             Work::Request(WorkerRequest::Command(command)) => {
-                Box::pin(handle_runtime_command(
+                let is_ending = Box::pin(handle_runtime_command(
                     &mut state,
                     &command,
                     &mut shutdown_rx,
                 ))
-                .await
+                .await;
+                if std::mem::take(&mut state.missed_session) {
+                    take_back_requests(&state.ui, &mut waiting, &mut requests).await;
+                }
+                is_ending
             }
             Work::Request(WorkerRequest::ChangeSetting { key, change }) => {
                 let mut changes = SettingChanges::new(key, change);
@@ -125,6 +130,46 @@ async fn next_request(
     match waiting.pop_front() {
         Some(request) => Some(request),
         None => requests.recv().await,
+    }
+}
+
+/// Drop what the user has sent for a session that did not open, and tell them what it was. Changes
+/// of settings stay, because they hold for every session.
+async fn take_back_requests(
+    ui: &Ui,
+    waiting: &mut Waiting,
+    requests: &mut mpsc::Receiver<WorkerRequest>,
+) {
+    let mut kept = Waiting::new();
+    let mut dropped = Vec::new();
+    while let Some(request) = waiting.pop_front().or_else(|| requests.try_recv().ok()) {
+        match request {
+            WorkerRequest::Prompt(text) => dropped.push(text),
+            WorkerRequest::Command(text) => {
+                let (name, arg) = split_command(&text);
+                // The interface waits for the list, but this chooses no session yet.
+                let is_list = name == "/resume" && arg.is_empty();
+                if matches!(name.as_str(), "/resume" | "/new" | "/fresh") {
+                    kept.push_back(WorkerRequest::Command(text));
+                    if !is_list {
+                        // What comes after it is for the session that it opens.
+                        break;
+                    }
+                } else {
+                    dropped.push(text);
+                }
+            }
+            change @ WorkerRequest::ChangeSetting { .. } => kept.push_back(change),
+        }
+    }
+    kept.append(waiting);
+    *waiting = kept;
+    if !dropped.is_empty() {
+        let text = format!(
+            "What you sent next was not run, because the session or branch that it was for did not open. Send it again if it is for this one:\n\n{}",
+            dropped.join("\n\n")
+        );
+        ui.warning("SESSION", text).await;
     }
 }
 

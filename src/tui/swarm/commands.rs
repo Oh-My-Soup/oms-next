@@ -26,7 +26,8 @@ impl SwarmDesk {
                     Err(error) => return self.report(&error).await,
                 };
                 let desk = self.clone();
-                // The user goes on in the meantime.
+                // The user goes on in the meantime. There is only one such task: the next wait ends
+                // this one, and so does the end of the session.
                 tokio::spawn(async move {
                     desk.wait(WaitRequest {
                         from,
@@ -43,21 +44,28 @@ impl SwarmDesk {
                     MeshCommand::LeaveChannel(channel) => self.swarm.hide(channel),
                     _ => {}
                 }
-                let level = if only_asks(&command) {
-                    NoticeLevel::Info
-                } else {
-                    NoticeLevel::Success
-                };
-                let done = self
-                    .swarm
-                    .node()
-                    .execute(&MemberId::operator(), command)
-                    .await;
-                match done {
-                    Ok(output) => self.say(level, output.text.trim_end()).await,
-                    Err(error) => self.report(&error).await,
-                }
+                let desk = self.clone();
+                let waits_for_others = !stays_here(&command);
+                let work = Box::pin(async move { desk.carry_out(command).await });
+                self.run(waits_for_others, work).await;
             }
+        }
+    }
+
+    async fn carry_out(&self, command: MeshCommand) {
+        let level = if only_asks(&command) {
+            NoticeLevel::Info
+        } else {
+            NoticeLevel::Success
+        };
+        let done = self
+            .swarm
+            .node()
+            .execute(&MemberId::operator(), command)
+            .await;
+        match done {
+            Ok(output) => self.say(level, output.text.trim_end()).await,
+            Err(error) => self.report(&error).await,
         }
     }
 
@@ -78,6 +86,24 @@ impl SwarmDesk {
             Err(error) => self.report(&error).await,
         }
     }
+}
+
+/// Whether a command needs nothing but what this node knows. All others can wait for another one.
+const fn stays_here(command: &MeshCommand) -> bool {
+    matches!(
+        command,
+        MeshCommand::Help
+            | MeshCommand::Status
+            | MeshCommand::ListChannels
+            | MeshCommand::JoinChannel(_)
+            | MeshCommand::LeaveChannel(_)
+            | MeshCommand::Read { .. }
+            | MeshCommand::Peers
+            | MeshCommand::Expose(None)
+            | MeshCommand::ShowToken
+            | MeshCommand::InspectToken(_)
+            | MeshCommand::Delegate { .. }
+    )
 }
 
 /// Whether a command only answers something. All others change something.

@@ -1,8 +1,12 @@
-//! `/forum`: what agents have learned, from the board of the workspace.
+//! `/forum`: what agents have learned, from the board that all workspaces of a data directory share.
 //!
 //! Agents wrote the posts, so everything is cleaned before it is shown.
 
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::BTreeSet,
+    io,
+    path::{Path, PathBuf},
+};
 
 use oms_admin::terminal_text::clean_terminal_text;
 use oms_frontend_tui::NoticeLevel;
@@ -44,7 +48,7 @@ const POST_CHARS: usize = 220;
 
 type Answer = Result<(NoticeLevel, String), BoardError>;
 
-/// The board of the workspace, for the user.
+/// The board of the data directory, for the user.
 pub(super) struct Forum {
     workspace: PathBuf,
     data_dir: PathBuf,
@@ -111,7 +115,7 @@ impl Request {
         }
     }
 
-    fn answer(&self, store: &BoardStore, user: &BoardIdentity) -> Answer {
+    fn answer(&self, store: &BoardStore, data_dir: &Path) -> Answer {
         let text = match self {
             Self::Feed { sort, sub_board } => {
                 let entries = store.forum_feed(&ForumFeedQuery {
@@ -161,6 +165,7 @@ impl Request {
                 )
             }
             Self::Vote { post, direction } => {
+                let user = board_user(data_dir)?;
                 let auth = AgentAuth::Seed {
                     name: user.name().to_owned(),
                     seed: user.seed().to_owned(),
@@ -215,10 +220,10 @@ impl Forum {
         if policy.is_ok_and(|(_, is_exposed)| is_exposed) {
             config = config.with_workspace_root(&self.workspace);
         }
-        let user = self.user();
+        let data_dir = self.data_dir.clone();
         let asked = tokio::task::spawn_blocking(move || {
             let store = BoardStore::open(config)?;
-            request.answer(&store, &user)
+            request.answer(&store, &data_dir)
         });
         match asked.await {
             Ok(Ok(answer)) => answer,
@@ -229,13 +234,12 @@ impl Forum {
             ),
         }
     }
+}
 
-    /// Who the user is on this board. It is always the same one, so they have one vote on a post.
-    fn user(&self) -> BoardIdentity {
-        let name = user_name().unwrap_or_else(|| "user".to_owned());
-        let data_dir = self.data_dir.to_string_lossy();
-        BoardIdentity::derive(&name, &["oms-next user", &data_dir, &name])
-    }
+/// Who the user is on the board. It is always the same one, so they have one vote on a post.
+fn board_user(data_dir: &Path) -> io::Result<BoardIdentity> {
+    let name = user_name().unwrap_or_else(|| "user".to_owned());
+    BoardIdentity::derive(data_dir, &name, &["oms-next user", &name])
 }
 
 fn problem(error: &BoardError) -> (NoticeLevel, String) {

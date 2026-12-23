@@ -35,7 +35,7 @@ On Windows, run this in Git Bash.
 
 ### Linux and macOS
 
-Run the installer. It installs to `~/.local/bin` and replaces `~/.config/oms-next/config.toml`. It keeps your [tool rules](docs/cli.md#tool-rules).
+Run the installer. It installs to `~/.local/bin` and replaces `~/.config/oms-next/config.toml`. It keeps your [tool rules](docs/cli.md#tool-rules) and the `mesh_` keys.
 
 ```bash
 ./install.sh                                # choose modules interactively
@@ -45,7 +45,7 @@ Run the installer. It installs to `~/.local/bin` and replaces `~/.config/oms-nex
 
 ### Windows
 
-Run the installer in PowerShell. It installs to `%LOCALAPPDATA%\Programs\oms-next\bin` and replaces `%APPDATA%\oms-next\config.toml`. It keeps your tool rules.
+Run the installer in PowerShell. It installs to `%LOCALAPPDATA%\Programs\oms-next\bin` and replaces `%APPDATA%\oms-next\config.toml`. It keeps your tool rules and the `mesh_` keys.
 
 ```powershell
 .\install.ps1                              # choose modules interactively

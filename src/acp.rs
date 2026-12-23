@@ -100,6 +100,8 @@ struct LiveAcpSession {
 /// Live [`AcpSessionBackend`] backed by real `oms-next` [`ActiveRuntimeStack`] sessions.
 pub(crate) struct LiveAcpBackend {
     cfg: OmsNextConfig,
+    /// The file `cfg` was loaded from, or `None` for the default path.
+    config_path: Option<PathBuf>,
     base_opts: RuntimeLaunchOptions,
     sessions: Mutex<BTreeMap<String, Arc<LiveAcpSession>>>,
     fork_lock: Mutex<()>,
@@ -109,9 +111,14 @@ pub(crate) struct LiveAcpBackend {
 
 impl LiveAcpBackend {
     /// Construct a new live ACP backend using the loaded `oms-next` profile & launch options.
-    fn new(cfg: OmsNextConfig, base_opts: RuntimeLaunchOptions) -> Self {
+    fn new(
+        cfg: OmsNextConfig,
+        config_path: Option<PathBuf>,
+        base_opts: RuntimeLaunchOptions,
+    ) -> Self {
         Self {
             cfg,
+            config_path,
             base_opts,
             sessions: Mutex::new(BTreeMap::new()),
             fork_lock: Mutex::new(()),
@@ -174,8 +181,14 @@ impl LiveAcpBackend {
         let (event_tx, _) = broadcast::channel::<EngineEvent>(DEFAULT_EVENT_CHANNEL_CAPACITY);
         let approval_channel = make_approval_channel(launch_opts.auto_approve);
 
+        // The client chooses the workspace of each session.
+        let mut cfg = self.cfg.clone();
+        let ignored = cfg.ignore_project_yolo(self.config_path.as_deref(), &launch_opts.workspace);
+        if let Some(notice) = ignored.or_else(|| launch_opts.config_yolo_notice(&cfg)) {
+            print_notices(&[notice.to_owned()]);
+        }
         let stack = build_runtime_stack(
-            &self.cfg,
+            &cfg,
             &launch_opts,
             approval_channel,
             Some(event_tx.clone()),
@@ -352,13 +365,14 @@ impl AcpSessionBackend for LiveAcpBackend {
         }
 
         // Resolve parent session either from active memory or durable SQLite WAL storage.
-        let (parent_numeric_id, parent_canonical, default_branch, mut fork_opts) =
+        let (parent_numeric_id, parent_canonical, default_branch, mut fork_opts, is_live) =
             if let Ok(parent) = self.lookup_session(&params.session_id).await {
                 (
                     parent.meta.numeric_id,
                     parent.meta.session_id.clone(),
                     BranchId::new(parent.meta.branch_id.load(Ordering::Acquire)),
                     parent.launch_opts.clone(),
+                    true,
                 )
             } else {
                 let numeric_id = parse_numeric_session_id(&params.session_id)?;
@@ -382,6 +396,7 @@ impl AcpSessionBackend for LiveAcpBackend {
                     canonical,
                     header.active_branch_id,
                     self.base_opts.clone(),
+                    false,
                 )
             };
 
@@ -396,23 +411,31 @@ impl AcpSessionBackend for LiveAcpBackend {
                     AcpError::Io(format!("failed opening sessions.sqlite: {error}"))
                 })?;
             let candidate_sid = allocate_next_session_id(&store).map_err(AcpError::Io)?;
-            store
-                .fork_session(
-                    SessionId::new(parent_numeric_id),
-                    from_branch,
-                    candidate_sid,
-                    params.label.as_deref(),
-                )
-                .map_err(|err| match err {
-                    SdkError::NotFound(msg) => {
-                        if msg.to_ascii_lowercase().contains("branch") {
-                            AcpError::InvalidParams(msg)
-                        } else {
-                            AcpError::SessionNotFound(parent_canonical.clone())
-                        }
+            // Open work on a live branch belongs to its turn, which ends it. Elsewhere it is from
+            // a crash.
+            let fork = if is_live && from_branch == default_branch {
+                SqliteSessionStore::fork_session_during_turn
+            } else {
+                SqliteSessionStore::fork_session
+            };
+            fork(
+                &store,
+                SessionId::new(parent_numeric_id),
+                from_branch,
+                candidate_sid,
+                params.label.as_deref(),
+            )
+            .map_err(|err| match err {
+                SdkError::InvalidArgument(msg) => AcpError::InvalidParams(msg),
+                SdkError::NotFound(msg) => {
+                    if msg.to_ascii_lowercase().contains("branch") {
+                        AcpError::InvalidParams(msg)
+                    } else {
+                        AcpError::SessionNotFound(parent_canonical.clone())
                     }
-                    other => AcpError::Io(format!("failed forking session: {other}")),
-                })?;
+                }
+                other => AcpError::Io(format!("failed forking session: {other}")),
+            })?;
             candidate_sid
         };
 
@@ -497,8 +520,14 @@ impl AcpSessionBackend for LiveAcpBackend {
 /// Run the ACP JSON-RPC 2.0 IDE server over `tokio::io::stdin()` / `tokio::io::stdout()`.
 ///
 /// Stdout is exclusively dedicated to newline-delimited JSON-RPC 2.0 frames.
-pub async fn run_acp_stdio_server(cfg: OmsNextConfig, opts: RuntimeLaunchOptions) -> OmsResult<()> {
-    let backend = Arc::new(LiveAcpBackend::new(cfg, opts));
+///
+/// `config_path` is the file `cfg` was loaded from, or `None` for the default path.
+pub async fn run_acp_stdio_server(
+    cfg: OmsNextConfig,
+    config_path: Option<PathBuf>,
+    opts: RuntimeLaunchOptions,
+) -> OmsResult<()> {
+    let backend = Arc::new(LiveAcpBackend::new(cfg, config_path, opts));
     let mut server = AcpServer::new(Arc::clone(&backend));
     let reader = tokio::io::BufReader::new(tokio::io::stdin());
     let writer = tokio::io::stdout();
@@ -626,8 +655,8 @@ mod tests {
         // Nothing listens on this address, so a prompt that gets as far as the provider fails too.
         let mut opts = launch_options(&dir, "127.0.0.1:1");
         opts.observer_override = Some(ObserverChoice::Off);
-        let backend = LiveAcpBackend::new(OmsNextConfig::default(), opts.clone());
-        let other_program = LiveAcpBackend::new(OmsNextConfig::default(), opts);
+        let backend = LiveAcpBackend::new(OmsNextConfig::default(), None, opts.clone());
+        let other_program = LiveAcpBackend::new(OmsNextConfig::default(), None, opts);
         let session = backend
             .new_session(NewSessionParams {
                 cwd: None,
@@ -705,7 +734,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oms-next-acp-{name}-{}", std::process::id()));
         let mut opts = launch_options(&dir, &silent.local_addr().unwrap().to_string());
         opts.observer_override = Some(ObserverChoice::Off);
-        let backend = Arc::new(LiveAcpBackend::new(OmsNextConfig::default(), opts));
+        let backend = Arc::new(LiveAcpBackend::new(OmsNextConfig::default(), None, opts));
         let session = backend.new_session(NewSessionParams::default()).await;
         (dir, silent, backend, session.unwrap().session_id)
     }
@@ -737,6 +766,30 @@ mod tests {
     async fn a_turn_is_cancelled_when_its_client_is_gone() {
         let (dir, _silent, backend, session_id) = silent_session("gone").await;
         let (turn, events) = running_turn(&backend, &session_id).await;
+        drop(events);
+        let ended = timeout(Duration::from_secs(20), turn).await.unwrap();
+        assert_eq!(ended.unwrap().unwrap().stop_reason, "cancelled");
+        backend.shutdown_all().await;
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The request to the provider has no outcome yet, but its turn will record one.
+    #[tokio::test]
+    async fn a_session_is_forked_while_its_turn_runs() {
+        let (dir, silent, backend, session_id) = silent_session("fork").await;
+        let (turn, events) = running_turn(&backend, &session_id).await;
+        let request = tokio::task::spawn_blocking(move || silent.accept());
+        let _connection = request.await.unwrap().unwrap();
+        let fork = backend
+            .fork_session(ForkSessionParams {
+                session_id: session_id.clone(),
+                from_branch_id: None,
+                label: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(fork.parent_session_id, session_id);
+
         drop(events);
         let ended = timeout(Duration::from_secs(20), turn).await.unwrap();
         assert_eq!(ended.unwrap().unwrap().stop_reason, "cancelled");
@@ -820,7 +873,7 @@ mod tests {
             "providers:\n  own:\n    baseUrl: http://127.0.0.1:1/v1\n    apiKey: \"sk-own-0123456789\"\n    models:\n      - id: first\n      - id: second\n",
         )
         .unwrap();
-        let backend = LiveAcpBackend::new(OmsNextConfig::default(), opts);
+        let backend = LiveAcpBackend::new(OmsNextConfig::default(), None, opts);
         let session = backend
             .new_session(NewSessionParams {
                 model: Some("second:high".to_owned()),
@@ -889,7 +942,7 @@ mod tests {
             ..OmsNextConfig::default()
         };
         let opts = launch_options(&dir, &address.to_string());
-        let backend = Arc::new(LiveAcpBackend::new(cfg, opts));
+        let backend = Arc::new(LiveAcpBackend::new(cfg, None, opts));
 
         let mut prompts = Vec::new();
         for _ in 0..3 {

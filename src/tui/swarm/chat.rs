@@ -90,6 +90,13 @@ impl SwarmDesk {
             Ok(chat) => chat,
             Err(problem) => return self.say(NoticeLevel::Warning, &problem).await,
         };
+        let desk = self.clone();
+        let waits_for_others = matches!(chat, Chat::Create { .. } | Chat::Write { .. });
+        let work = Box::pin(async move { desk.do_chat(chat).await });
+        self.run(waits_for_others, work).await;
+    }
+
+    async fn do_chat(&self, chat: Chat) {
         let done = match chat {
             Chat::Overview => self.overview().await,
             Chat::Who => Ok((NoticeLevel::Info, self.who())),
@@ -159,7 +166,7 @@ impl SwarmDesk {
                         member.channels.iter().map(ToString::to_string).collect();
                     let mut parts = vec![format!(
                         "  {}: {}",
-                        bus.display(&member.address()),
+                        self.name_of(&member.address()),
                         member.state
                     )];
                     if !member.role.is_empty() {
@@ -189,7 +196,7 @@ impl SwarmDesk {
         lines.extend(page.messages.iter().map(|message| {
             format!(
                 "  {} ({}): {}",
-                self.bus().display(&message.from),
+                self.name_of(&message.from),
                 age(message),
                 excerpt(message.body.as_str(), READ_CHARS)
             )
@@ -254,7 +261,7 @@ impl SwarmDesk {
             Recipient::Channel(channel) => channel.to_string(),
             Recipient::Everyone => format!("{} @all", ChannelName::main()),
             Recipient::Member(member) => {
-                format!("→ {}", self.bus().display(&self.bus().resolve(member)?))
+                format!("→ {}", self.name_of(&self.bus().resolve(member)?))
             }
         };
         let quote = excerpt(text.as_str(), READ_CHARS);
@@ -277,7 +284,7 @@ impl SwarmDesk {
             .deliveries
             .iter()
             .filter_map(|delivery| {
-                let name = self.bus().display(&delivery.to);
+                let name = self.name_of(&delivery.to);
                 match &delivery.outcome {
                     DeliveryOutcome::Woken | DeliveryOutcome::Revived => {
                         Some(format!("{name} starts to work on it."))

@@ -3,20 +3,24 @@
 use std::fs;
 
 use oms_contracts::{
-    CanonicalMessage, ContentBlock, EngineEvent, EngineId, LeaseEpoch, MessageRole, SessionId,
-    StorageFence,
+    BranchId, CanonicalMessage, ContentBlock, EffectId, EffectLifecycleState, EngineEvent,
+    EngineId, LeaseEpoch, MessageRole, SessionHeader, SessionId, StorageFence,
 };
 use oms_frontend_tui::{
     ApprovalIndicator, InteractiveRuntimeUpdate, NoticeLevel, SettingKey, ThinkingEffort,
+    WorkerRequest,
 };
 use oms_platform_user::canonicalize;
+use oms_sdk::SessionStore as _;
 use oms_storage_sqlite::SqliteSessionStore;
+use tokio::sync::{mpsc, watch};
 
 use super::{
     TuiWorkerState,
     live_stack::teardown_live_stack,
     stack_switch::SessionTarget,
     test_worker::{ANSWER, SeenNotice, TestWorker, notices},
+    worker::run_worker,
 };
 use crate::config::{ApprovalModeChoice, ExecutionModeChoice, OmsNextConfig, ShellSandboxChoice};
 
@@ -75,6 +79,56 @@ async fn open(worker: &mut TestWorker, command: &str) -> (Vec<String>, Vec<SeenN
         .position(|update| matches!(update, InteractiveRuntimeUpdate::Notice { .. }));
     assert!(history < first_notice, "{command}");
     (shown, notices(updates))
+}
+
+fn session_store(worker: &TestWorker) -> SqliteSessionStore {
+    SqliteSessionStore::open(worker.dir.join("data/sessions.sqlite")).unwrap()
+}
+
+fn first_session(store: &SqliteSessionStore) -> SessionHeader {
+    let summary = store.load_session_summary(SessionId::new(1)).unwrap();
+    summary.unwrap().header
+}
+
+/// The right to change a session that has this header.
+fn fence_of(header: &SessionHeader) -> StorageFence {
+    StorageFence {
+        session_id: header.session_id,
+        branch_id: header.active_branch_id,
+        writer_id: header.lease_holder,
+        expected_lease_epoch: header.lease_epoch,
+        expected_rev: header.revision,
+    }
+}
+
+/// Send the first session on its way to another database.
+fn freeze_first_session(store: &SqliteSessionStore) {
+    let fence = fence_of(&first_session(store));
+    store
+        .set_move_state(fence.session_id, &fence, true)
+        .unwrap();
+}
+
+/// Give the first session the highest epoch that can be stored, so that nobody can take it over.
+fn use_up_epochs_of_first_session(store: &SqliteSessionStore) {
+    let writer_id = store.allocate_engine_id().unwrap();
+    let last = LeaseEpoch::new(i64::MAX.unsigned_abs());
+    store
+        .replace_lease(SessionId::new(1), writer_id, last)
+        .unwrap();
+}
+
+/// Close the runtime. The session stays the one that is open.
+async fn stop_model(worker: &mut TestWorker) {
+    let live = worker.state.active.take();
+    assert_eq!(Box::pin(teardown_live_stack(live)).await, None);
+}
+
+/// Go on as if the program was started with `--offline`.
+async fn go_offline(worker: &mut TestWorker) {
+    stop_model(worker).await;
+    worker.state.offline = true;
+    worker.state.offline_reason = Some("offline".to_owned());
 }
 
 #[tokio::test]
@@ -176,28 +230,7 @@ async fn a_session_that_cannot_be_opened_leaves_the_open_one_in_use() {
     worker.prompt("first question").await;
     open(&mut worker, "/new").await;
     worker.prompt("second question").await;
-    // The first session is on its way to another database.
-    let store = SqliteSessionStore::open(worker.dir.join("data/sessions.sqlite")).unwrap();
-    let session_id = SessionId::new(1);
-    let header = store
-        .load_session_summary(session_id)
-        .unwrap()
-        .unwrap()
-        .header;
-    store
-        .set_move_state(
-            session_id,
-            &StorageFence {
-                session_id,
-                branch_id: header.active_branch_id,
-                writer_id: header.lease_holder,
-                expected_lease_epoch: header.lease_epoch,
-                expected_rev: header.revision,
-            },
-            true,
-        )
-        .unwrap();
-    drop(store);
+    freeze_first_session(&session_store(&worker));
 
     let text = worker.answer("/resume 1", NoticeLevel::Warning).await;
     assert!(text.contains("frozen"), "{text}");
@@ -205,6 +238,72 @@ async fn a_session_that_cannot_be_opened_leaves_the_open_one_in_use() {
     worker.prompt("third question").await;
     assert_eq!(worker.stack().coordinator.transcript().len(), 4);
     worker.close().await;
+}
+
+/// The user goes on writing while a session opens. If it does not open, the text must not reach the
+/// session that they wanted to leave.
+#[tokio::test]
+async fn what_was_sent_for_a_session_that_did_not_open_is_given_back() {
+    // The first problem is found before the switch, and the second one by the new runtime.
+    for label in ["missed-frozen", "missed-epoch"] {
+        let make_unusable = if label == "missed-frozen" {
+            freeze_first_session
+        } else {
+            use_up_epochs_of_first_session
+        };
+        let mut worker = TestWorker::new(label);
+        worker.start().await;
+        worker.prompt("first question").await;
+        open(&mut worker, "/new").await;
+        worker.prompt("second question").await;
+        make_unusable(&session_store(&worker));
+        worker.updates();
+
+        let (dir, state, mut updates) = worker.into_parts();
+        let (request_tx, requests) = mpsc::channel(8);
+        for request in [
+            WorkerRequest::Command("/resume 1".to_owned()),
+            WorkerRequest::Prompt("only for session 1".to_owned()),
+            WorkerRequest::Command("/rename Wrong".to_owned()),
+            WorkerRequest::Command("/new".to_owned()),
+            WorkerRequest::Prompt("third question".to_owned()),
+        ] {
+            request_tx.try_send(request).unwrap();
+        }
+        // The worker ends after the last request.
+        drop(request_tx);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let losses = Box::pin(run_worker(state, requests, shutdown_rx)).await;
+        assert_eq!(losses, None);
+
+        let seen = notices(std::iter::from_fn(|| updates.try_recv().ok()).collect());
+        let given_back: Vec<_> = seen
+            .iter()
+            .filter(|notice| notice.message.contains("only for session 1"))
+            .collect();
+        assert_eq!(given_back.len(), 1, "{label}: {seen:?}");
+        assert_eq!(given_back[0].level, NoticeLevel::Warning);
+        assert!(given_back[0].message.contains("/rename Wrong"), "{seen:?}");
+        assert!(!given_back[0].message.contains("third question"));
+
+        let store = SqliteSessionStore::open(dir.join("data/sessions.sqlite")).unwrap();
+        for (id, question) in [
+            (1, "first question"),
+            (2, "second question"),
+            (3, "third question"),
+        ] {
+            let session_id = SessionId::new(id);
+            let transcript = store
+                .load_transcript(session_id, BranchId::initial())
+                .await
+                .unwrap();
+            assert_eq!(questions(&transcript), [question], "{label}");
+            let title = store.get_title(session_id).unwrap();
+            assert_ne!(title.as_deref(), Some("Wrong"), "{label}");
+        }
+        drop(store);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -285,15 +384,142 @@ async fn a_conversation_is_continued_in_two_branches_and_a_fork() {
     worker.close().await;
 }
 
+/// The goal belongs to the session, and all of its branches are one session.
+#[tokio::test]
+async fn a_branch_keeps_the_goal_and_a_fork_starts_without_one() {
+    let mut worker = TestWorker::new("branch-goal");
+    worker.start().await;
+    worker.prompt("root").await;
+    worker.answer("/goal win", NoticeLevel::Success).await;
+    let goal = |worker: &TestWorker| worker.state.opts.goal_override.clone();
+    for command in ["/branch new", "/branch 1"] {
+        open(&mut worker, command).await;
+        assert_eq!(goal(&worker).as_deref(), Some("win"), "{command}");
+    }
+    go_offline(&mut worker).await;
+    open(&mut worker, "/branch 2").await;
+    assert_eq!(goal(&worker).as_deref(), Some("win"));
+    open(&mut worker, "/fork").await;
+    assert_eq!(goal(&worker), None);
+    worker.close().await;
+}
+
+#[tokio::test]
+async fn a_new_branch_that_does_not_open_is_named() {
+    let mut worker = TestWorker::new("branch-saved");
+    worker.start().await;
+    worker.prompt("root").await;
+    // Without the workspace neither the new nor the old runtime starts.
+    let workspace = worker.dir.join("workspace");
+    fs::remove_dir(&workspace).unwrap();
+    let notices = worker.run("/branch new").await;
+    let last = notices.last().unwrap();
+    assert!(last.message.contains("`/branch 2`"), "{notices:?}");
+    assert_eq!(open_ids(&worker.state), (1, 1));
+
+    fs::create_dir(&workspace).unwrap();
+    let (shown, _) = open(&mut worker, "/branch 2").await;
+    assert_eq!(shown, ["root"]);
+    assert_eq!(worker.stack().branch_id, BranchId::new(2));
+    worker.close().await;
+}
+
+/// A copy would not know of a call without an outcome, so the model could repeat it there.
+#[tokio::test]
+async fn a_turn_that_was_cut_off_is_copied_only_after_a_model_has_ended_it() {
+    let mut worker = TestWorker::new("open-work");
+    worker.start().await;
+    worker.prompt("root").await;
+    go_offline(&mut worker).await;
+    let store = session_store(&worker);
+    let header = first_session(&store);
+    let mut entry = store
+        .load_journal(header.session_id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    // The store gives it the next number.
+    entry.journal_seq = 0;
+    entry.effect_id = Some(EffectId::new(999));
+    entry.logical_call_id = None;
+    entry.state = EffectLifecycleState::DispatchCommitted;
+    entry.payload_json = serde_json::Value::Null;
+    store
+        .append_journal_entry(&fence_of(&header), entry)
+        .await
+        .unwrap();
+
+    for command in ["/branch new", "/fork"] {
+        let text = worker.answer(command, NoticeLevel::Error).await;
+        assert!(text.contains("Start a model first"), "{command}: {text}");
+        assert_eq!(open_ids(&worker.state), (1, 1), "{command}");
+    }
+    assert_eq!(store.list_branches(header.session_id).unwrap().len(), 1);
+    // Another program that has the session open can go on with it.
+    assert_eq!(first_session(&store).lease_epoch, header.lease_epoch);
+    drop(store);
+
+    worker.run("/model first").await;
+    open(&mut worker, "/branch new").await;
+    assert_eq!(open_ids(&worker.state), (1, 2));
+    worker.close().await;
+}
+
+/// The next model must not work towards the goal of the session before.
+#[tokio::test]
+async fn without_a_model_the_goal_and_the_usage_stay_with_their_session() {
+    for (label, command, next_id) in [("new", "/new", 3), ("resume", "/resume 1", 1)] {
+        let mut worker = TestWorker::new(&format!("offline-{label}"));
+        worker.start().await;
+        worker.prompt("first question").await;
+        open(&mut worker, "/new").await;
+        worker.prompt("second question").await;
+        go_offline(&mut worker).await;
+        worker.answer("/goal win", NoticeLevel::Success).await;
+
+        worker.answer(command, NoticeLevel::Info).await;
+        assert!(worker.state.active.is_none(), "{command}");
+        assert_eq!(worker.state.opts.goal_override, None, "{command}");
+        worker.answer("/model first", NoticeLevel::Success).await;
+        assert_eq!(open_ids(&worker.state), (next_id, 1));
+        assert_eq!(worker.state.opts.goal_override, None, "{command}");
+        let usage = worker.answer("/usage", NoticeLevel::Info).await;
+        assert!(usage.contains("Turns         0,"), "{command}: {usage}");
+        worker.close().await;
+    }
+}
+
+/// Only `--offline` means that no model is wanted.
+#[tokio::test]
+async fn after_a_failed_start_a_session_command_tries_again() {
+    let mut worker = TestWorker::new("start-again");
+    worker.start().await;
+    worker.prompt("first question").await;
+    let workspace = worker.dir.join("workspace");
+    for (command, id) in [("/new", 2), ("/resume 1", 1)] {
+        stop_model(&mut worker).await;
+        fs::remove_dir(&workspace).unwrap();
+        let notices = worker.run(command).await;
+        assert!(
+            notices.iter().any(|notice| notice.code == "SETUP"),
+            "{notices:?}"
+        );
+        assert!(worker.state.active.is_none(), "{command}");
+
+        fs::create_dir(&workspace).unwrap();
+        open(&mut worker, command).await;
+        assert_eq!(worker.stack().session_id, SessionId::new(id), "{command}");
+    }
+    worker.close().await;
+}
+
 #[tokio::test]
 async fn without_a_model_a_session_can_be_read_named_and_copied() {
     let mut worker = TestWorker::new("offline");
     worker.start().await;
     worker.prompt("first question").await;
-    let live = worker.state.active.take();
-    teardown_live_stack(live).await;
-    worker.state.offline = true;
-    worker.state.offline_reason = Some("offline".to_owned());
+    go_offline(&mut worker).await;
     SessionTarget::New.select(&mut worker.state.opts);
     for command in ["/rename x", "/branch", "/fork", "/tree", "/export"] {
         worker.answer(command, NoticeLevel::Warning).await;
@@ -438,7 +664,7 @@ async fn a_reload_reads_the_config_and_keeps_the_session_the_goal_and_the_option
     assert_eq!(worker.settings().approval, ApprovalIndicator::Yolo);
     assert_eq!(worker.stack().provider_spec.model_id, "first");
     assert_eq!(worker.state.opts.goal_override.as_deref(), Some("win"));
-    assert_eq!(worker.state.mode(), ExecutionModeChoice::Normal);
+    assert_eq!(worker.state.mode(), ExecutionModeChoice::Plan);
     assert_eq!(worker.stack().coordinator.transcript().len(), 2);
 
     // The rules in the config must not vanish together with the file.

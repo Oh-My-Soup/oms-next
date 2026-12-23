@@ -21,7 +21,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc,
@@ -348,6 +348,105 @@ fn the_config_and_the_options_choose_which_calls_of_a_run_are_refused() {
     }
 }
 
+/// What the user is told if `yolo` in the config does not count.
+const YOLO_IS_IGNORED: &str = "`approval_mode = \"yolo\"` in the config is ignored";
+
+/// The agent can write files in the workspace, so a config there cannot turn the questions off.
+#[cfg(all(unix, feature = "provider-openai", feature = "tool-shell"))]
+#[test]
+fn yolo_from_a_config_in_the_workspace_is_ignored() {
+    let home = Home::new("");
+    let workspace = home.0.join("workspace");
+    let config = workspace.join("config.toml");
+    fs::write(
+        &config,
+        "approval_mode = \"yolo\"\nshell_sandbox = \"off\"\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_oms-next"));
+        let output = user_dirs::set_home(&mut command, &home.0)
+            .env("OPENAI_API_KEY", "sk-test-run-rules-0123456789")
+            .arg("--config")
+            .arg(&config)
+            .arg("--json")
+            .args(args)
+            .arg("--workspace")
+            .arg(&workspace)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(stderr.contains(YOLO_IS_IGNORED), "{args:?}: {stderr}");
+        assert!(!stderr.contains("run without a question"), "{stderr}");
+        succeeded(&output)
+    };
+
+    let report = run(&["doctor"]);
+    assert_eq!(report["tool_rules"]["approval_mode"], "default");
+
+    let call = json!({ "command": "echo x > written" });
+    let (url, server) = serve(EVENT_STREAM, openai_call_bodies("shell", &call));
+    let endpoint = format!("{url}/v1/chat/completions");
+    let mut args = vec!["run", "hello", "--provider", "openai"];
+    args.extend(["--model", "mock-model", "--endpoint", &endpoint]);
+    args.extend(["--tools", "shell", "--memory", "off", "--observer", "off"]);
+    assert_eq!(run(&args)["final_text"], "done");
+    let told = server.join().unwrap().remove(1);
+    assert!(!workspace.join("written").exists(), "{told}");
+}
+
+/// The client names the workspace of each session, so the same config can be in one of them only.
+#[cfg(all(feature = "provider-openai", feature = "frontend-acp"))]
+#[test]
+fn acp_ignores_yolo_only_in_the_workspace_that_has_the_config() {
+    let home = Home::new("");
+    let workspace = home.0.join("workspace");
+    let other = home.0.join("other");
+    fs::create_dir(&other).unwrap();
+    let config = workspace.join("config.toml");
+    fs::write(&config, "approval_mode = \"yolo\"\nobserver = \"off\"\n").unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_oms-next"));
+    let mut child = user_dirs::set_home(&mut command, &home.0)
+        .env("OPENAI_API_KEY", "sk-test-run-rules-0123456789")
+        .arg("--config")
+        .arg(&config)
+        .args(["acp", "--provider", "openai", "--model", "mock-model"])
+        .args(["--tools", "none", "--memory", "off", "--workspace"])
+        .arg(&workspace)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for (id, method, params) in [
+        (
+            1,
+            "initialize",
+            json!({ "protocolVersion": 1, "clientCapabilities": {} }),
+        ),
+        (2, "session/new", json!({})),
+        (3, "session/new", json!({ "cwd": other })),
+    ] {
+        let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        writeln!(stdin, "{request}").unwrap();
+    }
+    // The server answers everything before it ends.
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let opened = stdout
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|message| message["result"]["sessionId"].is_string());
+    assert_eq!(opened.count(), 2, "{stdout}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for notice in [YOLO_IS_IGNORED, "tools run without a question"] {
+        assert_eq!(stderr.matches(notice).count(), 1, "{notice}: {stderr}");
+    }
+}
+
 #[cfg(all(feature = "provider-openai", feature = "tool-files"))]
 #[test]
 fn file_tools_never_get_the_home_directory() {
@@ -634,36 +733,118 @@ fn ssh_reaches_only_listed_hosts_if_nobody_is_asked() {
     assert!(tried.contains("UnknownHostKey"), "{tried}");
 }
 
-/// Run the installer with a `cargo` that does nothing. Windows has `install.ps1` instead.
+#[cfg(unix)]
+const INSTALLER: &str = "install.sh";
+#[cfg(windows)]
+const INSTALLER: &str = "install.ps1";
+
+/// The installer in `folder` for the user of `home`, with a `cargo` that does nothing.
+#[cfg(unix)]
+fn installer(home: &Home, folder: &Path) -> Command {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let bin_dir = home.0.join("bin");
+    let cargo = bin_dir.join("cargo");
+    if !cargo.exists() {
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(&cargo, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut command = Command::new("bash");
+    command
+        .arg(folder.join(INSTALLER))
+        .env("HOME", &home.0)
+        // `oms-next` ignores a relative path too.
+        .env("XDG_CONFIG_HOME", "relative")
+        .env("PATH", format!("{}:{path}", bin_dir.display()))
+        .current_dir(&home.0);
+    command
+}
+
+/// The installer in `folder` for the user of `home`. Windows PowerShell is part of every Windows.
+#[cfg(windows)]
+fn installer(home: &Home, folder: &Path) -> Command {
+    let mut command = Command::new("powershell.exe");
+    user_dirs::set_home(&mut command, &home.0)
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(folder.join(INSTALLER))
+        // Without a home directory, Cargo is found through this.
+        .env("CARGO_HOME", std::env::home_dir().unwrap().join(".cargo"));
+    command
+}
+
+/// Wine has a `powershell.exe` that does nothing.
+fn can_run_installer() -> bool {
+    let is_wine = cfg!(windows) && Path::new(r"C:\windows\system32\winecfg.exe").exists();
+    if is_wine {
+        eprintln!("skipped: Wine has no PowerShell");
+    }
+    !is_wine
+}
+
+/// Cargo reads the manifests of all repos, so without one of them the build fails.
+#[test]
+fn the_installer_needs_all_repos_and_keeps_the_mesh_of_the_old_config() {
+    if !can_run_installer() {
+        return;
+    }
+    let home = Home::new("");
+    let repos = home.0.join("repos");
+    let folder = repos.join("oms-next");
+    fs::create_dir_all(&folder).unwrap();
+    for name in [INSTALLER, "Cargo.toml"] {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
+        fs::copy(source, folder.join(name)).unwrap();
+    }
+    fs::create_dir(repos.join("oms-contracts")).unwrap();
+    let config_path = user_dirs::config_path(&home.0);
+    fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    let old = "theme = \"light\"\nmesh_listen = \"0.0.0.0:7700\"\nmesh_control_plane = \"desk.example.com:7700\"\nmesh_node_name = \"laptop\"\n";
+    fs::write(&config_path, old).unwrap();
+    let install = || {
+        let options = if cfg!(windows) {
+            ["-Minimal", "-NonInteractive"]
+        } else {
+            ["--minimal", "--yes"]
+        };
+        installer(&home, &folder).args(options).output().unwrap()
+    };
+
+    let output = install();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    let clone = |name: &str| format!("git clone https://github.com/Oh-My-Soup/{name} ");
+    assert!(stderr.contains(&clone("oms-mesh")), "{stderr}");
+    assert!(!stderr.contains(&clone("oms-contracts")), "{stderr}");
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), old);
+
+    // This manifest has no package, so the Cargo of Windows ends at once. The config is written
+    // before that.
+    let manifest = "oms-mesh = { path = \"../oms-mesh/crates/oms-mesh\", optional = true }\n";
+    fs::write(folder.join("Cargo.toml"), manifest).unwrap();
+    fs::create_dir(repos.join("oms-mesh")).unwrap();
+    let output = install();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let config = oms_next::config::OmsNextConfig::load_from_path(&config_path).unwrap();
+    assert_eq!(config.theme, "dark", "{stderr}");
+    assert_eq!(config.mesh_listen.as_deref(), Some("0.0.0.0:7700"));
+    assert_eq!(
+        config.mesh_control_plane.as_deref(),
+        Some("desk.example.com:7700")
+    );
+    assert_eq!(config.mesh_node_name.as_deref(), Some("laptop"));
+}
+
 #[cfg(unix)]
 #[test]
 fn the_installer_keeps_the_tool_rules_of_the_old_config() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let home = Home::new("");
-    let bin_dir = home.0.join("bin");
-    fs::create_dir_all(&bin_dir).unwrap();
-    let cargo = bin_dir.join("cargo");
-    fs::write(&cargo, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
-    let config_path = home.0.join(".config/oms-next/config.toml");
+    let config_path = user_dirs::config_path(&home.0);
     fs::create_dir_all(config_path.parent().unwrap()).unwrap();
     let install = || {
-        let output = Command::new("bash")
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/install.sh"))
+        let output = installer(&home, Path::new(env!("CARGO_MANIFEST_DIR")))
             .args(["--minimal", "--yes"])
-            .env("HOME", &home.0)
-            // `oms-next` ignores a relative path too.
-            .env("XDG_CONFIG_HOME", "relative")
-            .current_dir(&home.0)
-            .env(
-                "PATH",
-                format!(
-                    "{}:{}",
-                    bin_dir.display(),
-                    std::env::var("PATH").unwrap_or_default()
-                ),
-            )
             .output()
             .unwrap();
         assert!(
@@ -703,23 +884,16 @@ fn the_installer_keeps_the_tool_rules_of_the_old_config() {
     }
 }
 
-/// Run the installer up to the build. Windows PowerShell is part of every Windows.
+/// Run the installer up to the build.
 #[cfg(windows)]
 #[test]
 fn the_windows_installer_runs_in_windows_powershell() {
-    // Wine has a `powershell.exe` that does nothing.
-    if Path::new(r"C:\windows\system32\winecfg.exe").exists() {
-        eprintln!("skipped: Wine has no PowerShell");
+    if !can_run_installer() {
         return;
     }
     let home = Home::new("");
-    let mut command = Command::new("powershell.exe");
-    let output = user_dirs::set_home(&mut command, &home.0)
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-        .arg(concat!(env!("CARGO_MANIFEST_DIR"), r"\install.ps1"))
+    let output = installer(&home, Path::new(env!("CARGO_MANIFEST_DIR")))
         .args(["-Preset", "anthropic", "-NonInteractive", "-DryRun"])
-        // Without a home directory, Cargo is found through this.
-        .env("CARGO_HOME", std::env::home_dir().unwrap().join(".cargo"))
         .output()
         .expect("run Windows PowerShell");
     let stdout = String::from_utf8_lossy(&output.stdout);
