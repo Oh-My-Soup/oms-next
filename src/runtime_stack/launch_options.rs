@@ -52,7 +52,7 @@ impl RuntimeLaunchOptions {
 
     /// Whether ordinary calls run without anybody being asked. Then nobody sees which rights a
     /// call wants, so the tools get no more than the config allows.
-    pub(super) fn approves_unseen(&self, cfg: &OmsNextConfig) -> bool {
+    pub(crate) fn approves_unseen(&self, cfg: &OmsNextConfig) -> bool {
         self.auto_approve
             || match self.approval_mode(cfg) {
                 ApprovalModeChoice::Yolo => true,

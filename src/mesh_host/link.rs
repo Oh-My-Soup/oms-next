@@ -8,6 +8,7 @@ use oms_sdk::Tool;
 use oms_security_runtime::StreamingLiteralRedactor;
 
 use super::{
+    briefing::mail_rules,
     inbox::{Inbox, WithMail},
     swarm::Swarm,
     tool::SwarmTool,
@@ -21,6 +22,8 @@ pub(crate) struct SwarmLink {
     member: MemberId,
     /// What the agent has to know about messages that arrive after it has ended its turn.
     after_turn: &'static str,
+    /// Whether the calls of the agent run without anybody seeing them.
+    approves_unseen: bool,
 }
 
 impl SwarmLink {
@@ -29,17 +32,29 @@ impl SwarmLink {
         inbox: &Arc<Inbox>,
         member: &MemberId,
         after_turn: &'static str,
+        approves_unseen: bool,
     ) -> Self {
         Self {
             swarm: Arc::downgrade(swarm),
             inbox: Arc::clone(inbox),
             member: member.clone(),
             after_turn,
+            approves_unseen,
         }
     }
 
-    pub(crate) fn of_main_agent(swarm: &Arc<Swarm>, after_turn: &'static str) -> Self {
-        Self::new(swarm, swarm.inbox(), &MemberId::main(), after_turn)
+    pub(crate) fn of_main_agent(
+        swarm: &Arc<Swarm>,
+        after_turn: &'static str,
+        approves_unseen: bool,
+    ) -> Self {
+        let (inbox, main) = (swarm.inbox(), MemberId::main());
+        Self::new(swarm, inbox, &main, after_turn, approves_unseen)
+    }
+
+    /// The part of the system instructions that says how the agent knows messages of others.
+    pub(crate) fn mail_rules(&self) -> String {
+        mail_rules(&self.inbox.code())
     }
 
     /// `tool`, which then also brings along what others write to the agent while it works.
@@ -49,8 +64,14 @@ impl SwarmLink {
 
     /// The tool `swarm`, also under its name `mesh`.
     pub(crate) fn tools(&self) -> [Arc<dyn Tool>; 2] {
-        SwarmTool::under_both_names(&self.swarm, &self.inbox, &self.member, self.after_turn)
-            .map(|tool| self.with_mail(Arc::new(tool)))
+        SwarmTool::under_both_names(
+            &self.swarm,
+            &self.inbox,
+            &self.member,
+            self.after_turn,
+            self.approves_unseen,
+        )
+        .map(|tool| Arc::new(tool) as Arc<dyn Tool>)
     }
 
     /// Keep the invitation to the mesh out of what the session stores and shows.

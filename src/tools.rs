@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 #[cfg(feature = "mesh")]
-pub(crate) use self::assembly::{AssembledTools, has_tool_pack};
+pub(crate) use self::assembly::has_tool_pack;
 #[cfg(all(
     feature = "tool-board",
     any(feature = "frontend-tui", feature = "mesh")

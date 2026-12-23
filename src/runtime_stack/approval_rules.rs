@@ -25,10 +25,7 @@ pub(super) fn approval_policy(
     let home = home_dir();
     ApprovalPolicyConfig {
         mode: mode.policy_mode(),
-        user_denied_tools: denied_tools(cfg)
-            .flat_map(all_names)
-            .map(str::to_owned)
-            .collect(),
+        user_denied_tools: all_denied_names(cfg).map(str::to_owned).collect(),
         restricted_paths: cfg
             .restricted_paths
             .iter()
@@ -56,6 +53,17 @@ fn all_names(name: &str) -> impl Iterator<Item = &str> {
         _ => None,
     };
     iter::once(name).chain(other)
+}
+
+/// Every name that the config denies, as the runtime compares it.
+fn all_denied_names(cfg: &OmsNextConfig) -> impl Iterator<Item = &str> {
+    denied_tools(cfg).flat_map(all_names)
+}
+
+/// Whether the config denies the tool `name`.
+#[cfg(feature = "mesh")]
+pub(crate) fn is_denied_tool(cfg: &OmsNextConfig, name: &str) -> bool {
+    all_denied_names(cfg).any(|denied| denied == name)
 }
 
 /// A notice for every denied name that no tool has, because such a rule protects nothing.
@@ -173,6 +181,18 @@ mod tests {
             );
             assert_eq!(policy.mode, mode);
             assert!(policy.restricted_paths.contains(&"secrets".to_owned()));
+        }
+    }
+
+    #[cfg(feature = "mesh")]
+    #[test]
+    fn a_tool_is_denied_exactly_when_the_policy_denies_it() {
+        let cfg = config(&[" swarm ", "Shell"], &[]);
+        let workspace = absolute("/no/such/workspace");
+        let policy = approval_policy(&cfg, Path::new(&workspace), ApprovalModeChoice::Default);
+        for (name, is_denied) in [("swarm", true), ("mesh", true), ("shell", false)] {
+            assert_eq!(is_denied_tool(&cfg, name), is_denied, "{name}");
+            assert_eq!(policy.user_denied_tools.contains(name), is_denied, "{name}");
         }
     }
 

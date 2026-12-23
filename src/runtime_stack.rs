@@ -46,7 +46,7 @@ pub use self::launch_options::RuntimeLaunchOptions;
 #[cfg(feature = "middleware-core")]
 use self::mode_gate::connect_mode_gate;
 #[cfg(feature = "mesh")]
-pub(crate) use self::swarm_connection::SubagentSession;
+pub(crate) use self::{approval_rules::is_denied_tool, swarm_connection::SubagentSession};
 use self::{
     approval_rules::{approval_policy, unknown_denied_tools},
     memory::{CompositeContributionBlobLoader, connect_memory},
@@ -121,7 +121,7 @@ pub(crate) struct ShutdownReport {
 
 impl ShutdownReport {
     /// Texts for the user, empty if there is nothing to tell.
-    #[cfg(any(feature = "frontend-acp", feature = "frontend-tui"))]
+    #[cfg(any(feature = "frontend-acp", feature = "frontend-tui", feature = "mesh"))]
     pub(crate) fn notices(&self) -> Vec<String> {
         self.errors
             .iter()
@@ -577,6 +577,25 @@ async fn try_build_runtime_stack(
         effective_agent_dir,
     )?;
 
+    // 6. Find the swarm of the session. The instructions name the code of its messages.
+    let mut mesh_notices = Vec::new();
+    let mesh_settings = MeshSettings::new(cfg, &opts.mesh);
+    #[cfg(feature = "mesh")]
+    let connection = role
+        .connect(
+            session_id,
+            mesh_settings,
+            &opts.data_dir,
+            &preset,
+            opts.approves_unseen(cfg),
+            &mut mesh_notices,
+        )
+        .await;
+    #[cfg(not(feature = "mesh"))]
+    if mesh_settings.uses_network() {
+        mesh_notices.push(crate::modules::format_enable_hint("mesh", None));
+    }
+
     let system_instructions = render_system_instructions(
         mode,
         opts.goal_override.as_deref(),
@@ -584,7 +603,7 @@ async fn try_build_runtime_stack(
         expose_workspace_root,
     );
     #[cfg(feature = "mesh")]
-    let system_instructions = role.instructions(system_instructions);
+    let system_instructions = connection.instructions(system_instructions);
 
     let built_provider = providers::build_provider(
         &provider_spec,
@@ -596,29 +615,22 @@ async fn try_build_runtime_stack(
         effective_agent_dir,
     )?;
 
-    // 6. Find the swarm of the session, and assemble Slot 3 static + dynamic store tools.
-    let mut mesh_notices = Vec::new();
-    let mesh_settings = MeshSettings::new(cfg, &opts.mesh);
-    #[cfg(feature = "mesh")]
-    let connection = role
-        .connect(
-            session_id,
-            mesh_settings,
-            &opts.data_dir,
-            &preset,
-            &mut mesh_notices,
-        )
-        .await;
+    // 7. Assemble Slot 3 static + dynamic store tools.
     #[cfg(feature = "mesh")]
     connection.protect_secrets(&built_provider.redactor)?;
+    #[cfg(all(feature = "mesh", feature = "tool-board"))]
+    let board_identity =
+        role.board_identity(&opts.data_dir, &opts.workspace, session_id, &preset)?;
     #[cfg(feature = "mesh")]
-    let adapt = |tool| connection.adapt(tool);
+    let adapt = |tool| {
+        connection.adapt(
+            tool,
+            #[cfg(feature = "tool-board")]
+            board_identity.as_ref(),
+        )
+    };
     #[cfg(not(feature = "mesh"))]
     let adapt = std::convert::identity;
-    #[cfg(not(feature = "mesh"))]
-    if mesh_settings.uses_network() {
-        mesh_notices.push(crate::modules::format_enable_hint("mesh", None));
-    }
 
     let auth_domain = AuthorizationDomain::new(format!(
         "oms-next:session:{}:branch:{}",
@@ -639,19 +651,19 @@ async fn try_build_runtime_stack(
         &auth_domain,
         Arc::clone(&fs_broker),
         &opts.explicit_store_modules,
+        #[cfg(feature = "mesh")]
+        &connection.tools(),
         cfg,
         opts.approves_unseen(cfg),
         &adapt,
     )
     .await?;
-    #[cfg(feature = "mesh")]
-    connection.add_tools(&preset, &mut assembled)?;
     assembled.skipped_notices.extend(mesh_notices);
     assembled
         .skipped_notices
         .extend(unknown_denied_tools(cfg, &assembled.active_tool_ids));
 
-    // 7. Build SessionCoordinatorConfig with approval policy.
+    // 8. Build SessionCoordinatorConfig with approval policy.
     let engine_id = session_store
         .allocate_engine_id()
         .map_err(|error| format!("failed allocating an engine ID: {error}"))?;
@@ -696,7 +708,7 @@ async fn try_build_runtime_stack(
         builder = builder.with_event_sender(tx);
     }
 
-    // 8. Wire Slot 2 Memory backend (`mnemopi`, `local`, or `off`) + composite blob loader.
+    // 9. Wire Slot 2 Memory backend (`mnemopi`, `local`, or `off`) + composite blob loader.
     let memory = connect_memory(
         builder,
         opts.memory_override.unwrap_or(cfg.memory),
@@ -711,7 +723,7 @@ async fn try_build_runtime_stack(
         });
     let builder = memory.builder.with_contribution_loader(composite_loader);
 
-    // 9. Wire Slot 2 Companion Trajectory Observer (`observational` or `off`).
+    // 10. Wire Slot 2 Companion Trajectory Observer (`observational` or `off`).
     let observer = connect_observer(
         builder,
         opts.observer_override.unwrap_or(cfg.observer),
@@ -721,7 +733,7 @@ async fn try_build_runtime_stack(
     assembled.skipped_notices.extend(observer.notice);
     let builder = observer.builder;
 
-    // 10. Wire Slot 5 ModeGateMiddleware when `middleware-core` is compiled.
+    // 11. Wire Slot 5 ModeGateMiddleware when `middleware-core` is compiled.
     #[cfg(feature = "middleware-core")]
     let builder = connect_mode_gate(builder, mode, &active_descriptors)?;
     #[cfg(not(feature = "middleware-core"))]
@@ -733,7 +745,7 @@ async fn try_build_runtime_stack(
         ));
     }
 
-    // 11. Create or recover durable SessionCoordinator.
+    // 12. Create or recover durable SessionCoordinator.
     let started = start_session(
         builder,
         session_id,
@@ -758,6 +770,8 @@ async fn try_build_runtime_stack(
     };
 
     #[cfg(feature = "mesh")]
+    let known_notices = assembled.skipped_notices.clone();
+    #[cfg(feature = "mesh")]
     let swarm = connection.join(
         || Agent {
             cfg: cfg.clone(),
@@ -769,6 +783,7 @@ async fn try_build_runtime_stack(
             main_session: session_id.as_u64(),
             depth: 0,
             guest_of: None,
+            known_notices,
         },
         &mut assembled.skipped_notices,
     );

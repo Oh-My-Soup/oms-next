@@ -15,6 +15,7 @@ use super::{
     briefing::Duties,
     inbox::Inbox,
     link::SwarmLink,
+    relayed_turns::{MAX_RELAYED_TURNS, Permit},
     swarm::Swarm,
     turn::{is_overdue, outcome, run_turn},
 };
@@ -36,26 +37,69 @@ pub(super) async fn run(
     member: MemberHandle,
     agent: &Agent,
     record: &MemberRecord,
+    inbox: &Arc<Inbox>,
 ) {
-    let inbox = Arc::new(Inbox::new(member.bus().clone(), member.id().clone()));
-    // The first event brings the task.
-    let Some(event) = member.next_event().await else {
+    let Some(task) = next_task(swarm, &member, inbox).await else {
         return;
     };
-    let task = task_text(&event);
-    inbox.take_in(event);
     let opened = tokio::select! {
         biased;
         _ = member.killed() => Err("somebody ended it before it began".to_owned()),
-        opened = open_session(swarm, &member, agent, record, &inbox, &task) => opened,
+        opened = open_session(swarm, &member, agent, record, inbox, &task) => opened,
     };
     match opened {
-        Ok(stack) => work(&member, &inbox, stack).await,
+        Ok(stack) => work(swarm, &member, inbox, stack).await,
         Err(problem) => {
             let outcome = TurnOutcome::Failed(format!("the subagent did not start: {problem}"));
             member.finish_turn(outcome).await;
         }
     }
+}
+
+/// Wait for the next turn, and return the text that starts it. `None` once somebody has ended the
+/// member.
+///
+/// A turn that subagents may no longer start fails at once. What it brings waits in the inbox.
+async fn next_task(swarm: &Weak<Swarm>, member: &MemberHandle, inbox: &Inbox) -> Option<String> {
+    loop {
+        let event = member.next_event().await?;
+        let (permit, task) = (inbox.permit(&event), task_text(&event));
+        inbox.take_in(event);
+        if permit == Permit::Granted {
+            return Some(task);
+        }
+        if permit == Permit::JustUsedUp {
+            let problem = format!(
+                "The subagents have started {MAX_RELAYED_TURNS} turns for each other, so they get no more until you or the main agent write to one of them. `{}` was the first one that had to stop.",
+                member.id()
+            );
+            report(swarm, [problem]);
+        }
+        let reason = "subagents have started too many turns for each other, and wait for a message of `main` or `operator`";
+        member
+            .finish_turn(TurnOutcome::Failed(reason.to_owned()))
+            .await;
+    }
+}
+
+/// Tell the user about problems. Without a swarm nobody is there to read them.
+fn report(swarm: &Weak<Swarm>, problems: impl IntoIterator<Item = String>) {
+    if let Some(swarm) = swarm.upgrade() {
+        for problem in problems {
+            swarm.report_problem(problem);
+        }
+    }
+}
+
+/// End the session of the subagent `name`, and tell the user what went wrong.
+async fn end_session(swarm: &Weak<Swarm>, name: &MemberId, mut stack: ActiveRuntimeStack) {
+    let mut ending = ShutdownReport::default();
+    stack.shut_down(&mut ending).await;
+    let notices = ending.notices().into_iter();
+    report(
+        swarm,
+        notices.map(|text| format!("Subagent {name}: {text}")),
+    );
 }
 
 /// What a subagent has to do, to find out what agents already know about it.
@@ -92,13 +136,20 @@ async fn open_session(
         can_talk: has_tool_pack(&pack, "mesh"),
         can_start_subagents: agent.can_start_subagents(record),
         has_board: agent.has_board(),
+        mail_code: inbox.code(),
     };
     let session = SubagentSession {
         authority: agent.authority,
         instructions: with_memory(&running, agent, name, task, duties.instructions()).await,
-        link: SwarmLink::new(&running, inbox, name, AFTER_TURN),
+        link: SwarmLink::new(
+            &running,
+            inbox,
+            name,
+            AFTER_TURN,
+            agent.opts.approves_unseen(&agent.cfg),
+        ),
         #[cfg(feature = "tool-board")]
-        board_identity: board_identity(agent, name),
+        board_identity: board_identity(agent, name)?,
     };
 
     let _opening = running.host().opening.lock().await;
@@ -119,9 +170,15 @@ async fn open_session(
     // The lists of sessions leave out what has such a title.
     let title = format!("{SUBAGENT_TITLE}{name}{role}");
     if let Err(error) = stack.coordinator.set_title(&title).await {
-        stack.shut_down(&mut ShutdownReport::default()).await;
+        end_session(swarm, name, stack).await;
         return Err(format!("its session did not get a title: {error}"));
     }
+    let news = stack
+        .skipped_notices
+        .iter()
+        .filter(|notice| !agent.known_notices.contains(notice))
+        .map(|notice| format!("Subagent {name}: {notice}"));
+    report(swarm, news);
     Ok(stack)
 }
 
@@ -174,9 +231,16 @@ async fn with_memory(_: &Swarm, _: &Agent, _: &MemberId, _: &str, instructions: 
 /// Who the subagent is on the board. Another subagent, or one with the same name in another
 /// session, is somebody else, so they can vote on the posts of each other.
 #[cfg(feature = "tool-board")]
-fn board_identity(agent: &Agent, name: &MemberId) -> crate::tools::BoardIdentity {
+fn board_identity(
+    agent: &Agent,
+    name: &MemberId,
+) -> OmsResult<Option<crate::tools::BoardIdentity>> {
+    if !has_tool_pack(&agent.tool_pack(), "board") {
+        return Ok(None);
+    }
     let node = agent.guest_of.map_or_default(|node| node.to_hex());
     crate::tools::BoardIdentity::derive(
+        &agent.opts.data_dir,
         name.as_str(),
         &[
             "oms-next subagent",
@@ -186,10 +250,17 @@ fn board_identity(agent: &Agent, name: &MemberId) -> crate::tools::BoardIdentity
             name.as_str(),
         ],
     )
+    .map(Some)
+    .map_err(|error| format!("it has no name on the board: {error}"))
 }
 
 /// Take turns until somebody ends the member.
-async fn work(member: &MemberHandle, inbox: &Inbox, mut stack: ActiveRuntimeStack) {
+async fn work(
+    swarm: &Weak<Swarm>,
+    member: &MemberHandle,
+    inbox: &Inbox,
+    mut stack: ActiveRuntimeStack,
+) {
     loop {
         let result = tokio::select! {
             biased;
@@ -202,12 +273,11 @@ async fn work(member: &MemberHandle, inbox: &Inbox, mut stack: ActiveRuntimeStac
             ) => result,
             () = is_overdue(member) => Err(RuntimeError::Cancelled),
         };
-        member.finish_turn(outcome(&result, &stack.redactor)).await;
-        match member.next_event().await {
-            Some(event) => inbox.take_in(event),
-            None => break,
+        let outcome = outcome(&result, &stack.redactor, inbox);
+        member.finish_turn(outcome).await;
+        if next_task(swarm, member, inbox).await.is_none() {
+            break;
         }
     }
-    // Nobody is there to read what goes wrong now.
-    stack.shut_down(&mut ShutdownReport::default()).await;
+    end_session(swarm, member.id(), stack).await;
 }

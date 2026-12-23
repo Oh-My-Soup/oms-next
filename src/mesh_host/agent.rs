@@ -5,7 +5,7 @@ use std::sync::Arc;
 use oms_kernel::AuthorityLayers;
 use oms_mesh::{
     address::MemberId, caps::MeshCap, channels::ChannelBus, error::MeshError, identity::NodeId,
-    roster::MemberRecord,
+    roster::MemberRecord, text::Label,
 };
 use oms_runtime::DenyAllApprovalChannel;
 use oms_sdk::TrustedApprovalChannel;
@@ -15,7 +15,7 @@ use crate::{
     config::{ApprovalModeChoice, MemoryBackendChoice, OmsNextConfig, ToolPackPreset},
     mesh_options::MeshOptions,
     providers::{choose_model, resolve_active_provider_spec_with_effort},
-    runtime_stack::{RuntimeLaunchOptions, workspace_handle},
+    runtime_stack::{RuntimeLaunchOptions, is_denied_tool, workspace_handle},
     tools::has_tool_pack,
 };
 
@@ -40,6 +40,9 @@ pub(crate) struct Agent {
     pub(crate) depth: usize,
     /// The node of whoever has started it, if that is another one.
     pub(crate) guest_of: Option<NodeId>,
+    /// What the user was told when its session started. Nobody has to hear it again for each
+    /// subagent.
+    pub(crate) known_notices: Vec<String>,
 }
 
 impl Agent {
@@ -53,7 +56,7 @@ impl Agent {
     pub(super) fn has_board(&self) -> bool {
         board_is_allowed(
             &self.tool_pack(),
-            &self.cfg.denied_tools,
+            &self.cfg,
             self.authority.effective().flags.fs_write,
         )
     }
@@ -81,6 +84,14 @@ impl Agent {
             .as_ref()
             .map(|starter| starter.node)
             .filter(|node| *node != record.node_id);
+        let model = record.model.as_ref().filter(|model| !model.is_empty());
+        if guest_of.is_some() && model.is_some() {
+            return Err(invalid(
+                "model",
+                "only the user of this node chooses it, so leave it out to use that of its main agent"
+                    .to_owned(),
+            ));
+        }
         let mut agent = Self {
             depth,
             guest_of,
@@ -114,7 +125,7 @@ impl Agent {
                 format!("whoever starts it cannot pass rights on: {error}"),
             )
         })?;
-        agent.choose_model(record)?;
+        agent.use_model(model.map(Label::as_str))?;
         Ok(agent)
     }
 
@@ -144,16 +155,18 @@ impl Agent {
         });
     }
 
-    /// Use the model that `record` asks for, or else the one of whoever starts the subagent.
-    fn choose_model(&mut self, record: &MemberRecord) -> Result<(), MeshError> {
-        if let Some(model) = record.model.as_ref().filter(|model| !model.is_empty()) {
-            choose_model(
-                &mut self.cfg,
-                &mut self.opts,
-                model.as_str(),
-                Some(self.provider),
-            )
-            .map_err(|problem| invalid("model", problem))?;
+    /// Whether a subagent with this model would use another provider, and so another credential.
+    /// Also true if that cannot be found out.
+    pub(super) fn needs_other_provider(&self, model: &str) -> bool {
+        let mut subagent = self.clone();
+        subagent.use_model(Some(model)).is_err() || subagent.provider != self.provider
+    }
+
+    /// Use the model that is asked for, or else the one of whoever starts the subagent.
+    fn use_model(&mut self, model: Option<&str>) -> Result<(), MeshError> {
+        if let Some(model) = model {
+            choose_model(&mut self.cfg, &mut self.opts, model, Some(self.provider))
+                .map_err(|problem| invalid("model", problem))?;
         }
         let spec = resolve_active_provider_spec_with_effort(
             &self.cfg,
@@ -186,12 +199,8 @@ fn node_name(bus: &ChannelBus, node: NodeId) -> String {
         .map_or_else(|| node.short(), |(_, name, _)| name.to_string())
 }
 
-fn board_is_allowed(pack: &ToolPackPreset, denied_tools: &[String], can_write: bool) -> bool {
-    has_tool_pack(pack, "board")
-        && !denied_tools
-            .iter()
-            .any(|tool| tool.eq_ignore_ascii_case("board"))
-        && can_write
+fn board_is_allowed(pack: &ToolPackPreset, cfg: &OmsNextConfig, can_write: bool) -> bool {
+    has_tool_pack(pack, "board") && !is_denied_tool(cfg, "board") && can_write
 }
 
 fn invalid(what: &'static str, reason: String) -> MeshError {
@@ -200,14 +209,93 @@ fn invalid(what: &'static str, reason: String) -> MeshError {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    use oms_mesh::{address::MemberAddress, identity::MeshIdentity, roster::MemberState};
+
     use super::*;
+    use crate::tools::build_authority_layers;
 
     #[test]
     fn denied_or_read_only_agents_do_not_receive_board_memory() {
         let pack = ToolPackPreset::Standard;
-        assert!(board_is_allowed(&pack, &[], true));
-        assert!(!board_is_allowed(&pack, &["board".to_owned()], true));
-        assert!(!board_is_allowed(&pack, &[], false));
-        assert!(!board_is_allowed(&ToolPackPreset::None, &[], true));
+        let cfg = OmsNextConfig::default();
+        assert!(board_is_allowed(&pack, &cfg, true));
+        // The runtime trims the names too.
+        for name in ["board", " board "] {
+            let denying = OmsNextConfig {
+                denied_tools: vec![name.to_owned()],
+                ..OmsNextConfig::default()
+            };
+            assert!(!board_is_allowed(&pack, &denying, true), "{name:?}");
+        }
+        assert!(!board_is_allowed(&pack, &cfg, false));
+        assert!(!board_is_allowed(&ToolPackPreset::None, &cfg, true));
+    }
+
+    #[test]
+    fn a_guest_cannot_choose_the_model() {
+        let workspace = workspace_handle().unwrap();
+        let pack = ToolPackPreset::parse("files,mesh");
+        let mut authority = build_authority_layers(&workspace, &pack, true);
+        authority::may_delegate(&mut authority);
+        let main = Agent {
+            cfg: OmsNextConfig::default(),
+            opts: RuntimeLaunchOptions {
+                workspace: ".".into(),
+                data_dir: ".".into(),
+                explicit_data_dir: true,
+                session_id: None,
+                branch_id: None,
+                require_existing_session: false,
+                provider_override: Some("ollama".to_owned()),
+                model_override: Some("first".to_owned()),
+                endpoint_override: None,
+                thinking_effort_override: None,
+                tools_override: Some(pack),
+                memory_override: None,
+                observer_override: None,
+                mode_override: None,
+                goal_override: None,
+                auto_approve: false,
+                approval_mode_override: None,
+                explicit_store_modules: Vec::new(),
+                oms_agent_dir: None,
+                mesh: MeshOptions::default(),
+            },
+            provider: "ollama",
+            authority,
+            approvals: Arc::new(DenyAllApprovalChannel::default()),
+            #[cfg(feature = "tool-board")]
+            main_session: 1,
+            depth: 0,
+            guest_of: None,
+            known_notices: Vec::new(),
+        };
+        let [here, elsewhere] = [(), ()].map(|()| MeshIdentity::generate().unwrap().node_id());
+        let refusal = "only the user of this node chooses it";
+        for (node, model, is_refused) in [
+            (elsewhere, Some("openai/expensive:max"), true),
+            (elsewhere, Some("first:high"), true),
+            (elsewhere, None, false),
+            (here, Some("openai/expensive:max"), false),
+        ] {
+            let record = MemberRecord {
+                member_id: "Scout".parse().unwrap(),
+                node_id: here,
+                role: Label::default(),
+                model: model.map(|model| model.parse().unwrap()),
+                state: MemberState::Idle,
+                channels: BTreeSet::new(),
+                capabilities: MeshCap::worker(),
+                waiting_for: None,
+                spawned_by: Some(MemberAddress::new(node, MemberId::main())),
+                updated_at_ms: 0,
+            };
+            // Whether the model itself can be used depends on the build.
+            let error = main.subagent(&record).err().map(|error| error.to_string());
+            let text = error.unwrap_or_default();
+            assert_eq!(text.contains(refusal), is_refused, "{model:?}: {text}");
+        }
     }
 }

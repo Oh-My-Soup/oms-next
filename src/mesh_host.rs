@@ -13,6 +13,9 @@
 //!   [`approvals`].
 //! - The number of subagents, how many of them stand below each other, and the text that waits for
 //!   an agent are limited.
+//! - Messages of others stand behind a random code of the session, so nothing that an agent reads
+//!   can pass for one, see [`inbox`]. The code is never part of what a tool or another member gets.
+//! - Turns that local subagents start for each other are limited, see [`relayed_turns`].
 //! - An invitation to a mesh comes from the environment. No session, notice or file gets it.
 
 #![forbid(unsafe_code)]
@@ -26,6 +29,7 @@ mod inbox;
 mod link;
 mod main_member;
 mod network;
+mod relayed_turns;
 #[cfg(feature = "tool-board")]
 mod shared_memory;
 #[cfg(feature = "tool-board")]

@@ -42,13 +42,6 @@ pub(crate) struct Swarm {
     inbox: Arc<Inbox>,
     settings: MeshSettings,
     invitation: Invitation,
-    #[cfg_attr(
-        not(any(feature = "frontend-tui", feature = "tool-board")),
-        expect(
-            dead_code,
-            reason = "only the board has problems, and only the TUI shows them"
-        )
-    )]
     problems: broadcast::Sender<String>,
     /// Channels that the user does not want to see.
     #[cfg(feature = "frontend-tui")]
@@ -72,11 +65,12 @@ impl Swarm {
         });
         let runs_workers = Arc::clone(&host) as Arc<dyn WorkerHost>;
         let mesh = Mesh::start(&settings, &invitation, data_dir, runs_workers, report).await?;
-        let inbox = Arc::new(Inbox::new(mesh.bus().clone(), MemberId::main()));
+        let inbox = Inbox::new(mesh.bus().clone(), MemberId::main(), host.relayed())
+            .map_err(|error| error.to_string())?;
         let swarm = Arc::new(Self {
             mesh,
             host,
-            inbox,
+            inbox: Arc::new(inbox),
             settings,
             invitation,
             problems,
@@ -96,7 +90,6 @@ impl Swarm {
     }
 
     /// Tell the user about a problem, or the main agent if nobody shows it to the user.
-    #[cfg(feature = "tool-board")]
     pub(super) fn report_problem(&self, text: String) {
         if let Err(broadcast::error::SendError(text)) = self.problems.send(text) {
             self.inbox.note(text);
@@ -204,9 +197,8 @@ impl MeshKeeper {
                 return Some(Arc::clone(&kept.swarm));
             }
             // Others are connected to it, so it goes on with the next session.
-            if kept.swarm.settings.uses_network() {
+            if kept.swarm.settings.uses_network() && kept.swarm.inbox.clear().is_ok() {
                 kept.session_id = session_id;
-                kept.swarm.inbox.clear();
                 return Some(Arc::clone(&kept.swarm));
             }
         }
@@ -342,7 +334,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "tool-board")]
     #[tokio::test]
     async fn the_main_agent_learns_of_problems_that_nobody_shows_to_the_user() {
         let (swarm, _) = swarm("", MeshReach::Process, Path::new("unused")).await;

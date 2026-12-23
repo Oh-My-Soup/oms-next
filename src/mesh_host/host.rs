@@ -15,10 +15,13 @@ use oms_mesh::{
 };
 use tokio::{sync::Mutex as AsyncMutex, task::JoinSet, time::timeout};
 
-use super::{agent::Agent, subagent, swarm::Swarm};
+use super::{agent::Agent, inbox::Inbox, relayed_turns::RelayedTurns, subagent, swarm::Swarm};
 
 /// Most subagents that run at the same time. Each one has a session with its own tools.
 pub(crate) const MAX_SUBAGENTS: usize = 16;
+
+/// The terminal UI and the board call the user so, so no subagent can have this name.
+const NAME_OF_USER: &str = "you";
 
 /// The number of the main agent.
 const MAIN: u64 = 0;
@@ -70,6 +73,7 @@ impl Crew {
 pub(super) struct SubagentHost {
     swarm: OnceLock<Weak<Swarm>>,
     crew: Mutex<Crew>,
+    relayed: Arc<RelayedTurns>,
     /// Held while a subagent gets its session, so that no two choose the same number for it.
     pub(super) opening: AsyncMutex<()>,
 }
@@ -81,6 +85,22 @@ impl SubagentHost {
 
     fn crew(&self) -> MutexGuard<'_, Crew> {
         self.crew.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The turns that the subagents of this node have started for each other.
+    pub(super) fn relayed(&self) -> Arc<RelayedTurns> {
+        Arc::clone(&self.relayed)
+    }
+
+    /// Whether `member` has to use another provider than its own one for `model`. Also true if
+    /// nobody knows, because then the user should decide.
+    pub(super) fn needs_other_provider(&self, member: &MemberId, model: &str) -> bool {
+        let agent = self
+            .crew()
+            .berths
+            .get(member)
+            .map(|berth| Arc::clone(&berth.agent));
+        agent.is_none_or(|agent| agent.needs_other_provider(model))
     }
 
     /// From now on members can start subagents, which get a part of what the main agent has.
@@ -153,12 +173,21 @@ async fn end(bus: &ChannelBus, member: &MemberId, reason: &str) {
 impl WorkerHost for SubagentHost {
     async fn start(&self, worker: MemberHandle) -> Result<(), MeshError> {
         let record = worker.bus().member(worker.id())?;
+        let name = record.member_id.as_str();
+        if name.eq_ignore_ascii_case(NAME_OF_USER) {
+            return Err(MeshError::Invalid {
+                what: "member",
+                reason: format!("a subagent cannot have the name `{name}`, which means the user"),
+            });
+        }
         let (starter, starter_agent) = {
             let crew = self.crew();
             let starter = crew.starter(&record)?;
             (starter.number, Arc::clone(&starter.agent))
         };
         let agent = Arc::new(starter_agent.subagent(&record)?);
+        let (bus, member) = (worker.bus().clone(), worker.id().clone());
+        let inbox = Arc::new(Inbox::new(bus.clone(), member.clone(), self.relayed())?);
         let swarm = self.swarm.get().cloned().unwrap_or_default();
 
         let mut crew = self.crew();
@@ -180,8 +209,7 @@ impl WorkerHost for SubagentHost {
         };
         crew.berths.insert(record.member_id.clone(), berth);
         crew.tasks.spawn(async move {
-            let (bus, member) = (worker.bus().clone(), worker.id().clone());
-            subagent::run(&swarm, worker, &agent, &record).await;
+            subagent::run(&swarm, worker, &agent, &record, &inbox).await;
             if let Some(swarm) = swarm.upgrade() {
                 swarm.host().leave(&bus, &member, number).await;
             }

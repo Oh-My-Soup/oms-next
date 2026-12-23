@@ -8,14 +8,14 @@ use oms_sdk::Tool;
 use oms_security_runtime::StreamingLiteralRedactor;
 
 use super::role::{Client, StackRole};
-#[cfg(feature = "tool-board")]
-use crate::mesh_host::sign_board;
 use crate::{
     config::{OmsResult, ToolPackPreset},
     mesh_host::{Agent, MainMember, Swarm, SwarmLink, may_delegate},
     mesh_options::MeshSettings,
-    tools::{AssembledTools, has_tool_pack},
+    tools::has_tool_pack,
 };
+#[cfg(feature = "tool-board")]
+use crate::{mesh_host::sign_board, tools::BoardIdentity};
 
 /// Most requests to the model in one turn of a subagent. Nobody is there to tell it to go on.
 const SUBAGENT_TURN_STEPS: usize = 64;
@@ -26,8 +26,9 @@ pub(crate) struct SubagentSession {
     /// Goes behind the other system instructions.
     pub(crate) instructions: String,
     pub(crate) link: SwarmLink,
+    /// Who it is on the board, if it has one.
     #[cfg(feature = "tool-board")]
-    pub(crate) board_identity: crate::tools::BoardIdentity,
+    pub(crate) board_identity: Option<BoardIdentity>,
 }
 
 /// The place of a session in its swarm.
@@ -96,20 +97,42 @@ impl<'a> StackRole<'a> {
         }
     }
 
-    pub(super) fn instructions(self, own: String) -> String {
+    /// Who the agent is on the board, if its pack has one. It cannot choose that, so it has one
+    /// vote on each post.
+    #[cfg(feature = "tool-board")]
+    pub(super) fn board_identity(
+        self,
+        data_dir: &Path,
+        workspace: &Path,
+        session_id: SessionId,
+        preset: &ToolPackPreset,
+    ) -> OmsResult<Option<BoardIdentity>> {
         match self {
-            Self::Main(..) => own,
-            Self::Subagent(session) => format!("{own}\n\n{}", session.instructions),
+            Self::Main(..) if has_tool_pack(preset, "board") => BoardIdentity::derive(
+                data_dir,
+                "main",
+                &[
+                    "oms-next main agent",
+                    &workspace.to_string_lossy(),
+                    &session_id.as_u64().to_string(),
+                ],
+            )
+            .map(Some)
+            .map_err(|error| format!("the agent has no name on the board: {error}")),
+            Self::Main(..) => Ok(None),
+            Self::Subagent(session) => Ok(session.board_identity.clone()),
         }
     }
 
-    /// Find or start the swarm of the session. `notices` gets what the user should know.
+    /// Find or start the swarm of the session. `approves_unseen` says that nobody is asked before
+    /// a call runs. `notices` gets what the user should know.
     pub(super) async fn connect(
         self,
         session_id: SessionId,
         settings: MeshSettings,
         data_dir: &Path,
         preset: &ToolPackPreset,
+        approves_unseen: bool,
         notices: &mut Vec<String>,
     ) -> Connection<'a> {
         let (keeper, client) = match self {
@@ -124,7 +147,7 @@ impl<'a> StackRole<'a> {
             .await;
         match swarm {
             Some(swarm) => Connection::Main {
-                link: SwarmLink::of_main_agent(&swarm, client.after_turn()),
+                link: SwarmLink::of_main_agent(&swarm, client.after_turn(), approves_unseen),
                 swarm,
                 has_operator: client.has_commands(),
             },
@@ -142,19 +165,32 @@ impl Connection<'_> {
         }
     }
 
+    /// The system instructions of the session. Without a swarm they would be `own`.
+    pub(super) fn instructions(&self, own: String) -> String {
+        match self {
+            Self::None => own,
+            Self::Main { link, .. } => format!("{own}\n\n{}", link.mail_rules()),
+            Self::Subagent(session) => format!("{own}\n\n{}", session.instructions),
+        }
+    }
+
     /// Keep the invitation to the mesh out of what the session stores and shows.
     pub(super) fn protect_secrets(&self, redactor: &StreamingLiteralRedactor) -> OmsResult<()> {
         self.link()
             .map_or(Ok(()), |link| link.protect_secrets(redactor))
     }
 
-    /// `tool` as this agent has it: it brings along what others write to the agent, and a subagent
-    /// uses the board under its own name.
-    pub(super) fn adapt(&self, tool: Arc<dyn Tool>) -> Arc<dyn Tool> {
+    /// `tool` as this agent has it: it brings along what others write to the agent, and the board
+    /// knows the agent by its `identity`.
+    pub(super) fn adapt(
+        &self,
+        tool: Arc<dyn Tool>,
+        #[cfg(feature = "tool-board")] identity: Option<&BoardIdentity>,
+    ) -> Arc<dyn Tool> {
         #[cfg(feature = "tool-board")]
-        let tool = match self {
-            Self::Subagent(session) => sign_board(tool, &session.board_identity),
-            Self::None | Self::Main { .. } => tool,
+        let tool = match identity {
+            Some(identity) => sign_board(tool, identity),
+            None => tool,
         };
         match self.link() {
             Some(link) => link.with_mail(tool),
@@ -162,18 +198,9 @@ impl Connection<'_> {
         }
     }
 
-    /// Give the agent the tool for its swarm, if its pack has it.
-    pub(super) fn add_tools(
-        &self,
-        preset: &ToolPackPreset,
-        assembled: &mut AssembledTools,
-    ) -> OmsResult<()> {
-        if let Some(link) = self.link().filter(|_| has_tool_pack(preset, "mesh")) {
-            for tool in link.tools() {
-                assembled.add(tool)?;
-            }
-        }
-        Ok(())
+    /// The tools of the pack `mesh`.
+    pub(super) fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        self.link().map_or_default(|link| link.tools().into())
     }
 
     pub(super) const fn max_turn_steps(&self) -> Option<usize> {

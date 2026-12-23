@@ -38,17 +38,6 @@ pub(crate) struct AssembledTools {
     pub skipped_notices: Vec<String>,
 }
 
-#[cfg(feature = "mesh")]
-impl AssembledTools {
-    /// Add a tool that knows more about the session than this module does.
-    pub(crate) fn add(&mut self, tool: Arc<dyn Tool>) -> OmsResult<()> {
-        let name = tool.descriptor().tool_id;
-        register(&mut self.registry, &std::convert::identity, &name, tool)?;
-        self.active_tool_ids.push(name);
-        Ok(())
-    }
-}
-
 /// Whether a session with this selection gets the tools of `pack`, if they are compiled in.
 #[cfg(feature = "mesh")]
 pub(crate) fn has_tool_pack(preset: &ToolPackPreset, pack: &str) -> bool {
@@ -158,8 +147,9 @@ fn register(
 /// Assemble compiled static tools matching `preset` plus any explicit and authorized active
 /// OS-confined modules installed in `store_mgr`.
 ///
-/// `automatic_approval` says that nobody is asked before a call runs. `adapt` changes every tool
-/// that is compiled in.
+/// `swarm_tools` are the tools of the pack `mesh`, which know more about the session than this
+/// module does. `automatic_approval` says that nobody is asked before a call runs. `adapt` changes
+/// every tool that is compiled in.
 #[expect(
     clippy::too_many_arguments,
     reason = "the only caller has each of these values on its own, and passes each once"
@@ -191,6 +181,7 @@ pub(crate) async fn assemble_tools(
     auth_domain: &AuthorizationDomain,
     fs_broker: Arc<ConfinedFsCapBroker>,
     explicit_store_modules: &[String],
+    #[cfg(feature = "mesh")] swarm_tools: &[Arc<dyn Tool>],
     cfg: &OmsNextConfig,
     automatic_approval: bool,
     adapt: Adapt<'_>,
@@ -365,7 +356,13 @@ pub(crate) async fn assemble_tools(
                 oms_tool_mcp_bridge::MODULE_ID,
                 oms_tool_mcp_bridge::MCP_PROTOCOL_VERSION,
             )),
-            // The caller adds the tool of the pack `mesh`.
+            #[cfg(feature = "mesh")]
+            "mesh" => {
+                for tool in swarm_tools {
+                    let name = tool.descriptor().tool_id;
+                    register(&mut registry, adapt, &name, Arc::clone(tool))?;
+                }
+            }
             _ => {}
         }
     }
@@ -460,6 +457,81 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "mesh")]
+    struct Named(&'static str);
+
+    #[cfg(feature = "mesh")]
+    #[async_trait::async_trait]
+    impl Tool for Named {
+        fn descriptor(&self) -> oms_contracts::ToolDescriptor {
+            oms_contracts::ToolDescriptor {
+                tool_id: self.0.to_owned(),
+                description: String::new(),
+                input_schema_json: serde_json::json!({"type": "object"}),
+                scheduling_class: oms_contracts::SchedulingClass::Read,
+                conflict_footprint: None,
+                approval_severity: oms_contracts::ApprovalSeverity::Low,
+                speculation_class: oms_contracts::SpeculationClass::None,
+                mount_mode: oms_contracts::MountMode::TopLevel,
+                required_capabilities: Vec::new(),
+            }
+        }
+
+        async fn execute(
+            &self,
+            _: oms_contracts::ToolInvocation,
+            _: oms_sdk::ToolExecutionContext,
+        ) -> Result<oms_contracts::ToolOutput, oms_sdk::SdkError> {
+            Ok(oms_contracts::ToolOutput::text(""))
+        }
+    }
+
+    /// A module that has a tool with the same name is then refused, as for every other pack.
+    #[cfg(feature = "mesh")]
+    #[tokio::test]
+    async fn the_swarm_tools_are_there_before_the_store_modules() {
+        let dir = std::env::temp_dir().join(format!("oms-next-order-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = StoreManager::new(
+            dir.clone(),
+            HostGrantStore::open_for_data_dir(&dir).unwrap(),
+        );
+        let swarm_tools: [Arc<dyn Tool>; 2] = [Arc::new(Named("swarm")), Arc::new(Named("mesh"))];
+        let registered = std::sync::Mutex::new(Vec::new());
+        let note = |tool: Arc<dyn Tool>| {
+            registered.lock().unwrap().push(tool.descriptor().tool_id);
+            tool
+        };
+        for (modules, is_complete) in [(vec![], true), (vec!["test/missing".to_owned()], false)] {
+            registered.lock().unwrap().clear();
+            let assembled = assemble_tools(
+                &ToolPackPreset::parse("mesh"),
+                &dir,
+                false,
+                &dir,
+                &store,
+                &ExecutionContextScope::UserGlobal,
+                PolicyEpoch::initial(),
+                &AuthorizationDomain::new("test").unwrap(),
+                Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
+                &modules,
+                &swarm_tools,
+                &OmsNextConfig::default(),
+                false,
+                &note,
+            )
+            .await;
+            // The missing module stops everything, so what is registered now came before it.
+            assert_eq!(assembled.is_ok(), is_complete);
+            assert_eq!(*registered.lock().unwrap(), ["swarm", "mesh"]);
+            if let Ok(assembled) = assembled {
+                assert_eq!(assembled.active_tool_ids, ["mesh", "swarm"]);
+            }
+        }
+        drop(store);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     async fn store_modules_are_not_left_out_without_a_notice() {
         let dir = std::env::temp_dir().join(format!("oms-next-profile-{}", std::process::id()));
@@ -480,6 +552,8 @@ mod tests {
                 PolicyEpoch::initial(),
                 &AuthorizationDomain::new("test").unwrap(),
                 Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
+                &[],
+                #[cfg(feature = "mesh")]
                 &[],
                 &OmsNextConfig::default(),
                 false,

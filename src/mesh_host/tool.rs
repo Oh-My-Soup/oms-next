@@ -33,6 +33,9 @@ pub(super) struct SwarmTool {
     swarm: Weak<Swarm>,
     member: MemberId,
     inbox: Arc<Inbox>,
+    /// Whether calls run without anybody seeing them. A message of another machine can lead to a
+    /// call, so the rules of the mesh are then out of reach.
+    approves_unseen: bool,
 }
 
 impl SwarmTool {
@@ -43,6 +46,7 @@ impl SwarmTool {
         inbox: &Arc<Inbox>,
         member: &MemberId,
         after_turn: &str,
+        approves_unseen: bool,
     ) -> [Self; 2] {
         TOOL_NAMES.map(|name| {
             let (description, input_schema_json) = if name == "swarm" {
@@ -74,11 +78,41 @@ impl SwarmTool {
                 swarm: Weak::clone(swarm),
                 member: member.clone(),
                 inbox: Arc::clone(inbox),
+                approves_unseen,
             }
         })
     }
 
+    /// What `command` can do if this agent runs it.
+    fn reach(&self, command: &MeshCommand) -> Reach {
+        let reach = Reach::of(command);
+        match command {
+            MeshCommand::Spawn {
+                model: Some(model), ..
+            } if reach == Reach::Subagent && !model.is_empty() => {
+                let needs_other_provider = self.swarm.upgrade().is_none_or(|swarm| {
+                    swarm
+                        .host()
+                        .needs_other_provider(&self.member, model.as_str())
+                });
+                if needs_other_provider {
+                    Reach::OtherProvider
+                } else {
+                    reach
+                }
+            }
+            _ => reach,
+        }
+    }
+
     async fn run(&self, command: MeshCommand) -> ToolOutput {
+        let is_for_user = matches!(Reach::of(&command), Reach::Credential | Reach::OtherMachine);
+        if self.approves_unseen && is_for_user {
+            return failure(
+                "Calls run here without a question, so only the user can use the credential of this node, change the rules of the mesh or start something on another machine. Ask them to do it with `/swarm` in the terminal UI.",
+            );
+        }
+        let shows_messages = matches!(command, MeshCommand::Read { .. } | MeshCommand::Wait { .. });
         let waits = match &command {
             // The model and its provider would keep these secrets for ever.
             MeshCommand::Invite { .. } | MeshCommand::ShowToken => {
@@ -103,7 +137,14 @@ impl SwarmTool {
             return failure("The swarm has ended.");
         };
         match swarm.node().execute(&self.member, command).await {
-            Ok(output) => ToolOutput::text(shortened(output.text, MAX_OUTPUT_BYTES)),
+            Ok(output) => {
+                let text = shortened(output.text, MAX_OUTPUT_BYTES);
+                ToolOutput::text(if shows_messages {
+                    self.inbox.as_mail(&text)
+                } else {
+                    text
+                })
+            }
             Err(error) => failure(&error.to_string()),
         }
     }
@@ -127,6 +168,8 @@ enum Reach {
     Talk,
     /// It starts a subagent here, which gets a part of the rights of this agent.
     Subagent,
+    /// It also starts a subagent here, but with the credential of another provider.
+    OtherProvider,
     /// It makes another machine do something.
     OtherMachine,
     /// It uses the credential of this node, or decides who may do what in the mesh.
@@ -165,6 +208,11 @@ impl Reach {
         let delegatable = match self {
             Self::Talk => return Ok(Vec::new()),
             Self::Subagent => Vec::new(),
+            Self::OtherProvider => vec![CapabilitySpec::SecretUse {
+                secret_handle: SecretHandleId::new("provider-credential")?,
+                destination_origin: String::new(),
+                operation: "start a subagent with another provider".to_owned(),
+            }],
             Self::OtherMachine => vec![CapabilitySpec::NetworkConnect {
                 origin: MESH.to_owned(),
                 protocol: NetworkProtocol::Tcp,
@@ -210,7 +258,7 @@ impl Tool for SwarmTool {
     }
 
     fn invocation_capabilities(&self, arguments: &Value) -> Result<Vec<CapabilitySpec>, SdkError> {
-        Reach::of(&parse(arguments)?).capabilities()
+        self.reach(&parse(arguments)?).capabilities()
     }
 
     /// Calls of one answer take effect in their order: a message can only reach a subagent that
@@ -255,6 +303,13 @@ mod tests {
         Reach::of(&parse(arguments).unwrap_or_else(|error| panic!("{arguments}: {error}")))
     }
 
+    /// The tool of a main agent, whose swarm has ended.
+    fn tools(mesh: &MeshOne, approves_unseen: bool) -> [SwarmTool; 2] {
+        let main = MemberId::main();
+        let inbox = Inbox::new(mesh.bus().clone(), main.clone(), Arc::default()).unwrap();
+        SwarmTool::under_both_names(&Weak::new(), &Arc::new(inbox), &main, "", approves_unseen)
+    }
+
     #[test]
     fn only_what_goes_beyond_messages_needs_rights() {
         for (arguments, expected) in [
@@ -296,22 +351,57 @@ mod tests {
     #[tokio::test]
     async fn the_model_facing_tool_never_returns_the_mesh_credential() {
         let mesh = MeshOne::start(MeshOneConfig::in_memory()).await.unwrap();
-        let inbox = Arc::new(Inbox::new(mesh.bus().clone(), MemberId::main()));
-        let tool = SwarmTool::under_both_names(&Weak::new(), &inbox, &MemberId::main(), "")
-            .into_iter()
-            .next()
-            .unwrap();
+        let [tool, _] = tools(&mesh, false);
         let output = tool.run(MeshCommand::ShowToken).await;
         assert!(output.is_error);
     }
 
     #[tokio::test]
+    async fn without_a_question_only_the_user_rules_the_mesh() {
+        let mesh = MeshOne::start(MeshOneConfig::in_memory()).await.unwrap();
+        for approves_unseen in [true, false] {
+            for tool in &tools(&mesh, approves_unseen) {
+                for (arguments, is_for_user) in [
+                    (
+                        json!({"op": "policy allow", "subject": "*", "caps": "all", "target": "*"}),
+                        true,
+                    ),
+                    (json!({"op": "policy bump"}), true),
+                    (
+                        json!({"op": "add", "member": "laptop/Scout", "task": "look"}),
+                        true,
+                    ),
+                    (json!({"op": "kill", "member": "laptop/Scout"}), true),
+                    (
+                        json!({"op": "call", "service": "mcp://x", "operation": "y"}),
+                        true,
+                    ),
+                    (
+                        json!({"op": "add", "member": "Scout", "task": "look"}),
+                        false,
+                    ),
+                    (
+                        json!({"op": "post", "to": "laptop/main", "text": "hi"}),
+                        false,
+                    ),
+                ] {
+                    let output = tool.run(parse(&arguments).unwrap()).await;
+                    let text = format!("{:?}", output.content_blocks);
+                    assert!(output.is_error, "{arguments}: {text}");
+                    assert_eq!(
+                        text.contains("`/swarm`"),
+                        approves_unseen && is_for_user,
+                        "{arguments}: {text}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_call_that_changes_something_waits_for_the_calls_before_it() {
         let mesh = MeshOne::start(MeshOneConfig::in_memory()).await.unwrap();
-        let inbox = Inbox::new(mesh.bus().clone(), MemberId::main());
-        let tools =
-            SwarmTool::under_both_names(&Weak::new(), &Arc::new(inbox), &MemberId::main(), "");
-        for tool in &tools {
+        for tool in &tools(&mesh, false) {
             let writes = |arguments: Value| {
                 let footprint = tool.invocation_footprint(&arguments).unwrap();
                 assert_ne!(

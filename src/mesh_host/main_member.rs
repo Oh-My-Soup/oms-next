@@ -63,7 +63,8 @@ impl MainMember {
         self.take_events().await;
         let inbox = self.swarm.inbox();
         let result = run_turn(&self.member, inbox, coordinator, prompt.to_owned(), cancel).await;
-        self.member.finish_turn(outcome(&result, redactor)).await;
+        let outcome = outcome(&result, redactor, inbox);
+        self.member.finish_turn(outcome).await;
         result
     }
 
