@@ -24,6 +24,7 @@ mod agent;
 mod approvals;
 mod authority;
 mod briefing;
+mod code_filter;
 mod host;
 mod inbox;
 mod link;
@@ -32,17 +33,11 @@ mod network;
 mod relayed_turns;
 #[cfg(feature = "tool-board")]
 mod shared_memory;
-#[cfg(feature = "tool-board")]
-mod signed_board;
 mod subagent;
 mod swarm;
 mod tool;
 mod turn;
 
-#[cfg(feature = "frontend-tui")]
-pub(crate) use self::host::MAX_SUBAGENTS;
-#[cfg(feature = "tool-board")]
-pub(crate) use self::signed_board::sign_board;
 pub(crate) use self::{
     agent::Agent,
     authority::may_delegate,
@@ -50,3 +45,5 @@ pub(crate) use self::{
     main_member::MainMember,
     swarm::{MeshKeeper, Swarm},
 };
+#[cfg(feature = "frontend-tui")]
+pub(crate) use self::{host::MAX_SUBAGENTS, inbox::without_mail_codes};

@@ -76,6 +76,13 @@ struct AcpSessionMeta {
 }
 
 impl AcpSessionMeta {
+    fn runs_turn(&self) -> bool {
+        self.cancel_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
     /// Cancel the running turn. Returns whether there is one.
     fn cancel_turn(&self) -> bool {
         let slot = self
@@ -175,7 +182,7 @@ impl LiveAcpBackend {
 
     async fn build_live_session(
         &self,
-        launch_opts: RuntimeLaunchOptions,
+        mut launch_opts: RuntimeLaunchOptions,
         parent_session_id: Option<String>,
     ) -> Result<Arc<LiveAcpSession>, AcpError> {
         let (event_tx, _) = broadcast::channel::<EngineEvent>(DEFAULT_EVENT_CHANNEL_CAPACITY);
@@ -204,6 +211,8 @@ impl LiveAcpBackend {
             other => AcpError::Io(other.into()),
         })?;
         print_notices(&stack.skipped_notices);
+        // `session/load` and `session/fork` go on with these options, on the same model and server.
+        launch_opts.routing = stack.routing.clone();
 
         let numeric_id = stack.session_id.as_u64();
         let canonical_id = canonical_session_key(&format!("sess-{numeric_id}"));
@@ -325,10 +334,15 @@ impl AcpSessionBackend for LiveAcpBackend {
         let lease_epoch = session.meta.lease_epoch.load(Ordering::Acquire);
         let key = session.meta.session_id.clone();
 
-        self.sessions
-            .lock()
-            .await
-            .insert(key.clone(), Arc::clone(&session));
+        // The waiting notes come along at once, so that a prompt gets them in their order and does
+        // not run without them.
+        let moved = {
+            let mut sessions = self.sessions.lock().await;
+            sessions.insert(key.clone(), Arc::clone(&session));
+            replaced
+                .as_ref()
+                .map_or(Ok(()), |old| move_waiting_notes(&old.meta, &session.meta))
+        };
         drop(loading);
         // Until here the replaced session stayed, so that a failed load loses nothing of it.
         if let Some(replaced) = replaced {
@@ -336,17 +350,9 @@ impl AcpSessionBackend for LiveAcpBackend {
             replaced.meta.cancel_turn();
             let old = Arc::clone(&replaced.meta);
             close_session(replaced).await;
+            moved?;
             // The cancelled turn has now returned its note, unless the session already has it.
-            old.steering
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .move_waiting_to(
-                    &mut session
-                        .meta
-                        .steering
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                )?;
+            move_waiting_notes(&old, &session.meta)?;
         }
 
         Ok(LoadSessionResult {
@@ -365,14 +371,14 @@ impl AcpSessionBackend for LiveAcpBackend {
         }
 
         // Resolve parent session either from active memory or durable SQLite WAL storage.
-        let (parent_numeric_id, parent_canonical, default_branch, mut fork_opts, is_live) =
+        let (parent_numeric_id, parent_canonical, default_branch, mut fork_opts, live) =
             if let Ok(parent) = self.lookup_session(&params.session_id).await {
                 (
                     parent.meta.numeric_id,
                     parent.meta.session_id.clone(),
                     BranchId::new(parent.meta.branch_id.load(Ordering::Acquire)),
                     parent.launch_opts.clone(),
-                    true,
+                    Some(Arc::clone(&parent.meta)),
                 )
             } else {
                 let numeric_id = parse_numeric_session_id(&params.session_id)?;
@@ -396,7 +402,7 @@ impl AcpSessionBackend for LiveAcpBackend {
                     canonical,
                     header.active_branch_id,
                     self.base_opts.clone(),
-                    false,
+                    None,
                 )
             };
 
@@ -411,9 +417,10 @@ impl AcpSessionBackend for LiveAcpBackend {
                     AcpError::Io(format!("failed opening sessions.sqlite: {error}"))
                 })?;
             let candidate_sid = allocate_next_session_id(&store).map_err(AcpError::Io)?;
-            // Open work on a live branch belongs to its turn, which ends it. Elsewhere it is from
-            // a crash.
-            let fork = if is_live && from_branch == default_branch {
+            // Open work on the branch of a running turn belongs to that turn, which ends it.
+            // Elsewhere it is from a crash or a turn that failed.
+            let runs_turn = live.is_some_and(|parent| parent.runs_turn());
+            let fork = if runs_turn && from_branch == default_branch {
                 SqliteSessionStore::fork_session_during_turn
             } else {
                 SqliteSessionStore::fork_session
@@ -555,6 +562,19 @@ pub async fn run_acp_stdio_server(
     Err(message)
 }
 
+/// Move the notes that no turn of `old` holds behind those of `new`.
+fn move_waiting_notes(old: &AcpSessionMeta, new: &AcpSessionMeta) -> Result<(), AcpError> {
+    let mut old_notes = old
+        .steering
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut new_notes = new
+        .steering
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    old_notes.move_waiting_to(&mut new_notes)
+}
+
 /// Wait for the cancelled turn of `session`, then close the session.
 async fn close_session(session: Arc<LiveAcpSession>) {
     if let Ok(mut stack) = tokio::time::timeout(TURN_END_LIMIT, session.stack.lock()).await {
@@ -609,6 +629,7 @@ mod tests {
     use crate::{
         config::{MemoryBackendChoice, ObserverChoice, ToolPackPreset},
         mesh_options::MeshOptions,
+        providers::Routing,
     };
 
     /// Options for sessions below `dir` whose provider is at `address`.
@@ -626,6 +647,7 @@ mod tests {
             model_override: Some("test-model".to_owned()),
             endpoint_override: Some(format!("http://{address}")),
             thinking_effort_override: None,
+            routing: Routing::default(),
             tools_override: Some(ToolPackPreset::None),
             memory_override: Some(MemoryBackendChoice::Off),
             observer_override: Some(ObserverChoice::Observational),
@@ -797,6 +819,27 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A dropped turn records nothing, like one whose last write has failed.
+    #[tokio::test]
+    async fn a_session_with_the_open_work_of_an_ended_turn_is_not_forked() {
+        let (dir, silent, backend, session_id) = silent_session("fork-open").await;
+        let (turn, _events) = running_turn(&backend, &session_id).await;
+        let request = tokio::task::spawn_blocking(move || silent.accept());
+        let _connection = request.await.unwrap().unwrap();
+        turn.abort();
+        assert!(turn.await.unwrap_err().is_cancelled());
+        let fork = backend
+            .fork_session(ForkSessionParams {
+                session_id,
+                from_branch_id: None,
+                label: None,
+            })
+            .await;
+        assert!(matches!(fork, Err(AcpError::InvalidParams(_))), "{fork:?}");
+        backend.shutdown_all().await;
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     async fn a_replaced_session_does_not_go_on_with_its_turn() {
         let (dir, _silent, backend, session_id) = silent_session("replaced").await;
@@ -889,6 +932,94 @@ mod tests {
             ("second", "high")
         );
         drop(live);
+        backend.shutdown_all().await;
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Ollama is in this build and needs no key, so it would take over.
+    #[cfg(feature = "provider-openai")]
+    #[tokio::test]
+    async fn a_loaded_or_forked_session_does_not_move_to_another_provider() {
+        let dir = std::env::temp_dir().join(format!("oms-next-acp-pinned-{}", std::process::id()));
+        let mut opts = launch_options(&dir, "127.0.0.1:1");
+        opts.provider_override = None;
+        opts.model_override = None;
+        opts.endpoint_override = None;
+        opts.observer_override = Some(ObserverChoice::Off);
+        opts.oms_agent_dir = Some(dir.clone());
+        let models = dir.join("models.yml");
+        let own = "  own:\n    baseUrl: http://127.0.0.1:1/v1\n    apiKey: \"sk-own-0123456789\"\n    models:\n      - id: one\n";
+        fs::write(&models, format!("providers:\n{own}")).unwrap();
+        let backend = LiveAcpBackend::new(OmsNextConfig::default(), None, opts);
+        let session = backend.new_session(NewSessionParams::default()).await;
+        let session_id = session.unwrap().session_id;
+        let fork = || ForkSessionParams {
+            session_id: session_id.clone(),
+            from_branch_id: None,
+            label: None,
+        };
+
+        // Another provider is the first one now.
+        let new = own.replace("own", "new");
+        fs::write(&models, format!("providers:\n{new}{own}")).unwrap();
+        let forked = backend.fork_session(fork()).await.unwrap();
+        let live = backend.lookup_session(&forked.session_id).await.unwrap();
+        let provider = live.stack.lock().await.provider_spec.provider_id.clone();
+        assert_eq!(provider, "own");
+        drop(live);
+
+        fs::remove_file(&models).unwrap();
+        let live = backend.lookup_session(&session_id).await.unwrap();
+        live.meta.is_stale.store(true, Ordering::Release);
+        drop(live);
+        let loaded = backend.load_session(load_params(&session_id)).await;
+        let forked = backend.fork_session(fork()).await;
+        for error in [loaded.unwrap_err(), forked.unwrap_err()] {
+            let error = error.to_string();
+            assert!(error.contains("`own/one`"), "{error}");
+        }
+        backend.shutdown_all().await;
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn waiting_notes_are_in_the_new_session_before_the_old_one_has_closed() {
+        let (dir, _silent, backend, session_id) = silent_session("notes").await;
+        let params = SteeringParams {
+            session_id: session_id.clone(),
+            run_id: None,
+            text: "a note".to_owned(),
+        };
+        backend.steer(params).await.unwrap();
+        let old = backend.lookup_session(&session_id).await.unwrap();
+        old.meta.is_stale.store(true, Ordering::Release);
+
+        // The old session cannot close as long as something uses its runtime.
+        let in_use = old.stack.lock().await;
+        let loading = tokio::spawn({
+            let (backend, params) = (Arc::clone(&backend), load_params(&session_id));
+            async move { backend.load_session(params).await }
+        });
+        let new = timeout(Duration::from_secs(20), async {
+            loop {
+                let session = backend.lookup_session(&session_id).await.unwrap();
+                if !Arc::ptr_eq(&session, &old) {
+                    return session;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let note = new.meta.steering.lock().unwrap().claim_and_submit_next();
+        let text = note.unwrap().map(|(_, text)| text);
+        assert_eq!(text.as_deref(), Some("a note"));
+        assert!(!loading.is_finished());
+
+        drop(in_use);
+        drop(old);
+        loading.await.unwrap().unwrap();
+        drop(new);
         backend.shutdown_all().await;
         fs::remove_dir_all(&dir).unwrap();
     }

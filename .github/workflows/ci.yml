@@ -12,8 +12,10 @@ on:
 permissions:
   contents: read
 
+# A new push cancels the older run of a pull request. On `main` every run has its own group, because
+# GitHub cancels a run that waits in a group as soon as the next one arrives.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

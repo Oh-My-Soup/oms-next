@@ -151,7 +151,7 @@ oms-next acp --workspace . --tools standard
 | --- | --- | --- |
 | `--workspace <dir>` | all | Workspace root. Defaults to the current directory |
 | `--data-dir <dir>` | all | Data directory |
-| `--provider <id>` | all | `openai`, `anthropic`, `google`, `bedrock`, `ollama`, `azure`, `vertex`, `openrouter` or `xai` |
+| `--provider <id>` | all | `openai`, `anthropic`, `google`, `bedrock`, `ollama`, `azure`, `vertex`, `openrouter`, `xai`, or `oms-catalog` for the [model catalog](#providers-and-servers) |
 | `--model <model>` | all | Model ID, or `provider/model[:effort]` |
 | `--tools <set>` | all | `standard`, `safe`, `full`, `none`, or a comma-separated list |
 | `--memory <backend>` | all | `mnemopi`, `local` or `off` |
@@ -185,6 +185,29 @@ SIGINT, SIGTERM and SIGHUP end `tui`, `run` and `acp`, cancel the active turn an
 With the `observational` module and an address for it, `tui`, `run` and `acp` say at exit how many events did not reach the server, and why. `/status` shows the count of the open session, and `oms-next doctor` that of the last one.
 
 `run` removes terminal control sequences from model and tool text before printing it. With `--json` the answer keeps them, escaped.
+
+### Providers and servers
+
+A key and a prompt go only to the server that you chose. The provider is the first of these that names one:
+
+1. `--provider`, or the provider in front of the model in `--model`
+2. `default_provider`, or the provider in front of the model in `default_model`, both in `config.toml`
+3. The model catalog, if `~/.oms/agent/models.yml` exists. It needs the `openai` module
+4. The first provider in your build that has a key in the environment, or else a local Ollama
+
+The catalog has providers of its own, each with a server and a key. If one of the first two steps names a built-in provider, the catalog is not used: with `default_provider = "openai"`, `--model mine` asks OpenAI for `mine`. To use the catalog then, name it with `--provider oms-catalog` or `--model oms-catalog/<provider>/<model>`. A catalog that is needed and cannot be used is an error.
+
+A name in front of the model, as in `--model openai/gpt-5`, means the built-in provider. Only if `default_provider` is `oms-catalog`, or the open session runs on the catalog, a provider in the catalog with that name comes first.
+
+`default_model` is used for the provider in the config, also if you name that provider again without a model.
+
+An endpoint is for one provider only:
+
+- `endpoint_override` in `config.toml` is for the provider in the config, and with the catalog only for the provider of `default_model` in it. Other providers use their own server.
+- `--endpoint` wins over it. If you switch to another provider in the terminal UI, the endpoint does not come along, and it is used again when you switch back.
+- An endpoint from the environment, for example `OPENAI_BASE_URL` or `AWS_BEDROCK_ENDPOINT`, counts only without one of these two.
+
+A running session keeps its provider, model and server when you change the mode, a setting or the goal, when you use `/reload`, and with `acp` also in `session/load` and `session/fork`. If the catalog no longer has the model, or has another server for it, the session stops with an error until you choose a model again.
 
 ## Subagents
 
@@ -229,7 +252,7 @@ An address on the command line replaces both of the config. If the connection fa
 
 - The rules of the mesh say what another machine may do on yours, and nothing is allowed without one. `/swarm policy` shows them.
 - A subagent that somebody on another machine starts on yours can only read the workspace. It gets nothing from the board, and with `--auto-approve` everything that needs an approval is denied. It uses the model of your agent, and whoever starts it cannot choose another one. Still, it can send away what it reads, so give `spawn-worker` only to machines that you trust.
-- Your agent can write to members of other machines without a question. Starting something there needs your approval, and so does changing the rules of the mesh. With `--yolo` and `--auto-approve` nobody would ask you, so the agent can do neither, and you use `/swarm`.
+- Your agent can write to members of other machines without a question. Starting something there needs your approval, and so does changing the rules of the mesh. With `--yolo` and `--auto-approve` nobody would ask you, so the agent can do neither, nor start a subagent with another provider, and you use `/swarm`.
 - The invitation is read only from `OMS_MESH_INVITE`, is never written to `config.toml`, and is redacted like an API key.
 
 The [documentation of oms-mesh](https://github.com/Oh-My-Soup/oms-mesh) explains the rules, how to use a separate router, and the limits.
@@ -295,7 +318,7 @@ oms-next store profile --context "project:$PWD"
 
 Run these in the project where you will use the tool. The default context, `user`, applies only when you start `oms-next` in your home directory.
 
-An installed module cannot replace a built-in tool. If one of its tools has the name of a built-in tool, `oms-next` skips the whole module and says so, or does not start if you asked for the module with `--module`. To use the module, leave the built-in tool out with `--tools`, or build without it.
+An installed module cannot replace a built-in tool. If one of its tools has the name of a built-in tool, `oms-next` skips the whole module and says so. If you asked for the module with `--module`, no session starts: `run` ends with an error, and the terminal UI opens without a session and says why. To use the module, leave the built-in tool out with `--tools`, or build without it.
 
 | Command | Description |
 | --- | --- |

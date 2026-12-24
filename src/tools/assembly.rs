@@ -39,7 +39,7 @@ pub(crate) struct AssembledTools {
 }
 
 /// Whether a session with this selection gets the tools of `pack`, if they are compiled in.
-#[cfg(feature = "mesh")]
+#[cfg(any(feature = "mesh", feature = "tool-board"))]
 pub(crate) fn has_tool_pack(preset: &ToolPackPreset, pack: &str) -> bool {
     requested_tool_packs(preset, &mut Vec::new()).contains(&pack)
 }

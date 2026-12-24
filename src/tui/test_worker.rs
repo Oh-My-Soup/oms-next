@@ -31,6 +31,7 @@ use super::{
 use crate::{
     config::{MemoryBackendChoice, ObserverChoice, OmsNextConfig, ToolPackPreset},
     mesh_options::MeshOptions,
+    providers::Routing,
     runtime_stack::{ActiveRuntimeStack, MeshKeeper, RuntimeLaunchOptions},
 };
 
@@ -80,6 +81,7 @@ impl TestWorker {
             model_override: Some("first".to_owned()),
             endpoint_override: Some(serve_answers()),
             thinking_effort_override: None,
+            routing: Routing::default(),
             tools_override: Some(ToolPackPreset::None),
             memory_override: None,
             observer_override: None,
@@ -116,6 +118,7 @@ impl TestWorker {
             seen_notices: Vec::new(),
             applied_change: 0,
             setting_problem: None,
+            unsaved: Vec::new(),
             sent_settings: None,
         };
         Self {

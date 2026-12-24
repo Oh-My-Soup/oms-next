@@ -1,9 +1,9 @@
 //! `OpenAI` provider behind a scoped credential broker.
 
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 
 use oms_contracts::{RedirectPolicy, SecretHandleId, SessionId};
-use oms_model_catalog::{default_oms_agent_dir, load_live_model_from_agent_dir};
+use oms_model_catalog::LoadedLiveModelProfile;
 use oms_provider_openai::{
     AnyOpenAiProvider, ChatCompletionsCompat, OpenAiApiKind, OpenAiChatCompletionsConfig,
     OpenAiChatCompletionsProvider, OpenAiResponsesConfig, OpenAiResponsesProvider,
@@ -26,6 +26,8 @@ use super::{
 };
 use crate::config::OmsResult;
 
+/// Build the provider of `catalog_model`, with the key that was loaded with it. Without one,
+/// `spec` is a model of `OpenAI` itself.
 pub(super) fn build_openai_provider(
     spec: &ResolvedProviderSpec,
     epochs: LiveEpochFence,
@@ -33,31 +35,11 @@ pub(super) fn build_openai_provider(
     session_id: SessionId,
     system_instructions: Option<String>,
     thinking_hook: Option<ThinkingDeltaHook>,
-    oms_agent_dir: Option<&Path>,
+    catalog_model: Option<LoadedLiveModelProfile>,
 ) -> OmsResult<BuiltProvider> {
     let epoch_provider: Arc<dyn EpochProvider> = Arc::new(epochs.clone());
 
-    if spec.from_oms_catalog {
-        let dir = oms_agent_dir
-            .map(Path::to_path_buf)
-            .or_else(default_oms_agent_dir)
-            .ok_or_else(|| "cannot resolve `~/.oms/agent` catalog directory".to_owned())?;
-        // The effort is set below. Here an effort that the catalog does not know would fail.
-        let selector = format!("{}/{}", spec.provider_id, spec.model_id);
-        let mut loaded = load_live_model_from_agent_dir(&dir, Some(&selector), Some(epochs))
-            .map_err(|error| {
-                format!("failed to load brokered live model from `~/.oms/agent`: {error}")
-            })?;
-        // Another provider's key must not go to the endpoint of this one.
-        if loaded.profile.provider_id != spec.provider_id
-            || loaded.profile.model_id != spec.model_id
-        {
-            return Err(format!(
-                "the catalog in `~/.oms/agent` maps `{selector}` to `{}/{}`; select that model instead",
-                loaded.profile.provider_id, loaded.profile.model_id
-            ));
-        }
-
+    if let Some(mut loaded) = catalog_model {
         let desired_url = match loaded.profile.api_kind {
             OpenAiApiKind::ChatCompletions => resolve_chat_completions_endpoint(&spec.endpoint_url),
             OpenAiApiKind::Responses => resolve_responses_endpoint(&spec.endpoint_url),

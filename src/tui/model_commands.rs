@@ -13,7 +13,7 @@ use crate::{
     modules::format_enable_hint,
     providers::{
         ProviderKind, ProviderStatus, ResolvedProviderSpec, choose_model, choose_provider,
-        discover_provider_statuses, provider_name, spec_supports_thinking_effort,
+        discover_provider_statuses, spec_supports_thinking_effort,
     },
 };
 
@@ -32,8 +32,7 @@ pub(super) async fn handle_model_command(
     }
 
     let mut change = StackChange::none(state);
-    let current = current_provider(state);
-    match choose_model(&mut change.cfg, &mut change.opts, arg, current) {
+    match choose_model(&change.cfg, &mut change.opts, arg) {
         Ok(effort) => change.effort = effort.as_deref().and_then(ThinkingEffort::parse),
         Err(problem) => {
             state.ui.warning("MODEL", problem).await;
@@ -209,15 +208,6 @@ async fn warn_if_effort_is_ignored(state: &TuiWorkerState) {
     }
 }
 
-/// The name of the provider in use, or of the one that the user chose while none runs.
-fn current_provider(state: &TuiWorkerState) -> Option<&'static str> {
-    if let Some(live) = &state.active {
-        return Some(live.stack.provider_spec.provider_name());
-    }
-    let chosen = state.opts.provider_override.as_deref()?;
-    Some(provider_name(ProviderKind::parse(chosen)?, chosen))
-}
-
 pub(super) async fn handle_provider_command(
     state: &mut TuiWorkerState,
     arg: &str,
@@ -246,12 +236,11 @@ pub(super) async fn handle_provider_command(
         return false;
     }
 
-    let name = provider_name(kind, arg);
     let mut change = StackChange::none(state);
-    let current = current_provider(state);
-    choose_provider(&mut change.cfg, &mut change.opts, name, current);
-    // The catalog names its own default model.
-    change.opts.model_override = (name == kind.as_str()).then(|| kind.default_model().to_owned());
+    if let Err(problem) = choose_provider(&change.cfg, &mut change.opts, arg) {
+        state.ui.warning(CODE, problem).await;
+        return false;
+    }
     switch_model(state, change, CODE, shutdown_rx).await
 }
 

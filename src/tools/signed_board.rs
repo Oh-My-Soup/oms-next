@@ -1,4 +1,4 @@
-//! The board for a subagent, which writes there under its own name whatever it says about itself.
+//! The board for an agent, which writes there under its own name whatever it says about itself.
 
 use std::sync::Arc;
 
@@ -10,7 +10,7 @@ use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use oms_tool_board::BOARD_TOOL_ID;
 use serde_json::Value;
 
-use crate::tools::BoardIdentity;
+use super::BoardIdentity;
 
 /// Everything else in a call that says or proves who is writing.
 const OTHER_IDENTITY_FIELDS: [&str; 12] = [

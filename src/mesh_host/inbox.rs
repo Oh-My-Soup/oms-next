@@ -3,6 +3,8 @@
 //! Nobody interrupts an agent that works. What others write to it waits, and reaches the model at
 //! its next step: behind the output of a tool or behind the prompt of a turn.
 
+#[cfg(feature = "frontend-tui")]
+use std::collections::BTreeSet;
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -30,11 +32,30 @@ const MAX_BATCH_BYTES: usize = 64 * 1024;
 const MAX_WAITING_BYTES: usize = 4 * 1024 * 1024;
 /// Length of the code of a session, in hexadecimal digits.
 const CODE_DIGITS: usize = 32;
+/// What stands in front of the code.
+const HEADER_START: &str = "Messages from the swarm [";
+/// Stands where a code was.
+pub(super) const REMOVED_CODE: &str = "[removed]";
 
 /// The line in front of messages. Whoever writes a message, a file or a web page does not know the
 /// code, so nobody can write this line for them.
 pub(super) fn mail_header(code: &str) -> String {
-    format!("Messages from the swarm [{code}]:")
+    format!("{HEADER_START}{code}]:")
+}
+
+/// `text` without the codes of all messages in it, for a file that others can read.
+#[cfg(feature = "frontend-tui")]
+pub(crate) fn without_mail_codes(text: &str) -> String {
+    let codes: BTreeSet<&str> = text
+        .split(HEADER_START)
+        .skip(1)
+        .filter_map(|rest| rest.split_once("]:"))
+        .map(|(code, _)| code)
+        .filter(|code| code.len() == CODE_DIGITS && code.chars().all(|ch| ch.is_ascii_hexdigit()))
+        .collect();
+    codes.into_iter().fold(text.to_owned(), |text, code| {
+        text.replace(code, REMOVED_CODE)
+    })
 }
 
 /// `text` with messages in it, below the line and the note that tell the model what it is.
@@ -161,7 +182,14 @@ impl Inbox {
 
     /// `text` without the code of this session, for everybody else.
     pub(super) fn without_code(&self, text: &str) -> String {
-        text.replace(&self.code(), "[removed]")
+        text.replace(&self.code(), REMOVED_CODE)
+    }
+
+    /// Note who wrote a message that the agent got without this inbox, because it waited for it.
+    pub(super) fn heard_from(&self, from: &MemberAddress) {
+        if self.is_lead(from) {
+            self.relayed.reset();
+        }
     }
 
     /// Whether `from` is the main agent or the user of this node.
@@ -197,9 +225,7 @@ impl Inbox {
                 missed: turn.missed,
             }),
             MemberEvent::Steer(SteerNote { from, note }) => {
-                if self.is_lead(&from) {
-                    self.relayed.reset();
-                }
+                self.heard_from(&from);
                 let text = shortened(
                     format!(
                         "Instruction from {}, which comes before everything else that you are doing:\n{}",
@@ -214,8 +240,8 @@ impl Inbox {
     }
 
     fn add(&self, Unread { messages, missed }: Unread) {
-        if messages.iter().any(|message| self.is_lead(&message.from)) {
-            self.relayed.reset();
+        for message in &messages {
+            self.heard_from(&message.from);
         }
         let texts: Vec<_> = messages
             .iter()
@@ -306,26 +332,7 @@ pub(super) fn shortened(mut text: String, max_bytes: usize) -> String {
     text
 }
 
-/// Take `code` out of all texts in `value`.
-fn remove_code(value: &mut Value, code: &str) {
-    match value {
-        Value::String(text) if text.contains(code) => *text = text.replace(code, "[removed]"),
-        Value::Array(items) => {
-            for item in items {
-                remove_code(item, code);
-            }
-        }
-        Value::Object(fields) => {
-            for item in fields.values_mut() {
-                remove_code(item, code);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// A tool that also brings along what others have written to its agent in the meantime. It never
-/// gets the code that marks these messages, whatever the model writes.
+/// A tool that also brings along what others have written to its agent in the meantime.
 pub(super) struct WithMail {
     tool: Arc<dyn Tool>,
     inbox: Arc<Inbox>,
@@ -353,10 +360,9 @@ impl Tool for WithMail {
 
     async fn execute(
         &self,
-        mut invocation: ToolInvocation,
+        invocation: ToolInvocation,
         ctx: ToolExecutionContext,
     ) -> Result<ToolOutput, SdkError> {
-        remove_code(&mut invocation.arguments_json, &self.inbox.code());
         let cancel = ctx.cancel.clone();
         let mut output = self.tool.execute(invocation, ctx).await?;
         // The model does not read the output of a call that was cancelled.
@@ -379,7 +385,6 @@ mod tests {
         one::{MeshOne, MeshOneConfig},
         text::Label,
     };
-    use serde_json::json;
 
     use super::*;
     use crate::mesh_host::relayed_turns::MAX_RELAYED_TURNS;
@@ -465,13 +470,13 @@ mod tests {
         assert!(text.contains("no authority of the user"), "{text}");
         assert!(text.ends_with("\n\nthe build is green"), "{text}");
 
-        let mut arguments = json!({"text": format!("a {code} b"), "list": [{"x": code}], "n": 1});
-        remove_code(&mut arguments, &code);
-        assert_eq!(
-            arguments,
-            json!({"text": "a [removed] b", "list": [{"x": "[removed]"}], "n": 1})
-        );
-        assert_eq!(mine.without_code(&code), "[removed]");
+        assert_eq!(mine.without_code(&code), REMOVED_CODE);
+        #[cfg(feature = "frontend-tui")]
+        {
+            let shown = without_mail_codes(&format!("{text}\nIt was {code}. {HEADER_START}x]:"));
+            assert!(!shown.contains(&code), "{shown}");
+            assert!(shown.ends_with("It was [removed]. Messages from the swarm [x]:"));
+        }
 
         mine.clear().unwrap();
         assert_ne!(mine.code(), code, "the next session has another code");

@@ -10,6 +10,8 @@
 
 #![forbid(unsafe_code)]
 
+mod catalog;
+mod choice;
 #[cfg(any(
     feature = "provider-openai",
     feature = "provider-anthropic",
@@ -41,6 +43,7 @@ mod replay;
 mod resolution;
 #[cfg(any(feature = "frontend-tui", feature = "mesh"))]
 mod switch;
+mod target;
 
 #[cfg(feature = "provider-anthropic")]
 mod anthropic;
@@ -61,7 +64,7 @@ mod vertex;
 #[cfg(feature = "provider-xai")]
 mod xai;
 
-use std::{fmt, path::Path, sync::Arc};
+use std::{fmt, sync::Arc};
 
 use oms_contracts::{CapabilitySpec, SessionId};
 use oms_sdk::Provider;
@@ -72,18 +75,18 @@ use oms_storage_sqlite::SqliteSessionStore;
 pub(crate) use self::discovery::{aws_credential_process_allowed, non_empty_env};
 #[cfg(feature = "observer-observational")]
 pub(crate) use self::endpoints::hide_url_secrets;
-pub(crate) use self::resolution::{ResolvedProviderSpec, resolve_active_provider_spec_with_effort};
+pub(crate) use self::resolution::{ResolvedProviderSpec, ResolvedTarget, resolve_target};
 #[cfg(any(feature = "frontend-tui", feature = "mesh"))]
 pub(crate) use self::switch::choose_model;
 pub use self::{
     discovery::{ProviderStatus, discover_provider_statuses},
     kind::ProviderKind,
     model_target::parse_model_target,
+    target::Routing,
 };
 #[cfg(feature = "frontend-tui")]
 pub(crate) use self::{
-    kind::{provider_name, spec_supports_thinking_effort},
-    model_target::parse_model_target_for_provider,
+    kind::spec_supports_thinking_effort, model_target::parse_model_target_for_provider,
     switch::choose_provider,
 };
 use crate::config::OmsResult;
@@ -127,13 +130,6 @@ impl fmt::Debug for BuiltProvider {
 /// Instantiate the resolved Slot 1 provider behind a scoped HTTP (or AWS `SigV4`) credential
 /// broker with `RedirectPolicy::DenyAll` and streaming secret redaction.
 #[cfg_attr(
-    not(feature = "provider-openai"),
-    expect(
-        unused_variables,
-        reason = "only the OpenAI provider reads the catalog directory"
-    )
-)]
-#[cfg_attr(
     not(any(
         feature = "provider-ollama",
         feature = "provider-openai",
@@ -142,18 +138,24 @@ impl fmt::Debug for BuiltProvider {
     )),
     expect(
         clippy::needless_pass_by_value,
+        unused_variables,
         reason = "only these providers keep the thinking hook"
     )
 )]
 pub(crate) fn build_provider(
-    spec: &ResolvedProviderSpec,
+    resolved: ResolvedTarget,
     epochs: LiveEpochFence,
     store: SqliteSessionStore,
     session_id: SessionId,
     system_instructions: Option<String>,
     thinking_hook: Option<ThinkingDeltaHook>,
-    oms_agent_dir: Option<&Path>,
 ) -> OmsResult<BuiltProvider> {
+    let ResolvedTarget {
+        target,
+        #[cfg(feature = "provider-openai")]
+        catalog_model,
+    } = resolved;
+    let spec = &target.spec;
     match spec.kind {
         #[cfg(feature = "provider-openai")]
         ProviderKind::OpenAi => openai::build_openai_provider(
@@ -163,7 +165,7 @@ pub(crate) fn build_provider(
             session_id,
             system_instructions,
             thinking_hook,
-            oms_agent_dir,
+            catalog_model.map(|model| *model),
         ),
         #[cfg(feature = "provider-anthropic")]
         ProviderKind::Anthropic => anthropic::build_anthropic_provider(

@@ -8,6 +8,7 @@ use crate::{
         OmsNextConfig, ToolPackPreset,
     },
     mesh_options::MeshOptions,
+    providers::Routing,
 };
 
 /// Options controlling how a durable session is started or resumed.
@@ -23,6 +24,9 @@ pub struct RuntimeLaunchOptions {
     pub model_override: Option<String>,
     pub endpoint_override: Option<String>,
     pub thinking_effort_override: Option<String>,
+    /// What the session already runs on. It wins over the provider, the model and the endpoint
+    /// here and in the config.
+    pub routing: Routing,
     pub tools_override: Option<ToolPackPreset>,
     pub memory_override: Option<MemoryBackendChoice>,
     pub observer_override: Option<ObserverChoice>,

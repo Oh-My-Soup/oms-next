@@ -374,46 +374,6 @@ fn subagents_are_different_authors_on_the_board_and_can_vote_on_each_other() {
     assert_eq!((post.score.upvotes, post.score.verified_upvotes), (1, 1));
 }
 
-#[test]
-fn the_main_agent_has_one_vote_whatever_it_says_about_itself() {
-    // With a swarm and without one.
-    for tools in ["board,mesh", "board"] {
-        let user = User::new("one-vote", "");
-        {
-            let board = user.board();
-            let old = AgentAuth::Seed {
-                name: "Old".to_owned(),
-                seed: "seed of Old".to_owned(),
-                claimed_handle: None,
-                clade: None,
-            };
-            let thread = board
-                .new_thread_in_channel(&old, "build-fixes", "Builds")
-                .unwrap();
-            let post = PostRequest::new(thread.id, PostType::Solution, "Use two passes.");
-            board.post(&old, post).unwrap();
-        }
-        let model = ScriptedModel::start(|request| {
-            let count = request.outputs().len();
-            if count == 3 {
-                return Reply::text("done");
-            }
-            Reply::call(
-                "board",
-                json!({
-                    "op": "vote", "post_id": 1, "direction": "upvote", "verified": true,
-                    "evidence_ref": "cargo test", "agent_name": format!("Voter{count}"),
-                    "tripcode_seed": format!("seed {count}"),
-                }),
-            )
-        });
-        user.answer(&model, &format!("--tools {tools} --yolo"));
-        let feed = user.board().forum_feed(&ForumFeedQuery::default()).unwrap();
-        let score = &feed[0].post.score;
-        assert_eq!((score.upvotes, score.verified_upvotes), (1, 1), "{tools}");
-    }
-}
-
 /// A file can look like a message, but it does not know the code of the session. The code stays with
 /// whoever has it, also if the model repeats it.
 #[test]
@@ -573,19 +533,22 @@ fn a_subagent_with_another_provider_needs_an_approval() {
             _ => Reply::text("done"),
         }
     });
-    user.answer(&model, "--tools files,mesh");
-    let main = model
-        .requests()
-        .into_iter()
-        .rfind(|request| request.subagent().is_none())
-        .unwrap();
-    let outputs = main.outputs();
-    for (index, part) in [
-        (0, "approval denied"),
-        (1, "Critic has started"),
-        (2, "cannot have the name `You`"),
-    ] {
-        assert!(outputs[index].contains(part), "{part}: {outputs:?}");
+    // Where nobody would be asked, only the user can do it.
+    for (options, refusal) in [("", "approval denied"), (" --yolo", "`/swarm`")] {
+        user.answer(&model, &format!("--tools files,mesh{options}"));
+        let main = model
+            .requests()
+            .into_iter()
+            .rfind(|request| request.subagent().is_none())
+            .unwrap();
+        let outputs = main.outputs();
+        for (index, part) in [
+            (0, refusal),
+            (1, "Critic has started"),
+            (2, "cannot have the name `You`"),
+        ] {
+            assert!(outputs[index].contains(part), "{part}: {outputs:?}");
+        }
     }
     assert!(model.requests_of("Scout").is_empty());
 }

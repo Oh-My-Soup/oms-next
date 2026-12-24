@@ -10,7 +10,9 @@ use std::{
 use oms_frontend_tui::NoticeLevel;
 use oms_mesh::{
     address::{ChannelName, MemberAddress, MemberId},
-    channels::{BusEvent, BusMessage, ChannelBus, Destination, MAILBOX_CAPACITY, MessageId},
+    channels::{
+        BusEvent, BusMessage, ChannelBus, Destination, MAILBOX_CAPACITY, Mention, MessageId,
+    },
     command::message_text,
     identity::NodeId,
     roster::{ChannelRecord, MemberRecord, MemberState},
@@ -42,7 +44,7 @@ const MAX_UNREAD: usize = MAILBOX_CAPACITY / 2;
 /// Most messages of this node whose answers are recognized.
 const MAX_QUESTIONS: usize = 1024;
 /// In front of every line of a text behind the first one, so that it does not look like a line of
-/// the program.
+/// the program. The interface repeats the mark if it has to break such a line.
 const NEXT_LINE: &str = "\n│ ";
 /// How the automatic answer of a turn begins that has failed.
 const FAILURE: &str = "[the turn failed: ";
@@ -166,7 +168,7 @@ impl SwarmDesk {
 /// What a line is about. Each kind has a limit of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    /// What a subagent on this node has done. There is no limit for it.
+    /// What a subagent on this node has done for a member of this node. There is no limit for it.
     Result,
     /// What members do and write to each other, and everything of this sort from other nodes.
     News,
@@ -378,6 +380,17 @@ impl Reporter {
         })
     }
 
+    /// Whether a message goes to a member of this node, and to nobody else in particular. An
+    /// automatic answer in a channel names whoever has asked.
+    fn is_for_here(&self, message: &BusMessage) -> bool {
+        let recipient = match (&message.to, &message.mentions[..]) {
+            (Destination::Member(member), _)
+            | (Destination::Channel(_), [Mention::Member(member)]) => member,
+            (Destination::Channel(_), _) => return false,
+        };
+        recipient.node == self.bus.node()
+    }
+
     fn message(
         &mut self,
         message: &BusMessage,
@@ -422,7 +435,8 @@ impl Reporter {
             Destination::Member(to) if *to == operator => (format!("{name} → you"), true),
             Destination::Member(to) => (format!("{name} → {}", name_of(&self.bus, to)), false),
         };
-        let kind = if is_answer && is_from_here {
+        // Another node can ask a subagent here under many names, and each one gets an answer.
+        let kind = if is_answer && is_from_here && self.is_for_here(message) {
             Kind::Result
         } else if is_for_user {
             Kind::Letter
@@ -431,19 +445,20 @@ impl Reporter {
         };
         if let Some(reason) = failure {
             let reason = excerpt(reason.trim_end_matches(']'), LETTER_CHARS);
-            let text = format!("{place} has failed: {reason}");
+            let text = format!("{place} has failed:\n{reason}");
             return Some(Line::new(NoticeLevel::Warning, kind, text));
         }
-        let (text, is_cut) = if is_for_user {
-            start_of_letter(text)
+        // A long text begins on a line of its own, so that all of it has the mark.
+        let (gap, (text, is_cut)) = if is_for_user {
+            ("\n", start_of_letter(text))
         } else {
-            (excerpt(text, QUOTE_CHARS), false)
+            (" ", (excerpt(text, QUOTE_CHARS), false))
         };
         let line = if is_answer {
-            let text = format!("{place} has finished: {text}");
+            let text = format!("{place} has finished:{gap}{text}");
             Line::new(NoticeLevel::Success, kind, text)
         } else {
-            Line::new(NoticeLevel::Info, kind, format!("{place}: {text}"))
+            Line::new(NoticeLevel::Info, kind, format!("{place}:{gap}{text}"))
         };
         Some(Line { is_cut, ..line })
     }
@@ -605,7 +620,7 @@ mod tests {
         assert!(!pace.has_left_out());
     }
 
-    /// A message from another node that claims to be an automatic answer.
+    /// A message with the flag of an automatic answer, which another node can set on anything.
     fn claimed_answer(
         from: &MemberAddress,
         to: Destination,
@@ -666,6 +681,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn answers_of_a_subagent_to_another_node_count() {
+        let mesh = MeshOne::start(MeshOneConfig::in_memory()).await.unwrap();
+        let bus = mesh.bus();
+        let mut reporter = Reporter::new(bus.clone());
+        let elsewhere = MeshIdentity::from_secret_bytes(&[7; 32]).node_id();
+        let scout = bus.address(&"Scout".parse().unwrap());
+        let here = bus.address(&MemberId::main());
+        let there = MemberAddress::new(elsewhere, "main".parse().unwrap());
+        for (asker, kind) in [(here, Kind::Result), (there, Kind::News)] {
+            let direct = claimed_answer(&scout, Destination::Member(asker.clone()), 1, None);
+            let to_main = Destination::Channel(ChannelName::main());
+            let mut in_channel = claimed_answer(&scout, to_main, 2, None);
+            if let BusEvent::Message(message) = &mut in_channel {
+                std::sync::Arc::make_mut(message)
+                    .mentions
+                    .push(Mention::Member(asker));
+            }
+            for event in [direct, in_channel] {
+                let line = reporter.line(&event, |_| false).unwrap();
+                assert!(line.text.contains("has finished"), "{line:?}");
+                assert_eq!(line.kind, kind, "{line:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn only_what_the_user_does_not_know_and_wants_to_see_is_news() {
         let mesh = MeshOne::start(MeshOneConfig::in_memory()).await.unwrap();
         let bus = mesh.bus();
@@ -689,7 +730,7 @@ mod tests {
                 "Scout",
                 "operator",
                 true,
-                Some((letter, "Scout → you: hello")),
+                Some((letter, "Scout → you:\nhello")),
             ),
             ("Scout", "main", true, Some((news, "Scout → main: hello"))),
             // Only the user is `you`.

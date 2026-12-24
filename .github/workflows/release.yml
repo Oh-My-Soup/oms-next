@@ -18,8 +18,43 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Chooses the commits of the siblings once, so every program is built from the same code, also when
+  # a failed build runs again later.
+  sources:
+    name: Sibling commits
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      siblings: ${{ steps.commits.outputs.siblings }}
+    steps:
+      - uses: $/.github/actions/setup
+        with:
+          cache: "false"
+          siblings: >-
+            oms-contracts oms-engine oms-platform oms-store-dev
+            oms-frontend-acp oms-frontend-tui
+            oms-mesh
+            oms-memory-mnemopi oms-middleware-core oms-observer-observational
+            oms-provider-anthropic oms-provider-azure oms-provider-bedrock oms-provider-google
+            oms-provider-ollama oms-provider-openai oms-provider-openrouter oms-provider-vertex
+            oms-provider-xai
+            oms-tool-board oms-tool-browser oms-tool-dap oms-tool-desktop oms-tool-edit oms-tool-files oms-tool-lsp
+            oms-tool-mcp-bridge oms-tool-re-disasm oms-tool-shell oms-tool-ssh
+
+      - name: Record the commits
+        id: commits
+        shell: bash
+        run: |
+          siblings=""
+          for git_dir in */.git; do
+            repo="${git_dir%/.git}"
+            if [[ "$repo" != oms-next ]]; then siblings+=" $repo@$(git -C "$repo" rev-parse HEAD)"; fi
+          done
+          echo "siblings=${siblings# }" | tee -a "$GITHUB_OUTPUT"
+
   build:
     name: ${{ matrix.target }}
+    needs: sources
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
@@ -44,16 +79,7 @@ jobs:
       - uses: $/.github/actions/setup
         with:
           cache: "false"
-          siblings: >-
-            oms-contracts oms-engine oms-platform oms-store-dev
-            oms-frontend-acp oms-frontend-tui
-            oms-mesh
-            oms-memory-mnemopi oms-middleware-core oms-observer-observational
-            oms-provider-anthropic oms-provider-azure oms-provider-bedrock oms-provider-google
-            oms-provider-ollama oms-provider-openai oms-provider-openrouter oms-provider-vertex
-            oms-provider-xai
-            oms-tool-board oms-tool-browser oms-tool-dap oms-tool-desktop oms-tool-edit oms-tool-files oms-tool-lsp
-            oms-tool-mcp-bridge oms-tool-re-disasm oms-tool-shell oms-tool-ssh
+          siblings: ${{ needs.sources.outputs.siblings }}
 
       - name: Build
         run: |
@@ -75,7 +101,12 @@ jobs:
             archive="$PACKAGE.tar.gz"
             tar -czf "$archive" "$PACKAGE"
           fi
-          "$PACKAGE/oms-next" --version
+          version="$("$PACKAGE/oms-next" --version)"
+          echo "$version"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$version" != *" ${GITHUB_REF_NAME#v}" ]]; then
+            echo "error: the tag is $GITHUB_REF_NAME, but the program is $version" >&2
+            exit 1
+          fi
           openssl dgst -sha256 -r "$archive" > "$archive.sha256"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

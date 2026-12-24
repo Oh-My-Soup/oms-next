@@ -3,8 +3,8 @@
 use std::sync::{Arc, Weak};
 
 use oms_mesh::{
-    address::MemberId,
-    channels::{MemberEvent, MemberHandle, TurnOutcome},
+    address::{MemberId, Recipient},
+    channels::{MemberEvent, MemberHandle, OutgoingMessage, TurnOutcome},
     roster::MemberRecord,
 };
 use oms_runtime::RuntimeError;
@@ -64,6 +64,10 @@ async fn next_task(swarm: &Weak<Swarm>, member: &MemberHandle, inbox: &Inbox) ->
     loop {
         let event = member.next_event().await?;
         let (permit, task) = (inbox.permit(&event), task_text(&event));
+        let instructor = match &event {
+            MemberEvent::Steer(note) => Some(note.from.clone()),
+            MemberEvent::Wake(_) => None,
+        };
         inbox.take_in(event);
         if permit == Permit::Granted {
             return Some(task);
@@ -76,6 +80,15 @@ async fn next_task(swarm: &Weak<Swarm>, member: &MemberHandle, inbox: &Inbox) ->
             report(swarm, [problem]);
         }
         let reason = "subagents have started too many turns for each other, and wait for a message of `main` or `operator`";
+        // Whoever asks gets the failure of the turn, but an instruction is no question.
+        if let Some(from) = instructor {
+            let text = format!("Your instruction waits, because {reason}.");
+            if let Ok(text) = text.parse() {
+                let message = OutgoingMessage::new(Recipient::Member(from.into()), text);
+                // Somebody who has ended does not need it.
+                member.send(message).await.ok();
+            }
+        }
         member
             .finish_turn(TurnOutcome::Failed(reason.to_owned()))
             .await;
@@ -280,4 +293,59 @@ async fn work(
         }
     }
     end_session(swarm, member.id(), stack).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use oms_mesh::{
+        caps::MeshCap,
+        channels::{MemberSpec, WaitRequest},
+        one::{MeshOne, MeshOneConfig},
+        text::Label,
+    };
+
+    use super::*;
+    use crate::mesh_host::relayed_turns::RelayedTurns;
+
+    #[tokio::test]
+    async fn whoever_instructs_a_subagent_beyond_the_limit_hears_that_it_waits() {
+        let mesh = MeshOne::start(MeshOneConfig::in_memory()).await.unwrap();
+        let bus = mesh.bus();
+        let names: [MemberId; 2] = ["Lead", "Scout"].map(|name| name.parse().unwrap());
+        let [lead_name, scout_name] = &names;
+        let main = bus.register(MemberSpec::main()).unwrap();
+        let lead = bus
+            .register(MemberSpec {
+                capabilities: MeshCap::ALL,
+                ..MemberSpec::worker(lead_name.clone(), Label::default())
+            })
+            .unwrap();
+        let scout = bus
+            .register(MemberSpec {
+                spawned_by: Some(lead.address().clone()),
+                ..MemberSpec::worker(scout_name.clone(), Label::default())
+            })
+            .unwrap();
+        let relayed = Arc::new(RelayedTurns::default());
+        while relayed.request() == Permit::Granted {}
+        let inbox = Inbox::new(bus.clone(), scout_name.clone(), relayed).unwrap();
+
+        let ended = Weak::new();
+        let instruct = async {
+            let scout = "Scout".parse().unwrap();
+            let note = "look again".parse().unwrap();
+            bus.steer(lead_name, &scout, note).await.unwrap();
+            let limit = Duration::from_secs(20);
+            let answer = lead.wait(WaitRequest::for_anyone(limit)).await.unwrap();
+            let text = answer.unwrap().body.as_str().to_owned();
+            assert!(text.contains("Your instruction waits"), "{text}");
+            let go_on = OutgoingMessage::new("Scout".parse().unwrap(), "go on".parse().unwrap());
+            main.send(go_on).await.unwrap();
+        };
+        let (task, ()) = tokio::join!(next_task(&ended, &scout, &inbox), instruct);
+        assert_eq!(task.as_deref(), Some("go on"));
+        assert!(inbox.next_batch().text().contains("look again"));
+    }
 }

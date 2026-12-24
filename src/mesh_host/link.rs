@@ -4,11 +4,12 @@
 use std::sync::{Arc, Weak};
 
 use oms_mesh::address::MemberId;
-use oms_sdk::Tool;
+use oms_sdk::{Middleware, Tool};
 use oms_security_runtime::StreamingLiteralRedactor;
 
 use super::{
     briefing::mail_rules,
+    code_filter::CodeFilter,
     inbox::{Inbox, WithMail},
     swarm::Swarm,
     tool::SwarmTool,
@@ -60,6 +61,12 @@ impl SwarmLink {
     /// `tool`, which then also brings along what others write to the agent while it works.
     pub(crate) fn with_mail(&self, tool: Arc<dyn Tool>) -> Arc<dyn Tool> {
         Arc::new(WithMail::new(tool, Arc::clone(&self.inbox)))
+    }
+
+    /// Takes the code of the messages out of every call before it is approved, also for the tools
+    /// of store modules.
+    pub(crate) fn code_filter(&self) -> Arc<dyn Middleware> {
+        Arc::new(CodeFilter::new(Arc::clone(&self.inbox)))
     }
 
     /// The tool `swarm`, also under its name `mesh`.

@@ -4,18 +4,18 @@ use std::{path::Path, sync::Arc};
 
 use oms_contracts::SessionId;
 use oms_kernel::AuthorityLayers;
-use oms_sdk::Tool;
+use oms_sdk::{Middleware, Tool};
 use oms_security_runtime::StreamingLiteralRedactor;
 
 use super::role::{Client, StackRole};
+#[cfg(feature = "tool-board")]
+use crate::tools::BoardIdentity;
 use crate::{
     config::{OmsResult, ToolPackPreset},
     mesh_host::{Agent, MainMember, Swarm, SwarmLink, may_delegate},
     mesh_options::MeshSettings,
     tools::has_tool_pack,
 };
-#[cfg(feature = "tool-board")]
-use crate::{mesh_host::sign_board, tools::BoardIdentity};
 
 /// Most requests to the model in one turn of a subagent. Nobody is there to tell it to go on.
 const SUBAGENT_TURN_STEPS: usize = 64;
@@ -97,33 +97,6 @@ impl<'a> StackRole<'a> {
         }
     }
 
-    /// Who the agent is on the board, if its pack has one. It cannot choose that, so it has one
-    /// vote on each post.
-    #[cfg(feature = "tool-board")]
-    pub(super) fn board_identity(
-        self,
-        data_dir: &Path,
-        workspace: &Path,
-        session_id: SessionId,
-        preset: &ToolPackPreset,
-    ) -> OmsResult<Option<BoardIdentity>> {
-        match self {
-            Self::Main(..) if has_tool_pack(preset, "board") => BoardIdentity::derive(
-                data_dir,
-                "main",
-                &[
-                    "oms-next main agent",
-                    &workspace.to_string_lossy(),
-                    &session_id.as_u64().to_string(),
-                ],
-            )
-            .map(Some)
-            .map_err(|error| format!("the agent has no name on the board: {error}")),
-            Self::Main(..) => Ok(None),
-            Self::Subagent(session) => Ok(session.board_identity.clone()),
-        }
-    }
-
     /// Find or start the swarm of the session. `approves_unseen` says that nobody is asked before
     /// a call runs. `notices` gets what the user should know.
     pub(super) async fn connect(
@@ -180,18 +153,8 @@ impl Connection<'_> {
             .map_or(Ok(()), |link| link.protect_secrets(redactor))
     }
 
-    /// `tool` as this agent has it: it brings along what others write to the agent, and the board
-    /// knows the agent by its `identity`.
-    pub(super) fn adapt(
-        &self,
-        tool: Arc<dyn Tool>,
-        #[cfg(feature = "tool-board")] identity: Option<&BoardIdentity>,
-    ) -> Arc<dyn Tool> {
-        #[cfg(feature = "tool-board")]
-        let tool = match identity {
-            Some(identity) => sign_board(tool, identity),
-            None => tool,
-        };
+    /// `tool`, which then also brings along what others write to the agent.
+    pub(super) fn adapt(&self, tool: Arc<dyn Tool>) -> Arc<dyn Tool> {
         match self.link() {
             Some(link) => link.with_mail(tool),
             None => tool,
@@ -201,6 +164,11 @@ impl Connection<'_> {
     /// The tools of the pack `mesh`.
     pub(super) fn tools(&self) -> Vec<Arc<dyn Tool>> {
         self.link().map_or_default(|link| link.tools().into())
+    }
+
+    /// Keeps the code of the agent's messages out of the calls of all its tools.
+    pub(super) fn code_filter(&self) -> Option<Arc<dyn Middleware>> {
+        self.link().map(SwarmLink::code_filter)
     }
 
     pub(super) const fn max_turn_steps(&self) -> Option<usize> {

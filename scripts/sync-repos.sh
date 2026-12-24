@@ -4,7 +4,7 @@
 # between repos.
 #
 # Usage: scripts/sync-repos.sh [--check]
-# With --check it changes nothing and fails if a repo differs.
+# With --check it writes no shared file and fails if a repo differs. Cargo can still write Cargo.lock.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."

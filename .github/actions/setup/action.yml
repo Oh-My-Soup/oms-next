@@ -4,7 +4,7 @@ description: Checks out the calling repo and its sibling repos, and installs Rus
 
 inputs:
   siblings:
-    description: Repos to clone next to the calling repo, separated by spaces
+    description: Repos to clone next to the calling repo, separated by spaces. `repo@commit` selects a commit
     default: ""
   cache:
     description: Restore and save the Cargo cache
@@ -22,15 +22,47 @@ runs:
       if: inputs.siblings != ''
       shell: bash
       env:
-        BRANCH: ${{ github.head_ref || github.ref_name }}
+        # The branch name of a fork says nothing about the siblings, so its base branch counts.
+        BRANCH: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.head_ref || github.base_ref || github.ref_name }}
         OWNER: ${{ github.repository_owner }}
         SIBLINGS: ${{ inputs.siblings }}
       run: |
-        # A sibling branch or tag with the same name wins, so a change across repos is tested together.
+        # Runs a Git command again after a failure. Status 2 of `ls-remote` is an answer: no such ref.
+        retry() {
+          local delay status
+          for delay in 5 15 45 ""; do
+            status=0
+            "$@" || status=$?
+            if ((status == 0 || status == 2)) || [[ -z "$delay" ]]; then return "$status"; fi
+            sleep "$delay"
+          done
+        }
+
+        # A sibling branch with the same name wins, so a change across repos is tested together.
+        # For a tag only a tag counts, because anybody with write access can push a branch of that name.
+        same_name="refs/heads/$BRANCH"
+        if [[ "$GITHUB_REF_TYPE" == tag ]]; then same_name="$GITHUB_REF"; fi
+
         for sibling in $SIBLINGS; do
-          url="https://github.com/$OWNER/$sibling"
-          git clone --quiet --depth 1 --branch "$BRANCH" "$url" 2>/dev/null ||
-            git clone --quiet --depth 1 "$url"
+          name="${sibling%@*}"
+          url="https://github.com/$OWNER/$name"
+          if [[ "$sibling" == *@* ]]; then
+            ref="${sibling#*@}"
+          else
+            ref="$same_name"
+            if [[ "$ref" != refs/heads/main ]]; then
+              status=0
+              retry git ls-remote --exit-code "$url" "$ref" >/dev/null || status=$?
+              case "$status" in
+                0) ;;
+                2) ref=refs/heads/main ;;
+                *) exit "$status" ;;
+              esac
+            fi
+          fi
+          git init --quiet "$name"
+          retry git -C "$name" fetch --quiet --depth 1 "$url" "$ref"
+          git -C "$name" checkout --quiet FETCH_HEAD
         done
 
     - name: Install Rust

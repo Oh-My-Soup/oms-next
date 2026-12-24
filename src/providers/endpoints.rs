@@ -29,9 +29,12 @@ fn default_endpoint_for_provider(kind: ProviderKind, model_id: &str) -> String {
                 let profile =
                     non_empty_env("AWS_PROFILE").or_else(|| non_empty_env("AWS_DEFAULT_PROFILE"));
                 let guardrail_id = non_empty_env("BEDROCK_GUARDRAIL_ID");
+                let named_region = base
+                    .as_deref()
+                    .and_then(oms_provider_bedrock::extract_aws_regional_bedrock_host_region);
                 let region = oms_provider_bedrock::resolve_bedrock_region(
                     model_id,
-                    None,
+                    named_region.as_deref(),
                     profile.as_deref(),
                     guardrail_id.as_deref(),
                     base.as_deref(),
@@ -41,10 +44,14 @@ fn default_endpoint_for_provider(kind: ProviderKind, model_id: &str) -> String {
                     model_id,
                     base.as_deref(),
                 )
+                // An address that is not valid must not lead to another server. The provider
+                // refuses it.
                 .unwrap_or_else(|_| {
-                    format!(
-                        "https://bedrock-runtime.{region}.amazonaws.com/model/{model_id}/converse-stream"
-                    )
+                    base.unwrap_or_else(|| {
+                        format!(
+                            "https://bedrock-runtime.{region}.amazonaws.com/model/{model_id}/converse-stream"
+                        )
+                    })
                 })
             }
             #[cfg(not(feature = "provider-bedrock"))]
@@ -260,21 +267,12 @@ pub(crate) fn hide_url_secrets(url: &str) -> String {
     shown
 }
 
+/// The endpoint of `kind`: the `explicit` one, or else the one in the environment or the default.
 pub(super) fn resolve_endpoint_for_spec(
     kind: ProviderKind,
     model_id: &str,
-    cli_endpoint: Option<&str>,
-    cfg_endpoint: Option<&str>,
+    explicit: Option<&str>,
 ) -> String {
-    let explicit = cli_endpoint
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            cfg_endpoint
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-        });
-
     match explicit {
         Some(raw) => match kind {
             ProviderKind::OpenAi => normalize_openai_endpoint(raw),

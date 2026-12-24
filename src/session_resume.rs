@@ -208,7 +208,7 @@ mod tests {
     use oms_store::project_context_scope;
 
     use super::*;
-    use crate::mesh_options::MeshOptions;
+    use crate::{mesh_options::MeshOptions, providers::Routing};
 
     /// Two workspaces with one data directory.
     struct Folders(PathBuf);
@@ -266,6 +266,7 @@ mod tests {
                 model_override: None,
                 endpoint_override: None,
                 thinking_effort_override: None,
+                routing: Routing::default(),
                 tools_override: None,
                 memory_override: None,
                 observer_override: None,
