@@ -238,7 +238,10 @@ pub(super) async fn run_prompt(
 
     // Acquire exclusive turn execution lock BEFORE subscribing to broadcast events or
     // claiming steering items so turns are strictly serialized with zero cross-turn leaks.
-    let mut stack = session.stack.lock().await;
+    let mut guard = session.stack.lock().await;
+    let Some(stack) = guard.as_mut() else {
+        return Err(AcpError::SessionNotFound(session.meta.session_id.clone()));
+    };
     let redactor = stack.redactor.clone();
     let sid = stack.session_id;
 
@@ -262,7 +265,7 @@ pub(super) async fn run_prompt(
     // Subscribe AFTER acquiring `stack` mutex and BEFORE starting `run_turn_cancellable`.
     let (done_tx, done_rx) = oneshot::channel::<()>();
     let event_task = tokio::spawn(forward_turn_events(
-        session.event_tx.subscribe(),
+        stack.coordinator.subscribe_events(),
         done_rx,
         event_tx.clone(),
         TurnEventFilter::new(sid, redactor.clone()),

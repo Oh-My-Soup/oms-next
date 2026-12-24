@@ -91,9 +91,9 @@ fn report(swarm: &Weak<Swarm>, problems: impl IntoIterator<Item = String>) {
 }
 
 /// End the session of the subagent `name`, and tell the user what went wrong.
-async fn end_session(swarm: &Weak<Swarm>, name: &MemberId, mut stack: ActiveRuntimeStack) {
+async fn end_session(swarm: &Weak<Swarm>, name: &MemberId, stack: ActiveRuntimeStack) {
     let mut ending = ShutdownReport::default();
-    stack.shut_down(&mut ending).await;
+    stack.close_with_report(&mut ending).await;
     let notices = ending.notices().into_iter();
     report(
         swarm,
@@ -478,7 +478,7 @@ mod tests {
             };
             let sub = main_agent.subagent(&record).unwrap();
             let inbox = Arc::new(Inbox::new(bus.clone(), member_id, Arc::default()).unwrap());
-            let mut stack = open_session(
+            let stack = open_session(
                 &Arc::downgrade(&swarm),
                 &member,
                 &sub,
@@ -490,8 +490,7 @@ mod tests {
             .unwrap();
             let skipped = stack.skipped_notices.clone();
             let mut report = ShutdownReport::default();
-            stack.shut_down(&mut report).await;
-            drop(stack);
+            stack.close_with_report(&mut report).await;
             skipped
         };
 

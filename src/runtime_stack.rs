@@ -73,7 +73,7 @@ const SESSION_FLUSH_LIMIT: Duration = Duration::from_secs(2);
 /// Longest wait at the end of a session for tools whose call was dropped. Windows ends the program
 /// about five seconds after its window was closed.
 const LATE_ANSWER_LIMIT: Duration = Duration::from_secs(if cfg!(windows) { 1 } else { 2 });
-/// Longest time that [`ActiveRuntimeStack::shutdown_gracefully`] takes before it stops the tools.
+/// Longest time that [`ActiveRuntimeStack::shut_down`] takes before it stops the tools.
 pub(crate) const SESSION_SAVE_LIMIT: Duration =
     LATE_ANSWER_LIMIT.saturating_add(SESSION_FLUSH_LIMIT);
 
@@ -197,22 +197,33 @@ impl ActiveRuntimeStack {
     }
 
     /// End the subagents, record late answers of tools, deliver finished exchanges to the memory
-    /// backend, then gracefully shut down the trajectory observer worker, every confined RPC tool
-    /// handle registered in the coordinator, and all supervised processes in `tool_host`.
+    /// backend, gracefully shut down the trajectory observer worker and all confined tools, then
+    /// drop the coordinator and wait for its background storage tasks (such as resumed-session
+    /// blob collection and the retention worker) to release their SQLite handles.
     ///
     /// What the observer lost is also saved for `oms-next doctor`.
     ///
     /// Always runs every teardown step even if an earlier step returns an error, collecting all
     /// errors so no child process or background task leaks.
     #[cfg(any(feature = "frontend-acp", feature = "frontend-tui"))]
-    pub(crate) async fn shutdown_gracefully(&mut self) -> ShutdownReport {
+    pub(crate) async fn close(self) -> ShutdownReport {
         let mut report = ShutdownReport::default();
-        self.shut_down(&mut report).await;
+        self.close_with_report(&mut report).await;
         report
     }
 
-    /// Like [`Self::shutdown_gracefully`], but fills `report` step by step, so that a caller who
-    /// stops waiting still has what was found until then.
+    /// Like [`Self::close`], filling `report` step by step before dropping the coordinator and
+    /// waiting for background storage tasks to release their SQLite handles.
+    #[cfg(any(feature = "frontend-acp", feature = "frontend-tui", feature = "mesh"))]
+    pub(crate) async fn close_with_report(mut self, report: &mut ShutdownReport) {
+        let events = self.coordinator.subscribe_events();
+        self.shut_down(report).await;
+        drop(self);
+        wait_for_background_storage(events, SESSION_FLUSH_LIMIT).await;
+    }
+
+    /// Run teardown steps without consuming `self`, filling `report` step by step so a caller
+    /// that stops waiting still has what was recorded so far.
     pub(crate) async fn shut_down(&mut self, report: &mut ShutdownReport) {
         #[cfg(feature = "mesh")]
         let subagents_end = async {
@@ -265,6 +276,33 @@ impl ActiveRuntimeStack {
             report.errors.push(err);
         }
     }
+}
+
+/// Wait up to `limit` for every remaining clone of the coordinator's event sender to drop.
+///
+/// Background storage tasks spawned by `SessionCoordinator` (resumed-session blob collection and
+/// the retention worker) hold a clone of `event_tx` alongside their cloned `SqliteSessionStore`
+/// and `MemorySystem` handles, dropping those handles as they exit. Waiting for channel closure
+/// deterministically releases open SQLite file handles before teardown returns (critical on
+/// Windows/NTFS).
+#[cfg(any(feature = "frontend-acp", feature = "frontend-tui", feature = "mesh"))]
+async fn wait_for_background_storage(
+    mut events: broadcast::Receiver<EngineEvent>,
+    limit: Duration,
+) {
+    let drain = async {
+        loop {
+            match events.recv().await {
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    };
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "teardown wait is bounded; if a task stalls past the limit teardown still completes"
+    )]
+    let _ = tokio::time::timeout(limit, drain).await;
 }
 
 /// Allocate a fresh unused numeric [`SessionId`] strictly greater than all existing sessions
@@ -883,12 +921,10 @@ mod tests {
         fs::write(&file, "").unwrap();
         stack.data_dir = file.join("data");
 
-        let notices = stack.shutdown_gracefully().await.notices();
+        let notices = stack.close().await.notices();
         assert_eq!(notices.len(), 2, "{notices:?}");
         assert!(notices[0].contains("failed saving"), "{notices:?}");
         assert!(notices[1].contains("not acknowledged"), "{notices:?}");
-        // Windows cannot delete files that are open.
-        drop(stack);
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -929,7 +965,7 @@ mod tests {
     #[tokio::test]
     async fn wss_observer_address_leaves_the_observer_off_with_a_notice() {
         let (dir, cfg, opts) = observed_session("wss", "wss://127.0.0.1:1");
-        let mut stack = build(&cfg, &opts).await;
+        let stack = build(&cfg, &opts).await;
 
         assert_eq!(stack.observer_label, "off (wss:// not supported)");
         assert!(stack.observer_losses().is_none());
@@ -941,9 +977,44 @@ mod tests {
             "{:?}",
             stack.skipped_notices
         );
-        assert_eq!(stack.shutdown_gracefully().await.errors, [] as [String; 0]);
-        // Windows cannot delete files that are open.
-        drop(stack);
+        assert_eq!(stack.close().await.errors, [] as [String; 0]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_a_runtime_stack_waits_for_background_storage_senders_to_drop() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (dir, cfg, mut opts) = observed_session("bg-close", "ws://127.0.0.1:1");
+        opts.observer_override = Some(ObserverChoice::Off);
+
+        let (event_tx, _event_rx) = broadcast::channel::<EngineEvent>(16);
+        let bg_tx = event_tx.clone();
+        let keeper = MeshKeeper::default();
+        let role = StackRole::Main(&keeper, Client::SingleTurn);
+        let approvals = Arc::new(AutoApproveTrustedChannel);
+        let stack = build_runtime_stack(&cfg, &opts, approvals, Some(event_tx), None, role)
+            .await
+            .unwrap();
+
+        // Simulate a detached `collect_session_blobs` blocking task still holding a cloned
+        // `SqliteSessionStore` and `event_tx` when shutdown runs.
+        let bg_store = stack.coordinator.store().clone();
+        let released = Arc::new(AtomicBool::new(false));
+        let released_bg = Arc::clone(&released);
+        let bg = tokio::task::spawn_blocking(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            drop(bg_store);
+            released_bg.store(true, Ordering::Release);
+            drop(bg_tx);
+        });
+
+        let _ = stack.close().await;
+        assert!(
+            released.load(Ordering::Acquire),
+            "teardown returned before background storage task released its SQLite handle"
+        );
+        bg.await.unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 }

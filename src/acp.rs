@@ -31,14 +31,11 @@ use oms_frontend_acp::{
     ForkSessionResult, LoadSessionParams, LoadSessionResult, NewSessionParams, NewSessionResult,
     PromptParams, PromptResult, SteeringParams, SteeringResult, canonical_session_key,
 };
-use oms_runtime::{
-    ActiveRunHandle, AutoApproveTrustedChannel, DEFAULT_EVENT_CHANNEL_CAPACITY,
-    DenyAllApprovalChannel,
-};
+use oms_runtime::{ActiveRunHandle, AutoApproveTrustedChannel, DenyAllApprovalChannel};
 use oms_sdk::{SdkError, SessionStore, TrustedApprovalChannel};
 use oms_storage_sqlite::SqliteSessionStore;
 use tokio::{
-    sync::{Mutex, broadcast, mpsc, watch},
+    sync::{Mutex, mpsc, watch},
     task::JoinSet,
 };
 
@@ -99,8 +96,7 @@ impl AcpSessionMeta {
 struct LiveAcpSession {
     meta: Arc<AcpSessionMeta>,
     parent_session_id: Option<String>,
-    stack: Mutex<ActiveRuntimeStack>,
-    event_tx: broadcast::Sender<EngineEvent>,
+    stack: Mutex<Option<ActiveRuntimeStack>>,
     launch_opts: RuntimeLaunchOptions,
 }
 
@@ -185,7 +181,6 @@ impl LiveAcpBackend {
         mut launch_opts: RuntimeLaunchOptions,
         parent_session_id: Option<String>,
     ) -> Result<Arc<LiveAcpSession>, AcpError> {
-        let (event_tx, _) = broadcast::channel::<EngineEvent>(DEFAULT_EVENT_CHANNEL_CAPACITY);
         let approval_channel = make_approval_channel(launch_opts.auto_approve);
 
         // The client chooses the workspace of each session.
@@ -198,7 +193,7 @@ impl LiveAcpBackend {
             &cfg,
             &launch_opts,
             approval_channel,
-            Some(event_tx.clone()),
+            None,
             None,
             StackRole::Main(&MeshKeeper::default(), Client::Ide),
         )
@@ -236,8 +231,7 @@ impl LiveAcpBackend {
         Ok(Arc::new(LiveAcpSession {
             meta,
             parent_session_id,
-            stack: Mutex::new(stack),
-            event_tx,
+            stack: Mutex::new(Some(stack)),
             launch_opts,
         }))
     }
@@ -575,16 +569,20 @@ fn move_waiting_notes(old: &AcpSessionMeta, new: &AcpSessionMeta) -> Result<(), 
     old_notes.move_waiting_to(&mut new_notes)
 }
 
-/// Wait for the cancelled turn of `session`, then close the session.
+/// Wait for the cancelled turn of `session`, then close the session and wait for its background
+/// storage tasks to release their SQLite handles.
 async fn close_session(session: Arc<LiveAcpSession>) {
-    if let Ok(mut stack) = tokio::time::timeout(TURN_END_LIMIT, session.stack.lock()).await {
-        let report = stack.shutdown_gracefully().await;
-        let notices: Vec<String> = report
-            .notices()
-            .iter()
-            .map(|notice| scrub_with_redactor(&stack.redactor, notice))
-            .collect();
-        print_notices(&notices);
+    if let Ok(mut guard) = tokio::time::timeout(TURN_END_LIMIT, session.stack.lock()).await {
+        if let Some(stack) = guard.take() {
+            let redactor = stack.redactor.clone();
+            let report = stack.close().await;
+            let notices: Vec<String> = report
+                .notices()
+                .iter()
+                .map(|notice| scrub_with_redactor(&redactor, notice))
+                .collect();
+            print_notices(&notices);
+        }
     }
 }
 
@@ -728,7 +726,15 @@ mod tests {
         let recovered = backend.load_session(load()).await.unwrap();
         assert!(recovered.lease_epoch > taken.lease_epoch);
         let live = backend.lookup_session(&session.session_id).await.unwrap();
-        let model = live.stack.lock().await.provider_spec.model_id.clone();
+        let model = live
+            .stack
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .provider_spec
+            .model_id
+            .clone();
         assert_eq!(model, "other-model");
         let note = live
             .meta
@@ -885,6 +891,63 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_waits_for_recovered_session_background_storage_to_release_handles() {
+        use tokio::sync::broadcast;
+
+        for (label, memory_choice) in [
+            ("off", MemoryBackendChoice::Off),
+            ("local", MemoryBackendChoice::Local),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "oms-next-acp-bg-storage-{label}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let mut opts = launch_options(&dir, "127.0.0.1:1");
+            opts.observer_override = Some(ObserverChoice::Off);
+            opts.memory_override = Some(memory_choice);
+            let backend = LiveAcpBackend::new(OmsNextConfig::default(), None, opts);
+
+            let session_id = backend
+                .new_session(NewSessionParams::default())
+                .await
+                .unwrap()
+                .session_id;
+            backend.shutdown_all().await;
+
+            // Recovering a session spawns a background blocking `collect_session_blobs` task (and
+            // a retention worker when memory is enabled) holding cloned SQLite handles alongside
+            // the coordinator's event sender.
+            for attempt in 0..8 {
+                backend
+                    .load_session(load_params(&session_id))
+                    .await
+                    .unwrap();
+                let mut events = {
+                    let live = backend.lookup_session(&session_id).await.unwrap();
+                    let guard = live.stack.lock().await;
+                    guard.as_ref().unwrap().coordinator.subscribe_events()
+                };
+                backend.shutdown_all().await;
+
+                let closed = loop {
+                    match events.try_recv() {
+                        Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                        Err(broadcast::error::TryRecvError::Closed) => break true,
+                        Err(broadcast::error::TryRecvError::Empty) => break false,
+                    }
+                };
+                assert!(
+                    closed,
+                    "background storage task still holds coordinator handles after shutdown ({label}, attempt {attempt})"
+                );
+            }
+
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn sessions_that_start_at_once_get_different_ids() {
         let (dir, _silent, backend, session_id) = silent_session("ids").await;
@@ -925,7 +988,14 @@ mod tests {
             .await
             .unwrap();
         let live = backend.lookup_session(&session.session_id).await.unwrap();
-        let spec = live.stack.lock().await.provider_spec.clone();
+        let spec = live
+            .stack
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .provider_spec
+            .clone();
         assert!(spec.from_oms_catalog);
         assert_eq!(
             (spec.model_id.as_str(), spec.thinking_effort.as_str()),
@@ -964,7 +1034,15 @@ mod tests {
         fs::write(&models, format!("providers:\n{new}{own}")).unwrap();
         let forked = backend.fork_session(fork()).await.unwrap();
         let live = backend.lookup_session(&forked.session_id).await.unwrap();
-        let provider = live.stack.lock().await.provider_spec.provider_id.clone();
+        let provider = live
+            .stack
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .provider_spec
+            .provider_id
+            .clone();
         assert_eq!(provider, "own");
         drop(live);
 
