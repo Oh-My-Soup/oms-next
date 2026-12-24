@@ -26,7 +26,7 @@ esac
 siblings() {
     local name
     name="$(basename "$1")"
-    cargo metadata --format-version 1 --manifest-path "$1/Cargo.toml" |
+    cargo metadata --format-version 1 --all-features --manifest-path "$1/Cargo.toml" |
         jq -r --arg root "$root/" --arg name "$name" '
             [.packages[] | select(.source == null) | .manifest_path | ltrimstr($root) | split("/")[0]]
             | unique - [$name] | join(" ")'
