@@ -191,7 +191,7 @@ impl<'a> Resolver<'a> {
             return Ok(resolved);
         }
 
-        let statuses = environment_statuses();
+        let statuses = environment_statuses(Some(&self.opts.data_dir));
         let ready = statuses
             .iter()
             .find(|status| status.compiled && status.configured);

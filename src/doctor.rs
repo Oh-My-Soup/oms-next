@@ -25,7 +25,7 @@ use crate::{
         all_module_entries, compiled_module_features, detect_source_dir, normalize_feature_list,
     },
     provider_listing::format_provider_line,
-    providers::{ProviderStatus, discover_provider_statuses},
+    providers::{ProviderStatus, discover_provider_statuses_in},
     runtime_stack::{
         ObserverLossReport, is_wss_url, last_observer_losses, resolve_observer_ws_url,
     },
@@ -421,7 +421,7 @@ pub fn run_doctor(
     };
 
     let oms_agent_dir = cfg.oms_agent_dir.as_deref().map(Path::new);
-    let providers = discover_provider_statuses(oms_agent_dir);
+    let providers = discover_provider_statuses_in(oms_agent_dir, Some(data_dir));
     let tools = all_tool_infos();
 
     let mnemopi_compiled = cfg!(feature = "memory-mnemopi");

@@ -14,21 +14,72 @@
 #![expect(clippy::print_stdout, reason = "command line output")]
 
 use std::path::{Path, PathBuf};
-#[cfg(feature = "auth")]
+#[cfg(all(
+    feature = "auth",
+    any(
+        test,
+        feature = "provider-anthropic",
+        feature = "provider-google",
+        feature = "provider-openai",
+        feature = "provider-openrouter",
+        feature = "provider-xai",
+    )
+))]
 use std::sync::Arc;
 
 use oms_admin::json_output::print_json;
-#[cfg(feature = "auth")]
+#[cfg(all(
+    feature = "auth",
+    any(
+        test,
+        feature = "provider-anthropic",
+        feature = "provider-google",
+        feature = "provider-openai",
+        feature = "provider-openrouter",
+        feature = "provider-xai",
+    )
+))]
 use oms_auth::{
-    AccountPoolManager, BrokerRegistrationSpec, BrokeredCredentialHandle, CredentialStore,
-    ProviderId, SelectionOptions, StoredCredentialMeta,
+    AccountPoolManager, BrokerRegistrationSpec, BrokeredCredentialHandle, SelectionOptions,
 };
 #[cfg(feature = "auth")]
+use oms_auth::{CredentialStore, ProviderId, StoredCredentialMeta};
+#[cfg(all(
+    feature = "auth",
+    any(
+        test,
+        feature = "provider-anthropic",
+        feature = "provider-google",
+        feature = "provider-openai",
+        feature = "provider-openrouter",
+        feature = "provider-xai",
+    )
+))]
 use oms_contracts::{RedirectPolicy, SessionId};
-#[cfg(feature = "auth")]
+#[cfg(all(
+    feature = "auth",
+    any(
+        test,
+        feature = "provider-anthropic",
+        feature = "provider-google",
+        feature = "provider-openai",
+        feature = "provider-openrouter",
+        feature = "provider-xai",
+    )
+))]
 use oms_security_runtime::{ScopedHttpCredentialBroker, canonical_origin};
 use serde::Serialize;
-#[cfg(feature = "auth")]
+#[cfg(all(
+    feature = "auth",
+    any(
+        test,
+        feature = "provider-anthropic",
+        feature = "provider-google",
+        feature = "provider-openai",
+        feature = "provider-openrouter",
+        feature = "provider-xai",
+    )
+))]
 use url::Url;
 
 use crate::config::OmsResult;
@@ -142,6 +193,14 @@ pub fn list_stored_credentials(
 /// decrypting any secret payload.
 #[cfg(feature = "auth")]
 pub(crate) fn has_stored_credential(data_dir: &Path, kind: ProviderKind) -> bool {
+    if kind == ProviderKind::OpenAi {
+        let has_openai = ProviderId::new("openai").is_ok_and(|provider_id| {
+            list_stored_credentials(data_dir, Some(&provider_id)).is_ok_and(|rows| !rows.is_empty())
+        });
+        let has_codex = list_stored_credentials(data_dir, Some(&ProviderId::openai_codex()))
+            .is_ok_and(|rows| !rows.is_empty());
+        return has_openai || has_codex;
+    }
     let Some(provider_id) = provider_id_for_kind(kind) else {
         return false;
     };
@@ -150,7 +209,17 @@ pub(crate) fn has_stored_credential(data_dir: &Path, kind: ProviderKind) -> bool
 
 /// Parameters for selecting and registering a stored provider credential directly inside
 /// [`ScopedHttpCredentialBroker`] (`R19`).
-#[cfg(feature = "auth")]
+#[cfg(all(
+    feature = "auth",
+    any(
+        test,
+        feature = "provider-anthropic",
+        feature = "provider-google",
+        feature = "provider-openai",
+        feature = "provider-openrouter",
+        feature = "provider-xai",
+    )
+))]
 pub(crate) struct BrokeredAuthRequest<'a> {
     pub(crate) data_dir: &'a Path,
     pub(crate) workspace: Option<&'a Path>,
@@ -162,12 +231,24 @@ pub(crate) struct BrokeredAuthRequest<'a> {
     pub(crate) provider_module_id: &'a str,
     pub(crate) credential_header: &'a str,
     pub(crate) credential_prefix: Option<&'a str>,
+    pub(crate) oauth_credential_header: Option<&'a str>,
+    pub(crate) oauth_credential_prefix: Option<&'a str>,
 }
 
 /// Select the highest-ranked active account for `request.kind` from `agent.db` via
 /// [`AccountPoolManager`] and register its secret directly inside `broker` with strict origin,
 /// path, method, and `RedirectPolicy::DenyAll` bounds, returning ONLY opaque handles (`R19`).
-#[cfg(feature = "auth")]
+#[cfg(all(
+    feature = "auth",
+    any(
+        test,
+        feature = "provider-anthropic",
+        feature = "provider-google",
+        feature = "provider-openai",
+        feature = "provider-openrouter",
+        feature = "provider-xai",
+    )
+))]
 pub(crate) fn select_and_register_provider_credential(
     request: BrokeredAuthRequest<'_>,
     broker: &ScopedHttpCredentialBroker,
@@ -190,7 +271,7 @@ pub(crate) fn select_and_register_provider_credential(
     let origin = canonical_origin(&parsed)
         .map_err(|error| format!("invalid endpoint origin for brokered credential: {error}"))?;
 
-    let spec = BrokerRegistrationSpec::bearer(request.provider_module_id, vec![origin])
+    let mut spec = BrokerRegistrationSpec::bearer(request.provider_module_id, vec![origin])
         .with_allowed_path_prefixes(request.allowed_paths)
         .with_allowed_methods(vec!["POST".to_owned()])
         .with_max_redirect_policy(RedirectPolicy::DenyAll)
@@ -198,6 +279,9 @@ pub(crate) fn select_and_register_provider_credential(
             request.credential_header.to_owned(),
             request.credential_prefix.map(str::to_owned),
         );
+    if let Some(oauth_header) = request.oauth_credential_header {
+        spec = spec.with_oauth_header(oauth_header, request.oauth_credential_prefix);
+    }
 
     let pool = AccountPoolManager::new(Arc::new(store));
     let options = SelectionOptions::for_session(request.session_id).with_model_id(request.model_id);
@@ -377,8 +461,8 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use oms_auth::{ApiKeySecret, CredentialSecret, SecretString};
-    use oms_security_runtime::LiveEpochFence;
+    use oms_auth::{ApiKeySecret, CredentialSecret, OAuthTokenSecret, SecretString};
+    use oms_security_runtime::{LiveEpochFence, StreamingLiteralRedactor};
 
     use super::*;
 
@@ -409,7 +493,48 @@ mod tests {
     }
 
     #[test]
-    fn stored_credential_registers_opaque_handle_in_broker_without_exposing_secret() {
+    fn credential_store_refuses_opening_inside_home_when_home_is_exposed_workspace() {
+        const PROBE_ENV: &str = "OMS_NEXT_TEST_AUTH_HOME_CONTAINMENT";
+
+        if let Ok(home_raw) = std::env::var(PROBE_ENV) {
+            let home = PathBuf::from(home_raw);
+            let data_inside_home = home.join(".local/share/oms-next");
+            fs::create_dir_all(&data_inside_home).unwrap();
+            let err = open_credential_store(&data_inside_home, Some(&home)).unwrap_err();
+            assert!(err.contains("inside workspace"), "{err}");
+
+            let data_outside_home = home.parent().unwrap().join("external-data");
+            fs::create_dir_all(&data_outside_home).unwrap();
+            let store = open_credential_store(&data_outside_home, Some(&home)).unwrap();
+            drop(store);
+            return;
+        }
+
+        let dir = temp_dir("home-containment");
+        let home = dir.join("fake-home");
+        fs::create_dir_all(&home).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "auth::tests::credential_store_refuses_opening_inside_home_when_home_is_exposed_workspace",
+                "--nocapture",
+            ])
+            .env(PROBE_ENV, &home)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "stdout: {stdout}\nstderr: {stderr}"
+        );
+    }
+
+    #[test]
+    fn stored_credential_registers_opaque_handle_in_broker_and_auto_redacts_api_key_and_oauth() {
         let dir = temp_dir("broker");
         let ws = dir.join("workspace");
         let data = dir.join("data");
@@ -428,7 +553,11 @@ mod tests {
         assert!(has_stored_credential(&data, ProviderKind::Anthropic));
         assert!(!has_stored_credential(&data, ProviderKind::Xai));
 
-        let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap();
+        let redactor = StreamingLiteralRedactor::with_default_limit(Vec::new()).unwrap();
+        let redactor_clone = redactor.clone();
+        let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
+            .unwrap()
+            .with_redactor(redactor);
         let handle = select_and_register_provider_credential(
             BrokeredAuthRequest {
                 data_dir: &data,
@@ -441,6 +570,8 @@ mod tests {
                 provider_module_id: "oms/provider-anthropic",
                 credential_header: "x-api-key",
                 credential_prefix: None,
+                oauth_credential_header: Some("authorization"),
+                oauth_credential_prefix: Some("Bearer "),
             },
             &broker,
         )
@@ -450,6 +581,56 @@ mod tests {
         let debug_str = format!("{handle:?}");
         assert!(!debug_str.contains(raw_secret), "{debug_str}");
         assert_eq!(handle.provider, ProviderId::anthropic());
+        assert_eq!(handle.credential_header, "x-api-key");
+        assert_eq!(handle.credential_prefix, None);
+        assert_eq!(
+            redactor_clone.redact_bytes(format!("leaked {raw_secret}!").as_bytes()),
+            b"leaked [REDACTED]!"
+        );
+
+        // Verify OAuth credentials select `authorization` + `Bearer ` and auto-redact too.
+        let oauth_data = dir.join("oauth-data");
+        fs::create_dir_all(&oauth_data).unwrap();
+        let raw_oauth = "sk-ant-oat01-secret-oauth-token-123456";
+        let oauth_store = open_credential_store(&oauth_data, Some(&ws)).unwrap();
+        let oauth_secret =
+            CredentialSecret::oauth(OAuthTokenSecret::new(SecretString::new(raw_oauth).unwrap()));
+        oauth_store
+            .upsert_credential(&ProviderId::anthropic(), &oauth_secret, false)
+            .unwrap();
+        drop(oauth_store);
+
+        let oauth_redactor = StreamingLiteralRedactor::with_default_limit(Vec::new()).unwrap();
+        let oauth_redactor_clone = oauth_redactor.clone();
+        let oauth_broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
+            .unwrap()
+            .with_redactor(oauth_redactor);
+        let oauth_handle = select_and_register_provider_credential(
+            BrokeredAuthRequest {
+                data_dir: &oauth_data,
+                workspace: Some(&ws),
+                kind: ProviderKind::Anthropic,
+                session_id: SessionId::new(2),
+                model_id: "claude-sonnet-4-6",
+                endpoint_url: "https://api.anthropic.com/v1/messages",
+                allowed_paths: vec!["/v1/messages".to_owned()],
+                provider_module_id: "oms/provider-anthropic",
+                credential_header: "x-api-key",
+                credential_prefix: None,
+                oauth_credential_header: Some("authorization"),
+                oauth_credential_prefix: Some("Bearer "),
+            },
+            &oauth_broker,
+        )
+        .unwrap()
+        .expect("expected oauth handle");
+
+        assert_eq!(oauth_handle.credential_header, "authorization");
+        assert_eq!(oauth_handle.credential_prefix.as_deref(), Some("Bearer "));
+        assert_eq!(
+            oauth_redactor_clone.redact_bytes(format!("leaked {raw_oauth}!").as_bytes()),
+            b"leaked [REDACTED]!"
+        );
 
         let summary = inspect_auth_store(&data);
         assert!(summary.compiled);

@@ -149,6 +149,7 @@ pub(super) async fn run_worker(
         }
     }
     save_setting_changes(&mut state, unsaved).await;
+    state.host_ui.dismiss_all();
     teardown_live_stack(state.active.take()).await
 }
 

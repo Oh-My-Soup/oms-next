@@ -54,13 +54,24 @@ impl HostUiBroker {
         let (tx, rx) = oneshot::channel();
         {
             let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.len() >= MAX_PENDING_HOST_UI_REQUESTS && !guard.contains_key(&req_id) {
+            if guard.contains_key(&req_id) {
+                return Err(format!(
+                    "duplicate pending HostUiRequest request_id `{req_id}`"
+                ));
+            }
+            if guard.len() >= MAX_PENDING_HOST_UI_REQUESTS {
                 return Err(format!(
                     "too many pending HostUiRequest dialogs (limit {MAX_PENDING_HOST_UI_REQUESTS})"
                 ));
             }
             guard.insert(req_id.clone(), tx);
         }
+
+        let mut cleanup_guard = PendingRequestGuard {
+            broker: self,
+            req_id: req_id.clone(),
+            active: true,
+        };
 
         if updates
             .send(InteractiveRuntimeUpdate::Engine(
@@ -69,14 +80,13 @@ impl HostUiBroker {
             .await
             .is_err()
         {
-            self.remove_pending(&req_id);
             return Err("TUI closed before HostUiRequest could be displayed".to_owned());
         }
 
         if let Ok(Ok(response)) = tokio::time::timeout(timeout, rx).await {
+            cleanup_guard.active = false;
             Ok(response)
         } else {
-            self.remove_pending(&req_id);
             Ok(HostUiResponse::Dismissed { request_id: req_id })
         }
     }
@@ -119,6 +129,57 @@ impl HostUiBroker {
     }
 }
 
+struct PendingRequestGuard<'a> {
+    broker: &'a HostUiBroker,
+    req_id: String,
+    active: bool,
+}
+
+impl Drop for PendingRequestGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.broker.remove_pending(&self.req_id);
+        }
+    }
+}
+
+/// Runtime bridge pairing a shared [`HostUiBroker`] with the TUI update channel so worker
+/// commands and non-security dialogs can dispatch [`HostUiRequest`] prompts isolated from `R16`
+/// approvals.
+#[derive(Debug, Clone)]
+pub struct HostUiPort {
+    broker: Arc<HostUiBroker>,
+    updates: mpsc::Sender<InteractiveRuntimeUpdate>,
+}
+
+impl HostUiPort {
+    /// Bind `broker` to `updates` for dispatching non-security [`HostUiRequest`] dialogs.
+    pub fn new(broker: Arc<HostUiBroker>, updates: mpsc::Sender<InteractiveRuntimeUpdate>) -> Self {
+        Self { broker, updates }
+    }
+
+    /// Borrow the underlying [`HostUiBroker`].
+    pub const fn broker(&self) -> &Arc<HostUiBroker> {
+        &self.broker
+    }
+
+    /// Dispatch a non-security [`HostUiRequest`] to the TUI and await its [`HostUiResponse`].
+    pub async fn request(
+        &self,
+        request: HostUiRequest,
+        timeout: Duration,
+    ) -> OmsResult<HostUiResponse> {
+        self.broker
+            .request_via(&self.updates, request, timeout)
+            .await
+    }
+
+    /// Dismiss all pending non-security dialogs on worker shutdown.
+    pub fn dismiss_all(&self) {
+        self.broker.dismiss_all();
+    }
+}
+
 /// Extract the `request_id` string from any [`HostUiResponse`] variant.
 pub(super) fn response_id_of(response: &HostUiResponse) -> &str {
     match response {
@@ -133,7 +194,7 @@ pub(super) fn response_id_of(response: &HostUiResponse) -> &str {
 /// [`oms_frontend_tui::UntrustedFrontendUiHandle`] to [`HostUiBroker`] even while a turn is active.
 pub(super) async fn run_host_ui_router(
     mut host_ui_rx: mpsc::Receiver<HostUiResponse>,
-    broker: HostUiBroker,
+    broker: Arc<HostUiBroker>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     loop {
@@ -174,8 +235,12 @@ mod tests {
         let (prompt_tx, _prompt_rx) = mpsc::channel(4);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        let broker = HostUiBroker::new();
-        let router_task = tokio::spawn(run_host_ui_router(host_ui_rx, broker.clone(), shutdown_rx));
+        let broker = Arc::new(HostUiBroker::new());
+        let router_task = tokio::spawn(run_host_ui_router(
+            host_ui_rx,
+            Arc::clone(&broker),
+            shutdown_rx,
+        ));
 
         let mut session = InteractiveTuiSession::new(
             UiChromeConfig::default(),
@@ -200,7 +265,7 @@ mod tests {
             prompt: "Select format".to_owned(),
             options: vec!["json".to_owned(), "markdown".to_owned()],
         };
-        let broker_clone = broker.clone();
+        let broker_clone = Arc::clone(&broker);
         let update_tx_clone = update_tx.clone();
         let pending_reply = tokio::spawn(async move {
             broker_clone
@@ -266,5 +331,49 @@ mod tests {
 
         shutdown_tx.send_replace(true);
         router_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_request_id_is_rejected_without_overwriting_pending_waiter() {
+        let broker = Arc::new(HostUiBroker::new());
+        let (update_tx, mut update_rx) = mpsc::channel(8);
+        let port = HostUiPort::new(Arc::clone(&broker), update_tx);
+
+        let first_req = HostUiRequest::PromptInput {
+            request_id: "dup-1".to_owned(),
+            prompt: "First".to_owned(),
+            placeholder: None,
+        };
+        let port_clone = port.clone();
+        let first_waiter =
+            tokio::spawn(
+                async move { port_clone.request(first_req, Duration::from_secs(5)).await },
+            );
+        assert!(update_rx.recv().await.is_some());
+
+        // Second request with the same request_id MUST be rejected fail-closed.
+        let dup_req = HostUiRequest::PromptInput {
+            request_id: "dup-1".to_owned(),
+            prompt: "Duplicate".to_owned(),
+            placeholder: None,
+        };
+        let err = port
+            .request(dup_req, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(err.contains("duplicate"), "{err}");
+
+        // Original waiter MUST remain intact and receive its response.
+        assert!(broker.deliver(HostUiResponse::InputProvided {
+            request_id: "dup-1".to_owned(),
+            value: "kept-first".to_owned(),
+        }));
+        assert_eq!(
+            first_waiter.await.unwrap().unwrap(),
+            HostUiResponse::InputProvided {
+                request_id: "dup-1".to_owned(),
+                value: "kept-first".to_owned(),
+            }
+        );
     }
 }

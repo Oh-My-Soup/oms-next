@@ -1,5 +1,5 @@
 //! Modular workspace context, skills, rules, slash commands, and cache-split system prompt
-//! integration via `oms-context-discovery` (`[P0-10..P0-13]`).
+//! integration via `oms-context-discovery`.
 //!
 //! # Security Invariants
 //! - `#![forbid(unsafe_code)]`
@@ -144,6 +144,8 @@ mod tests {
     #[test]
     fn workspace_system_prompt_discovers_agents_md_and_preserves_handle_instructions() {
         let repo = temp_repo("agents");
+        let agent_dir = repo.join(".isolated-agent");
+        fs::create_dir_all(&agent_dir).unwrap();
         fs::write(
             repo.join("AGENTS.md"),
             "# Repo Guidance\nAlways run cargo clippy with --deny warnings.\n",
@@ -152,7 +154,7 @@ mod tests {
 
         let prompt = build_workspace_system_prompt(
             &repo,
-            None,
+            Some(&agent_dir),
             "claude-sonnet-4-6",
             &["read_file".to_owned(), "edit".to_owned()],
             "Authorized workspace filesystem root_handle is \"workspace\".",

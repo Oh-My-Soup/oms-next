@@ -15,6 +15,10 @@ impl Ui {
         Self { updates }
     }
 
+    pub(super) fn sender(&self) -> &mpsc::Sender<InteractiveRuntimeUpdate> {
+        &self.updates
+    }
+
     /// Send an update. Returns whether the interface still takes any.
     pub(super) async fn send(&self, update: InteractiveRuntimeUpdate) -> bool {
         self.updates.send(update).await.is_ok()

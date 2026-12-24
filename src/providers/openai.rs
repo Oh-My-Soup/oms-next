@@ -1,6 +1,6 @@
 //! `OpenAI` provider behind a scoped credential broker.
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use oms_contracts::{RedirectPolicy, SecretHandleId, SessionId};
 use oms_model_catalog::LoadedLiveModelProfile;
@@ -10,6 +10,11 @@ use oms_provider_openai::{
     OpenAiResponsesConfig, OpenAiResponsesProvider, PROVIDER_MODULE_ID,
     resolve_chat_completions_endpoint, resolve_codex_responses_endpoint,
     resolve_responses_endpoint,
+};
+#[cfg(feature = "auth")]
+use oms_provider_openai::{
+    DEFAULT_CODEX_RESPONSES_ENDPOINT, DEFAULT_OPENAI_RESPONSES_ENDPOINT,
+    codex_broker_registration_spec,
 };
 use oms_runtime::SqliteContributionResolver;
 use oms_sdk::{ContributionResolver, EpochProvider, HttpCredentialBroker};
@@ -30,11 +35,17 @@ use crate::config::OmsResult;
 
 /// Build the provider of `catalog_model`, with the key that was loaded with it. Without one,
 /// `spec` is a model of `OpenAI` itself.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "provider constructor binds spec, epochs, store, session, paths, instructions, hook, and catalog once"
+)]
 pub(super) fn build_openai_provider(
     spec: &ResolvedProviderSpec,
     epochs: LiveEpochFence,
     store: SqliteSessionStore,
     session_id: SessionId,
+    data_dir: &Path,
+    exposed_workspace: Option<&Path>,
     system_instructions: Option<String>,
     thinking_hook: Option<ThinkingDeltaHook>,
     catalog_model: Option<LoadedLiveModelProfile>,
@@ -151,23 +162,13 @@ pub(super) fn build_openai_provider(
         });
     }
 
-    // Direct `OPENAI_API_KEY` mode (Responses API or Chat Completions when endpoint ends with `/chat/completions`).
-    let (_, api_key) = require_first_env(&["OPENAI_API_KEY"], "openai")?;
-    let redactor = build_redactor_for_secrets(&[("openai_api_key", &api_key)])?;
-    let replay_store = session_replay_store(&store, session_id, &redactor);
-    let contributions: Arc<dyn ContributionResolver> = Arc::new(SqliteContributionResolver::new(
-        store,
-        session_id,
-        Some(redactor.clone()),
-    ));
-    let secret_handle = SecretHandleId::new("openai-api-key")
-        .map_err(|error| format!("invalid secret handle: {error}"))?;
-    let use_chat = spec
-        .endpoint_url
-        .trim()
-        .trim_end_matches('/')
-        .ends_with("/chat/completions");
-    let resolved_endpoint = if use_chat {
+    // Direct `OPENAI_API_KEY` or `oms-auth` (`openai` / `openai-codex`) mode.
+    let trimmed_ep = spec.endpoint_url.trim().trim_end_matches('/');
+    let use_codex = trimmed_ep.ends_with("/codex/responses");
+    let use_chat = trimmed_ep.ends_with("/chat/completions");
+    let resolved_endpoint = if use_codex {
+        resolve_codex_responses_endpoint(&spec.endpoint_url)
+    } else if use_chat {
         resolve_chat_completions_endpoint(&spec.endpoint_url)
     } else {
         resolve_responses_endpoint(&spec.endpoint_url)
@@ -183,22 +184,135 @@ pub(super) fn build_openai_provider(
     } else {
         Vec::new()
     };
-    let affinity = build_key_affinity("oms-next-openai", &api_key)?;
-    let capabilities = provider_capabilities(&resolved_endpoint, Some(&secret_handle))?;
-    let broker: Arc<dyn HttpCredentialBroker> = build_http_broker(
-        epochs,
-        &redactor,
-        Some(HttpSecret {
-            handle: secret_handle.clone(),
-            value: api_key,
-            target_url: &resolved_endpoint,
-            allowed_paths,
-            provider: PROVIDER_MODULE_ID,
-            account: affinity.clone(),
-        }),
-    )? as _;
 
-    let any_provider = if use_chat {
+    let (redactor, secret_handle, affinity, broker): (
+        _,
+        SecretHandleId,
+        _,
+        Arc<dyn HttpCredentialBroker>,
+    ) = if let Ok((_, api_key)) = require_first_env(&["OPENAI_API_KEY"], "openai") {
+        let redactor = build_redactor_for_secrets(&[("openai_api_key", &api_key)])?;
+        let secret_handle = SecretHandleId::new("openai-api-key")
+            .map_err(|error| format!("invalid secret handle: {error}"))?;
+        let affinity = build_key_affinity("oms-next-openai", &api_key)?;
+        let broker: Arc<dyn HttpCredentialBroker> = build_http_broker(
+            epochs,
+            &redactor,
+            Some(HttpSecret {
+                handle: secret_handle.clone(),
+                value: api_key,
+                target_url: &resolved_endpoint,
+                allowed_paths,
+                provider: PROVIDER_MODULE_ID,
+                account: affinity.clone(),
+            }),
+        )? as _;
+        (redactor, secret_handle, affinity, broker)
+    } else {
+        #[cfg(feature = "auth")]
+        {
+            if use_codex {
+                if let Some(built) = build_codex_provider_from_auth(
+                    spec,
+                    epochs.clone(),
+                    store.clone(),
+                    session_id,
+                    data_dir,
+                    exposed_workspace,
+                    system_instructions.clone(),
+                    &resolved_endpoint,
+                )? {
+                    return Ok(built);
+                }
+            }
+
+            let redactor = build_redactor_for_secrets(&[])?;
+            let scoped = build_http_broker(epochs.clone(), &redactor, None)?;
+            if let Some(handle) = crate::auth::select_and_register_provider_credential(
+                crate::auth::BrokeredAuthRequest {
+                    data_dir,
+                    workspace: exposed_workspace,
+                    kind: super::ProviderKind::OpenAi,
+                    session_id,
+                    model_id: &spec.model_id,
+                    endpoint_url: &resolved_endpoint,
+                    allowed_paths,
+                    provider_module_id: PROVIDER_MODULE_ID,
+                    credential_header: "authorization",
+                    credential_prefix: Some("Bearer "),
+                    oauth_credential_header: Some("authorization"),
+                    oauth_credential_prefix: Some("Bearer "),
+                },
+                &scoped,
+            )? {
+                let broker: Arc<dyn HttpCredentialBroker> = scoped as _;
+                (
+                    redactor,
+                    handle.secret_handle,
+                    handle.account_affinity,
+                    broker,
+                )
+            } else {
+                let codex_endpoint = if trimmed_ep == DEFAULT_OPENAI_RESPONSES_ENDPOINT {
+                    DEFAULT_CODEX_RESPONSES_ENDPOINT.to_owned()
+                } else {
+                    resolve_codex_responses_endpoint(&spec.endpoint_url)
+                };
+                if let Some(built) = build_codex_provider_from_auth(
+                    spec,
+                    epochs,
+                    store,
+                    session_id,
+                    data_dir,
+                    exposed_workspace,
+                    system_instructions,
+                    &codex_endpoint,
+                )? {
+                    return Ok(built);
+                }
+                return Err(
+                    "missing credentials for `openai` provider: set OPENAI_API_KEY (or store an `openai` / `openai-codex` credential in `oms-auth`)"
+                        .to_owned(),
+                );
+            }
+        }
+        #[cfg(not(feature = "auth"))]
+        {
+            let _ = (data_dir, exposed_workspace, allowed_paths);
+            return Err("missing credentials for `openai` provider: set OPENAI_API_KEY".to_owned());
+        }
+    };
+
+    let replay_store = session_replay_store(&store, session_id, &redactor);
+    let contributions: Arc<dyn ContributionResolver> = Arc::new(SqliteContributionResolver::new(
+        store,
+        session_id,
+        Some(redactor.clone()),
+    ));
+    let capabilities = provider_capabilities(&resolved_endpoint, Some(&secret_handle))?;
+
+    let any_provider = if use_codex {
+        let mut cfg = CodexResponsesConfig::with_endpoint(
+            resolved_endpoint,
+            spec.model_id.clone(),
+            affinity,
+            secret_handle,
+        )
+        .with_redirect_policy(RedirectPolicy::DenyAll);
+        cfg.instructions_override = system_instructions;
+        if !spec.thinking_effort.eq_ignore_ascii_case("off")
+            && !spec.thinking_effort.eq_ignore_ascii_case("none")
+            && !spec.thinking_effort.trim().is_empty()
+        {
+            cfg.reasoning_effort = Some(spec.thinking_effort.trim().to_owned());
+        }
+        let provider = CodexResponsesProvider::new(cfg, broker)
+            .map_err(|error| format!("failed to construct CodexResponsesProvider: {error}"))?
+            .with_epoch_provider(epoch_provider)
+            .with_replay_store(replay_store)
+            .with_contribution_resolver(contributions);
+        AnyOpenAiProvider::CodexResponses(provider)
+    } else if use_chat {
         let mut cfg = OpenAiChatCompletionsConfig::new(
             resolved_endpoint,
             spec.model_id.clone(),
@@ -255,4 +369,223 @@ pub(super) fn build_openai_provider(
         redactor,
         capabilities,
     })
+}
+
+#[cfg(feature = "auth")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Codex auth builder binds spec, epochs, store, session, paths, instructions, and endpoint once"
+)]
+fn build_codex_provider_from_auth(
+    spec: &ResolvedProviderSpec,
+    epochs: LiveEpochFence,
+    store: SqliteSessionStore,
+    session_id: SessionId,
+    data_dir: &Path,
+    exposed_workspace: Option<&Path>,
+    system_instructions: Option<String>,
+    codex_endpoint: &str,
+) -> OmsResult<Option<BuiltProvider>> {
+    use oms_auth::{AccountPoolManager, ProviderId, SelectionOptions};
+
+    let Some(auth_store) =
+        crate::auth::open_existing_credential_store(data_dir, exposed_workspace)?
+    else {
+        return Ok(None);
+    };
+    let codex_provider = ProviderId::openai_codex();
+    let active = auth_store
+        .list_metadata(Some(&codex_provider))
+        .map_err(|error| {
+            format!("failed querying `openai-codex` credentials in agent.db: {error}")
+        })?;
+    if active.is_empty() {
+        return Ok(None);
+    }
+
+    let redactor = build_redactor_for_secrets(&[])?;
+    let scoped = build_http_broker(epochs.clone(), &redactor, None)?;
+    let broker_spec = codex_broker_registration_spec(codex_endpoint)
+        .map_err(|error| format!("invalid Codex endpoint for brokered credential: {error}"))?;
+
+    let pool = AccountPoolManager::new(Arc::new(auth_store));
+    let options = SelectionOptions::for_session(session_id).with_model_id(&spec.model_id);
+    let (selected, handle) = pool
+        .select_and_register_in_broker(&codex_provider, &options, &scoped, &broker_spec)
+        .map_err(|error| format!("failed selecting brokered `openai-codex` account: {error}"))?;
+
+    let mut cfg = CodexResponsesConfig::from_brokered_handle(
+        spec.model_id.clone(),
+        &handle,
+        Some(&selected.meta),
+    )
+    .map_err(|error| format!("invalid brokered Codex configuration: {error}"))?
+    .with_redirect_policy(RedirectPolicy::DenyAll);
+    codex_endpoint.clone_into(&mut cfg.endpoint_url);
+    cfg.instructions_override = system_instructions;
+    if !spec.thinking_effort.eq_ignore_ascii_case("off")
+        && !spec.thinking_effort.eq_ignore_ascii_case("none")
+        && !spec.thinking_effort.trim().is_empty()
+    {
+        cfg.reasoning_effort = Some(spec.thinking_effort.trim().to_owned());
+    }
+    cfg.validate()
+        .map_err(|error| format!("invalid Codex configuration: {error}"))?;
+
+    let capabilities = provider_capabilities(codex_endpoint, Some(&handle.secret_handle))?;
+    let epoch_provider: Arc<dyn EpochProvider> = Arc::new(epochs);
+    let replay_store = session_replay_store(&store, session_id, &redactor);
+    let contributions: Arc<dyn ContributionResolver> = Arc::new(SqliteContributionResolver::new(
+        store,
+        session_id,
+        Some(redactor.clone()),
+    ));
+    let broker: Arc<dyn HttpCredentialBroker> = scoped as _;
+    let provider = CodexResponsesProvider::new(cfg, broker)
+        .map_err(|error| format!("failed to construct CodexResponsesProvider: {error}"))?
+        .with_epoch_provider(epoch_provider)
+        .with_replay_store(replay_store)
+        .with_contribution_resolver(contributions);
+
+    let mut resolved_spec = spec.clone();
+    codex_endpoint.clone_into(&mut resolved_spec.endpoint_url);
+
+    Ok(Some(BuiltProvider {
+        spec: resolved_spec,
+        provider: AnyOpenAiProvider::CodexResponses(provider).into_arc_provider(),
+        redactor,
+        capabilities,
+    }))
+}
+
+#[cfg(feature = "auth")]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openai_and_codex_oms_auth_build_providers_and_auto_redact_secrets() {
+        const PROBE_ENV: &str = "OMS_NEXT_TEST_OPENAI_AUTH";
+
+        if std::env::var_os(PROBE_ENV).is_some() {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "oms-next-openai-auth-{}-{nanos}",
+                std::process::id()
+            ));
+            let ws = dir.join("workspace");
+            let data_openai = dir.join("data-openai");
+            let data_codex = dir.join("data-codex");
+            std::fs::create_dir_all(&ws).unwrap();
+            std::fs::create_dir_all(&data_openai).unwrap();
+            std::fs::create_dir_all(&data_codex).unwrap();
+
+            // 1. Standard `openai` API key in agent.db
+            let raw_key = "sk-proj-test-openai-oms-auth-secret-112233";
+            let auth_store = crate::auth::open_credential_store(&data_openai, Some(&ws)).unwrap();
+            let secret = oms_auth::CredentialSecret::api_key(oms_auth::ApiKeySecret::new(
+                oms_auth::SecretString::new(raw_key).unwrap(),
+            ));
+            auth_store
+                .upsert_credential(
+                    &oms_auth::ProviderId::new("openai").unwrap(),
+                    &secret,
+                    false,
+                )
+                .unwrap();
+            drop(auth_store);
+
+            let store = SqliteSessionStore::open(data_openai.join("sessions.sqlite")).unwrap();
+            let spec = ResolvedProviderSpec {
+                kind: super::super::ProviderKind::OpenAi,
+                provider_id: "openai".to_owned(),
+                model_id: "gpt-5.4".to_owned(),
+                display_name: "openai/gpt-5.4".to_owned(),
+                endpoint_url: DEFAULT_OPENAI_RESPONSES_ENDPOINT.to_owned(),
+                thinking_effort: "off".to_owned(),
+                context_window_tokens: 256_000,
+                source: "oms-auth:agent.db".to_owned(),
+                from_oms_catalog: false,
+            };
+            let built = build_openai_provider(
+                &spec,
+                LiveEpochFence::initial(),
+                store,
+                SessionId::new(1),
+                &data_openai,
+                Some(&ws),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                built
+                    .redactor
+                    .redact_bytes(format!("key={raw_key}").as_bytes()),
+                b"key=[REDACTED]"
+            );
+            drop(built);
+
+            // 2. `openai-codex` OAuth token in agent.db -> routes to CodexResponsesProvider
+            let raw_codex = "eyJhbGciOiJSUzI1NiJ9.codex-oauth-secret-44556677.sig";
+            let codex_store = crate::auth::open_credential_store(&data_codex, Some(&ws)).unwrap();
+            let codex_secret = oms_auth::CredentialSecret::oauth(
+                oms_auth::OAuthTokenSecret::new(oms_auth::SecretString::new(raw_codex).unwrap())
+                    .with_account_id("acct-codex-1"),
+            );
+            codex_store
+                .upsert_credential(&oms_auth::ProviderId::openai_codex(), &codex_secret, false)
+                .unwrap();
+            drop(codex_store);
+
+            let store2 = SqliteSessionStore::open(data_codex.join("sessions.sqlite")).unwrap();
+            let built_codex = build_openai_provider(
+                &spec,
+                LiveEpochFence::initial(),
+                store2,
+                SessionId::new(2),
+                &data_codex,
+                Some(&ws),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                built_codex.spec.endpoint_url,
+                DEFAULT_CODEX_RESPONSES_ENDPOINT
+            );
+            assert_eq!(
+                built_codex
+                    .redactor
+                    .redact_bytes(format!("codex={raw_codex}").as_bytes()),
+                b"codex=[REDACTED]"
+            );
+            drop(built_codex);
+
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "providers::openai::tests::openai_and_codex_oms_auth_build_providers_and_auto_redact_secrets",
+                "--nocapture",
+            ])
+            .env(PROBE_ENV, "1")
+            .env_remove("OPENAI_API_KEY")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "stdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

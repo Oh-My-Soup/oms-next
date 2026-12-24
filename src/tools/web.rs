@@ -1,6 +1,6 @@
 //! Assembly of SSRF-safe `fetch` and brokered multi-provider `web_search` tools (`oms-tool-web`).
 //!
-//! # Security Invariants (`R19`, `B5`)
+//! # Security Invariants (`R19`)
 //! - `#![forbid(unsafe_code)]`
 //! - Every search API key from the environment is registered directly into
 //!   [`ScopedHttpCredentialBroker`] under an opaque [`SecretHandleId`] scoped strictly to that
@@ -29,6 +29,8 @@ use oms_tool_web::{
 use url::Url;
 
 use crate::config::OmsResult;
+
+const KAGI_ALLOWED_METHODS: &[&str] = &["POST"];
 
 fn non_empty_env(name: &str) -> Option<String> {
     std::env::var(name)
@@ -142,7 +144,7 @@ pub(super) fn build_web_tools(
             "web-search-kagi",
             key,
             KAGI_DEFAULT_ENDPOINT,
-            &["GET"],
+            KAGI_ALLOWED_METHODS,
         )?;
         adapters.push(Arc::new(KagiSearchAdapter::new(handle)));
     }
@@ -247,6 +249,95 @@ mod tests {
         assert_eq!(
             redactor.redact_bytes(format!("leaked {raw_key} here").as_bytes()),
             b"leaked [REDACTED] here"
+        );
+    }
+
+    #[tokio::test]
+    async fn kagi_search_adapter_uses_post_and_is_authorized_by_kagi_broker_methods() {
+        use oms_tool_web::{ParsedSearchQuery, SearchContext, SearchFencingEpochs, SearchQuery};
+        use tokio::{
+            io::{AsyncReadExt as _, AsyncWriteExt as _},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("http://{addr}/api/v1/search");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 8192 {
+                let read = socket.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..read]);
+            }
+            let body = r#"{"data":{"search":[{"url":"https://example.com","title":"Example","snippet":"Result"}]}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let epochs = LiveEpochFence::initial();
+        let redactor =
+            StreamingLiteralRedactor::new(Vec::new(), DEFAULT_MAX_PATTERN_BYTES).unwrap();
+        let broker = Arc::new(
+            ScopedHttpCredentialBroker::new(epochs.clone())
+                .unwrap()
+                .with_redactor(redactor.clone()),
+        );
+        let raw_key = "kagi-secret-token-for-post-check-1234";
+        let handle = register_search_secret(
+            &broker,
+            &redactor,
+            "web-search-kagi",
+            raw_key.to_owned(),
+            &endpoint,
+            KAGI_ALLOWED_METHODS,
+        )
+        .unwrap();
+
+        let adapter = KagiSearchAdapter::new(handle)
+            .with_endpoint(&endpoint)
+            .unwrap();
+        let safe_http = Arc::new(
+            SafeHttpClient::new(SsrfGuard::new(
+                SsrfPolicy::strict().with_loopback_allowed_for_tests(true),
+            ))
+            .unwrap(),
+        );
+        let transport = SearchTransport::with_scoped_broker(broker, safe_http);
+        let query = SearchQuery::new("rust");
+        let parsed = ParsedSearchQuery::from_request(&query);
+        let current = epochs.current();
+        let ctx = SearchContext {
+            transport: &transport,
+            epochs: SearchFencingEpochs {
+                lease_epoch: current.lease_epoch,
+                policy_epoch: current.policy_epoch,
+                capability_epoch: current.capability_epoch,
+            },
+            now_unix_ms: 1_700_000_000_000,
+        };
+        let response = adapter.search(&query, &parsed, &ctx).await.unwrap();
+        assert_eq!(response.results.len(), 1);
+
+        let captured = server.await.unwrap();
+        assert!(captured.starts_with("POST /api/v1/search"), "{captured}");
+        assert!(
+            captured
+                .to_ascii_lowercase()
+                .contains(&format!("authorization: bearer {raw_key}")),
+            "{captured}"
+        );
+        assert_eq!(
+            redactor.redact_bytes(format!("err {raw_key}").as_bytes()),
+            b"err [REDACTED]"
         );
     }
 }

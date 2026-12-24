@@ -1,6 +1,6 @@
 //! GitHub Copilot provider behind a scoped HTTP credential broker (`oms-provider-copilot`).
 //!
-//! Supports two brokered authentication paths (`R19`, `B5`, zero raw tokens in provider structs):
+//! Supports two brokered authentication paths (`R19`, zero raw tokens in provider structs):
 //! 1. Static environment token (`GITHUB_COPILOT_TOKEN` or `GITHUB_TOKEN`) registered inside
 //!    [`oms_security_runtime::ScopedHttpCredentialBroker`] under an opaque [`SecretHandleId`].
 //! 2. Encrypted `oms-auth` (`agent.db`) `github-copilot` OAuth credential driving an expiry-aware
@@ -72,7 +72,7 @@ pub(super) fn build_copilot_provider(
     store: SqliteSessionStore,
     session_id: SessionId,
     data_dir: &Path,
-    workspace: &Path,
+    exposed_workspace: Option<&Path>,
     system_instructions: Option<String>,
     thinking_hook: Option<ThinkingDeltaHook>,
 ) -> OmsResult<BuiltProvider> {
@@ -152,7 +152,7 @@ pub(super) fn build_copilot_provider(
     }
 
     // Encrypted `oms-auth` (`agent.db`) fallback driving expiry-aware `CopilotSessionManager`.
-    let auth_store = open_existing_credential_store(data_dir, Some(workspace))?
+    let auth_store = open_existing_credential_store(data_dir, exposed_workspace)?
         .ok_or_else(|| {
             "missing credentials for `copilot` provider: set GITHUB_COPILOT_TOKEN / GITHUB_TOKEN or authenticate with `oms-auth` (`agent.db`)".to_owned()
         })?;
@@ -218,4 +218,219 @@ pub(super) fn build_copilot_provider(
         redactor,
         capabilities,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_contracts::CapabilitySpec;
+
+    use super::{
+        super::{ProviderKind, endpoints::resolve_endpoint_for_spec},
+        *,
+    };
+
+    #[test]
+    fn copilot_enterprise_host_preserves_enterprise_origin_without_public_override() {
+        const PROBE_ENV: &str = "OMS_NEXT_TEST_COPILOT_ENTERPRISE_BUILD";
+
+        if std::env::var_os(PROBE_ENV).is_some() {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "oms-next-copilot-ghe-{}-{nanos}",
+                std::process::id()
+            ));
+            let ws = dir.join("workspace");
+            let data = dir.join("data");
+            std::fs::create_dir_all(&ws).unwrap();
+            std::fs::create_dir_all(&data).unwrap();
+
+            let endpoint_url = resolve_endpoint_for_spec(ProviderKind::Copilot, "gpt-4.1", None);
+            assert_eq!(
+                endpoint_url,
+                "https://copilot-api.company.ghe.com/chat/completions"
+            );
+
+            let store = SqliteSessionStore::open(data.join("sessions.sqlite")).unwrap();
+            let spec = ResolvedProviderSpec {
+                kind: ProviderKind::Copilot,
+                provider_id: "copilot".to_owned(),
+                model_id: "gpt-4.1".to_owned(),
+                display_name: "copilot/gpt-4.1".to_owned(),
+                endpoint_url,
+                thinking_effort: "off".to_owned(),
+                context_window_tokens: 128_000,
+                source: "env:GITHUB_COPILOT_TOKEN".to_owned(),
+                from_oms_catalog: false,
+            };
+            let built = build_copilot_provider(
+                &spec,
+                LiveEpochFence::initial(),
+                store,
+                SessionId::new(1),
+                &data,
+                Some(&ws),
+                None,
+                None,
+            )
+            .unwrap();
+
+            assert!(
+                built.capabilities.iter().any(|cap| matches!(
+                    cap,
+                    CapabilitySpec::NetworkConnect { origin, .. }
+                        if origin == "https://copilot-api.company.ghe.com:443"
+                )),
+                "capabilities must target Enterprise host: {:?}",
+                built.capabilities
+            );
+            assert!(
+                !built.capabilities.iter().any(|cap| matches!(
+                    cap,
+                    CapabilitySpec::NetworkConnect { origin, .. }
+                        if origin.contains("githubcopilot.com")
+                )),
+                "must not override Enterprise host back to public githubcopilot.com: {:?}",
+                built.capabilities
+            );
+
+            drop(built);
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "providers::copilot::tests::copilot_enterprise_host_preserves_enterprise_origin_without_public_override",
+                "--nocapture",
+            ])
+            .env(PROBE_ENV, "1")
+            .env("COPILOT_ENTERPRISE_HOST", "company.ghe.com")
+            .env("GITHUB_COPILOT_TOKEN", "ghu_enterprise_test_token_1234567890")
+            .env_remove("COPILOT_API_BASE_URL")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "stdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn copilot_oms_auth_session_manager_redacts_exchanged_session_tokens() {
+        const PROBE_ENV: &str = "OMS_NEXT_TEST_COPILOT_AUTH_REDACT";
+
+        if std::env::var_os(PROBE_ENV).is_some() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                use tokio::{
+                    io::{AsyncReadExt as _, AsyncWriteExt as _},
+                    net::TcpListener,
+                };
+
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let session_token = "tid=copilot-exchanged-session-jwt-secret-99887766;exp=4102444800";
+                let session_token_srv = session_token.to_owned();
+                let server = tokio::spawn(async move {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut buf = [0_u8; 2048];
+                    let _read = socket.read(&mut buf).await.unwrap();
+                    let body = serde_json::json!({
+                        "token": session_token_srv,
+                        "expires_at": 4_102_444_800_u64,
+                        "endpoints": { "api": format!("http://{addr}") }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(resp.as_bytes()).await.unwrap();
+                });
+
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let dir = std::env::temp_dir().join(format!(
+                    "oms-next-copilot-redact-{}-{nanos}",
+                    std::process::id()
+                ));
+                let ws = dir.join("workspace");
+                let data = dir.join("data");
+                std::fs::create_dir_all(&ws).unwrap();
+                std::fs::create_dir_all(&data).unwrap();
+
+                let raw_oauth = "ghu_long_lived_github_oauth_secret_0123456789";
+                let auth_store = Arc::new(
+                    crate::auth::open_credential_store(&data, Some(&ws)).unwrap(),
+                );
+                let secret = oms_auth::CredentialSecret::oauth(oms_auth::OAuthTokenSecret::new(
+                    oms_auth::SecretString::new(raw_oauth).unwrap(),
+                ));
+                let meta = auth_store
+                    .upsert_credential(&ProviderId::github_copilot(), &secret, false)
+                    .unwrap();
+
+                // Exercise the exact `ScopedHttpCredentialBroker::with_redactor(redactor.clone())`
+                // + `CopilotSessionManager` wiring used by `build_copilot_provider`.
+                let redactor = build_redactor_for_secrets(&[]).unwrap();
+                let scoped_broker = Arc::new(
+                    ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
+                        .unwrap()
+                        .with_redactor(redactor.clone()),
+                );
+                let base = format!("http://{addr}");
+                let endpoints =
+                    CopilotEndpoints::loopback_for_testing(CopilotHost::Public, &base, &base)
+                        .unwrap();
+                let manager =
+                    CopilotSessionManager::new(auth_store, meta.id, scoped_broker, endpoints)
+                        .unwrap();
+
+                let lease = manager.ensure_session().await.unwrap();
+                assert!(!format!("{lease:?}").contains(session_token));
+                // Both the transient OAuth token and the exchanged Copilot session token MUST be
+                // automatically redacted by the shared StreamingLiteralRedactor.
+                assert_eq!(
+                    redactor.redact_bytes(
+                        format!("oauth={raw_oauth} session={session_token}").as_bytes()
+                    ),
+                    b"oauth=[REDACTED] session=[REDACTED]"
+                );
+
+                server.await.unwrap();
+                drop(manager);
+                std::fs::remove_dir_all(&dir).unwrap();
+            });
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "providers::copilot::tests::copilot_oms_auth_session_manager_redacts_exchanged_session_tokens",
+                "--nocapture",
+            ])
+            .env(PROBE_ENV, "1")
+            .env_remove("GITHUB_COPILOT_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "stdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

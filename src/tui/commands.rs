@@ -1,9 +1,12 @@
 //! Slash commands that the worker executes.
 
+use std::time::Duration;
+
+use oms_contracts::{HostUiRequest, HostUiResponse};
 use tokio::sync::watch;
 
 use super::{
-    TuiWorkerState,
+    APPROVAL_LIMIT, TuiWorkerState,
     actions::{send_rewind_entries, send_tree_nodes},
     export::handle_export_command,
     live_stack::LiveStackHandle,
@@ -65,6 +68,7 @@ pub(super) async fn handle_runtime_command(
             return Box::pin(switch_mode(state, next_mode, shutdown_rx)).await;
         }
         "/goal" => return Box::pin(handle_goal_command(state, arg, shutdown_rx)).await,
+        "/ask" => return handle_ask_command(state, arg, shutdown_rx).await,
         "/btw" => return handle_btw_command(state, arg, shutdown_rx).await,
         "/resume" => return Box::pin(handle_resume_command(state, arg, shutdown_rx)).await,
         "/new" | "/fresh" => return Box::pin(handle_new_command(state, shutdown_rx)).await,
@@ -272,6 +276,69 @@ async fn handle_compact_command(state: &mut TuiWorkerState) {
             )
             .await;
     }
+}
+
+/// Dispatch a non-security interactive `HostUiRequest` prompt through the `R16`-isolated
+/// `HostUiPort` / `HostUiBroker` bridge and report the operator's answer.
+async fn handle_ask_command(
+    state: &mut TuiWorkerState,
+    arg: &str,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    const CODE: &str = "ASK";
+    let prompt = arg.trim();
+    if prompt.is_empty() {
+        state
+            .ui
+            .warning(
+                CODE,
+                "Usage: `/ask <prompt>` to open an interactive dialog.",
+            )
+            .await;
+        return false;
+    }
+
+    let id = state.next_host_ui_id;
+    state.next_host_ui_id = state.next_host_ui_id.saturating_add(1);
+    let request = HostUiRequest::PromptInput {
+        request_id: format!("worker-ask-{id}"),
+        prompt: prompt.to_owned(),
+        placeholder: None,
+    };
+
+    let response = tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown_rx) => {
+            state.host_ui.dismiss_all();
+            return true;
+        }
+        reply = state.host_ui.request(request, APPROVAL_LIMIT.min(Duration::from_secs(300))) => reply,
+    };
+
+    match response {
+        Ok(HostUiResponse::InputProvided { value, .. }) => {
+            state
+                .ui
+                .info(CODE, format!("Answered: {}", state.redact(&value)))
+                .await;
+        }
+        Ok(HostUiResponse::OptionSelected { index, .. }) => {
+            state
+                .ui
+                .info(CODE, format!("Selected option #{index}."))
+                .await;
+        }
+        Ok(HostUiResponse::Acknowledged { .. }) => {
+            state.ui.info(CODE, "Acknowledged.").await;
+        }
+        Ok(HostUiResponse::Dismissed { .. }) => {
+            state.ui.info(CODE, "Dialog dismissed.").await;
+        }
+        Err(error) => {
+            state.ui.error(CODE, error).await;
+        }
+    }
+    false
 }
 
 /// Answer a question without adding it to the session. The journal records that a request was

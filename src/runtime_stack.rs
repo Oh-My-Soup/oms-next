@@ -20,6 +20,13 @@ mod observer;
 mod role;
 #[cfg(feature = "mesh")]
 mod swarm_connection;
+#[cfg(all(
+    feature = "frontend-tui",
+    feature = "observer-observational",
+    feature = "provider-ollama"
+))]
+#[cfg(test)]
+mod tests;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -636,13 +643,47 @@ async fn try_build_runtime_stack(
     #[cfg(feature = "mesh")]
     let system_instructions = connection.instructions(system_instructions);
 
+    // 6b. When `context-discovery` is compiled and workspace access is enabled, enrich the
+    //     system instructions BEFORE building the provider so discovered `AGENTS.md`, skills,
+    //     and rules reach every provider's wire-level system instructions override.
+    #[cfg(feature = "context-discovery")]
+    let mut context_notices = Vec::new();
+    #[cfg(feature = "context-discovery")]
+    let system_instructions = if expose_workspace_root {
+        let planned_tools = tools::planned_tool_ids(
+            &preset,
+            expose_workspace_root,
+            #[cfg(feature = "mesh")]
+            &connection.tools(),
+        );
+        match crate::context_discovery::build_workspace_system_prompt(
+            &opts.workspace,
+            opts.agent_dir(cfg),
+            resolved.target.model_id(),
+            &planned_tools,
+            &system_instructions,
+            role.is_subagent(),
+        ) {
+            Ok(discovered) => {
+                context_notices.extend(discovered.warnings);
+                discovered.combined_instructions
+            }
+            Err(error) => {
+                context_notices.push(format!("Context discovery skipped: {error}"));
+                system_instructions
+            }
+        }
+    } else {
+        system_instructions
+    };
+
     let built_provider = providers::build_provider(
         resolved,
         epochs.clone(),
         session_store.clone(),
         session_id,
         &opts.data_dir,
-        &opts.workspace,
+        expose_workspace_root.then_some(opts.workspace.as_path()),
         Some(system_instructions.clone()),
         thinking_hook,
     )?;
@@ -693,37 +734,12 @@ async fn try_build_runtime_stack(
         &adapt,
     )
     .await?;
+    #[cfg(feature = "context-discovery")]
+    assembled.skipped_notices.extend(context_notices);
     assembled.skipped_notices.extend(mesh_notices);
     assembled
         .skipped_notices
         .extend(unknown_denied_tools(cfg, &assembled.active_tool_ids));
-
-    // 7b. When `context-discovery` is compiled and workspace access is enabled, enrich the
-    //     system instructions with VCS-bounded project context (`AGENTS.md`), skills, and rules.
-    #[cfg(feature = "context-discovery")]
-    let system_instructions = if expose_workspace_root {
-        match crate::context_discovery::build_workspace_system_prompt(
-            &opts.workspace,
-            opts.agent_dir(cfg),
-            &built_provider.spec.model_id,
-            &assembled.active_tool_ids,
-            &system_instructions,
-            role.is_subagent(),
-        ) {
-            Ok(discovered) => {
-                assembled.skipped_notices.extend(discovered.warnings);
-                discovered.combined_instructions
-            }
-            Err(error) => {
-                assembled
-                    .skipped_notices
-                    .push(format!("Context discovery skipped: {error}"));
-                system_instructions
-            }
-        }
-    } else {
-        system_instructions
-    };
 
     // 8. Build SessionCoordinatorConfig with approval policy.
     let engine_id = session_store
@@ -877,173 +893,4 @@ async fn try_build_runtime_stack(
         #[cfg(feature = "mesh")]
         swarm,
     })
-}
-
-#[cfg(all(
-    feature = "frontend-tui",
-    feature = "observer-observational",
-    feature = "provider-ollama"
-))]
-#[cfg(test)]
-mod tests {
-    use std::fs;
-
-    use super::*;
-    use crate::{
-        config::{MemoryBackendChoice, ObserverChoice, ToolPackPreset},
-        mesh_options::MeshOptions,
-    };
-
-    async fn build(cfg: &OmsNextConfig, opts: &RuntimeLaunchOptions) -> ActiveRuntimeStack {
-        let keeper = MeshKeeper::default();
-        let role = StackRole::Main(&keeper, Client::SingleTurn);
-        let approvals = Arc::new(AutoApproveTrustedChannel);
-        build_runtime_stack(cfg, opts, approvals, None, None, role)
-            .await
-            .unwrap()
-    }
-
-    fn observed_session(
-        name: &str,
-        observer_ws_url: &str,
-    ) -> (PathBuf, OmsNextConfig, RuntimeLaunchOptions) {
-        let dir = std::env::temp_dir().join(format!("oms-next-{name}-{}", std::process::id()));
-        let workspace = dir.join("workspace");
-        fs::create_dir_all(&workspace).unwrap();
-        let cfg = OmsNextConfig {
-            observer_ws_url: Some(observer_ws_url.to_owned()),
-            ..OmsNextConfig::default()
-        };
-        let opts = RuntimeLaunchOptions {
-            workspace,
-            data_dir: dir.join("data"),
-            explicit_data_dir: true,
-            session_id: None,
-            branch_id: None,
-            require_existing_session: false,
-            provider_override: Some("ollama".to_owned()),
-            model_override: Some("test-model".to_owned()),
-            endpoint_override: Some("http://127.0.0.1:1".to_owned()),
-            thinking_effort_override: None,
-            routing: Routing::default(),
-            tools_override: Some(ToolPackPreset::None),
-            memory_override: Some(MemoryBackendChoice::Off),
-            observer_override: Some(ObserverChoice::Observational),
-            mode_override: None,
-            goal_override: None,
-            auto_approve: false,
-            approval_mode_override: None,
-            explicit_store_modules: Vec::new(),
-            oms_agent_dir: None,
-            mesh: MeshOptions::default(),
-        };
-        (dir, cfg, opts)
-    }
-
-    #[tokio::test]
-    async fn observer_losses_are_reported_if_another_step_fails() {
-        let (dir, cfg, opts) = observed_session("shutdown", "ws://127.0.0.1:1");
-        let mut stack = build(&cfg, &opts).await;
-        stack.coordinator.run_turn("hello").await.unwrap_err();
-        // The report cannot be saved below a file.
-        let file = dir.join("file");
-        fs::write(&file, "").unwrap();
-        stack.data_dir = file.join("data");
-
-        let notices = stack.close().await.notices();
-        assert_eq!(notices.len(), 2, "{notices:?}");
-        assert!(notices[0].contains("failed saving"), "{notices:?}");
-        assert!(notices[1].contains("not acknowledged"), "{notices:?}");
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn observer_losses_are_known_before_the_tools_are_stopped() {
-        use std::{
-            future::{Future as _, poll_fn},
-            pin::pin,
-            task::Poll,
-        };
-
-        let (dir, cfg, opts) = observed_session("partial", "ws://127.0.0.1:1");
-        let mut stack = build(&cfg, &opts).await;
-        stack.coordinator.run_turn("hello").await.unwrap_err();
-
-        // The report is saved right after the flush. Stop waiting as soon as the file exists, which
-        // is what the limit does if a tool does not end.
-        let saved = stack.data_dir.join("observer-losses.json");
-        let mut report = ShutdownReport::default();
-        {
-            let mut shutdown = pin!(stack.shut_down(&mut report));
-            poll_fn(|cx| {
-                let ended = shutdown.as_mut().poll(cx).is_ready();
-                if ended || saved.exists() {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            })
-            .await;
-        }
-        assert!(report.observer_losses.is_some());
-        // Windows cannot delete files that are open.
-        drop(stack);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn wss_observer_address_leaves_the_observer_off_with_a_notice() {
-        let (dir, cfg, opts) = observed_session("wss", "wss://127.0.0.1:1");
-        let stack = build(&cfg, &opts).await;
-
-        assert_eq!(stack.observer_label, "off (wss:// not supported)");
-        assert!(stack.observer_losses().is_none());
-        assert!(
-            stack
-                .skipped_notices
-                .iter()
-                .any(|notice| notice.contains("`wss://`") && notice.contains("`ws://`")),
-            "{:?}",
-            stack.skipped_notices
-        );
-        assert_eq!(stack.close().await.errors, [] as [String; 0]);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn closing_a_runtime_stack_waits_for_background_storage_senders_to_drop() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        let (dir, cfg, mut opts) = observed_session("bg-close", "ws://127.0.0.1:1");
-        opts.observer_override = Some(ObserverChoice::Off);
-
-        let (event_tx, _event_rx) = broadcast::channel::<EngineEvent>(16);
-        let bg_tx = event_tx.clone();
-        let keeper = MeshKeeper::default();
-        let role = StackRole::Main(&keeper, Client::SingleTurn);
-        let approvals = Arc::new(AutoApproveTrustedChannel);
-        let stack = build_runtime_stack(&cfg, &opts, approvals, Some(event_tx), None, role)
-            .await
-            .unwrap();
-
-        // Simulate a detached `collect_session_blobs` blocking task still holding a cloned
-        // `SqliteSessionStore` and `event_tx` when shutdown runs.
-        let bg_store = stack.coordinator.store().clone();
-        let released = Arc::new(AtomicBool::new(false));
-        let released_bg = Arc::clone(&released);
-        let bg = tokio::task::spawn_blocking(move || {
-            std::thread::sleep(Duration::from_millis(80));
-            drop(bg_store);
-            released_bg.store(true, Ordering::Release);
-            drop(bg_tx);
-        });
-
-        assert_eq!(stack.close().await.errors, [] as [String; 0]);
-        assert!(
-            released.load(Ordering::Acquire),
-            "teardown returned before background storage task released its SQLite handle"
-        );
-        bg.await.unwrap();
-        fs::remove_dir_all(&dir).unwrap();
-    }
 }

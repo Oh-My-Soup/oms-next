@@ -16,7 +16,7 @@ use serde::Serialize;
 
 use crate::{
     config::{OmsNextConfig, OmsResult},
-    providers::{ProviderStatus, discover_provider_statuses},
+    providers::{ProviderStatus, discover_provider_statuses_in},
 };
 
 #[derive(Debug, Serialize)]
@@ -49,7 +49,13 @@ pub(crate) fn format_provider_line(status: &ProviderStatus) -> String {
 /// Inspect all 10 providers (compiled state + environment/catalog/auth-store availability).
 pub fn run_providers_cmd(cfg: &OmsNextConfig, json_out: bool) -> OmsResult<()> {
     let oms_agent_dir = cfg.oms_agent_dir.as_deref().map(Path::new);
-    let providers = discover_provider_statuses(oms_agent_dir);
+    let configured_data_dir = cfg
+        .data_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(Path::new);
+    let providers = discover_provider_statuses_in(oms_agent_dir, configured_data_dir);
     let out = ProvidersCmdOutput {
         default_provider: cfg.default_provider.clone(),
         default_model: cfg.default_model.clone(),

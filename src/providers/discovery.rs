@@ -59,28 +59,40 @@ pub(super) fn has_oms_catalog(agent_dir: &Path) -> bool {
 /// Discover compile-time feature presence and runtime credential/catalog configuration
 /// for all 10 `ProviderKind`s without ever exposing secret values.
 pub fn discover_provider_statuses(oms_agent_dir: Option<&Path>) -> Vec<ProviderStatus> {
-    provider_statuses(resolve_oms_agent_dir(oms_agent_dir).as_deref())
+    discover_provider_statuses_in(oms_agent_dir, None)
 }
 
-fn auth_store_has_provider(kind: ProviderKind) -> bool {
+/// Like [`discover_provider_statuses`], inspecting encrypted `oms-auth` credentials inside
+/// `data_dir` when provided (falling back to the default host data directory when `None`).
+pub fn discover_provider_statuses_in(
+    oms_agent_dir: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> Vec<ProviderStatus> {
+    provider_statuses(resolve_oms_agent_dir(oms_agent_dir).as_deref(), data_dir)
+}
+
+fn auth_store_has_provider(data_dir: Option<&Path>, kind: ProviderKind) -> bool {
     #[cfg(feature = "auth")]
     {
+        if let Some(dir) = data_dir {
+            return crate::auth::has_stored_credential(dir, kind);
+        }
         crate::config::default_data_dir()
-            .is_ok_and(|data_dir| crate::auth::has_stored_credential(&data_dir, kind))
+            .is_ok_and(|dir| crate::auth::has_stored_credential(&dir, kind))
     }
     #[cfg(not(feature = "auth"))]
     {
-        let _ = kind;
+        let _ = (data_dir, kind);
         false
     }
 }
 
 /// The same without a look at the catalog.
-pub(super) fn environment_statuses() -> Vec<ProviderStatus> {
-    provider_statuses(None)
+pub(super) fn environment_statuses(data_dir: Option<&Path>) -> Vec<ProviderStatus> {
+    provider_statuses(None, data_dir)
 }
 
-fn provider_statuses(agent_dir: Option<&Path>) -> Vec<ProviderStatus> {
+fn provider_statuses(agent_dir: Option<&Path>, data_dir: Option<&Path>) -> Vec<ProviderStatus> {
     let catalog_exists = agent_dir.is_some_and(has_oms_catalog);
 
     ProviderKind::ALL
@@ -124,6 +136,8 @@ fn provider_statuses(agent_dir: Option<&Path>) -> Vec<ProviderStatus> {
                         }
                     } else if non_empty_env("OPENAI_API_KEY").is_some() {
                         (true, "env:OPENAI_API_KEY".to_owned(), base_model)
+                    } else if auth_store_has_provider(data_dir, kind) {
+                        (true, "oms-auth:agent.db".to_owned(), base_model)
                     } else {
                         (false, "not configured".to_owned(), base_model)
                     }
@@ -134,7 +148,7 @@ fn provider_statuses(agent_dir: Option<&Path>) -> Vec<ProviderStatus> {
                         (true, "env:ANTHROPIC_API_KEY".to_owned(), base_model)
                     } else if non_empty_env("ANTHROPIC_OAUTH_TOKEN").is_some() {
                         (true, "env:ANTHROPIC_OAUTH_TOKEN".to_owned(), base_model)
-                    } else if auth_store_has_provider(kind) {
+                    } else if auth_store_has_provider(data_dir, kind) {
                         (true, "oms-auth:agent.db".to_owned(), base_model)
                     } else {
                         (false, "not configured".to_owned(), base_model)
@@ -148,7 +162,7 @@ fn provider_statuses(agent_dir: Option<&Path>) -> Vec<ProviderStatus> {
                         (true, "env:GOOGLE_API_KEY".to_owned(), base_model)
                     } else if non_empty_env("GOOGLE_OAUTH_ACCESS_TOKEN").is_some() {
                         (true, "env:GOOGLE_OAUTH_ACCESS_TOKEN".to_owned(), base_model)
-                    } else if auth_store_has_provider(kind) {
+                    } else if auth_store_has_provider(data_dir, kind) {
                         (true, "oms-auth:agent.db".to_owned(), base_model)
                     } else {
                         (false, "not configured".to_owned(), base_model)
@@ -268,7 +282,7 @@ fn provider_statuses(agent_dir: Option<&Path>) -> Vec<ProviderStatus> {
                     let base_model = kind.default_model().to_owned();
                     if non_empty_env("OPENROUTER_API_KEY").is_some() {
                         (true, "env:OPENROUTER_API_KEY".to_owned(), base_model)
-                    } else if auth_store_has_provider(kind) {
+                    } else if auth_store_has_provider(data_dir, kind) {
                         (true, "oms-auth:agent.db".to_owned(), base_model)
                     } else {
                         (false, "not configured".to_owned(), base_model)
@@ -278,7 +292,7 @@ fn provider_statuses(agent_dir: Option<&Path>) -> Vec<ProviderStatus> {
                     let base_model = kind.default_model().to_owned();
                     if non_empty_env("XAI_API_KEY").is_some() {
                         (true, "env:XAI_API_KEY".to_owned(), base_model)
-                    } else if auth_store_has_provider(kind) {
+                    } else if auth_store_has_provider(data_dir, kind) {
                         (true, "oms-auth:agent.db".to_owned(), base_model)
                     } else {
                         (false, "not configured".to_owned(), base_model)
@@ -290,7 +304,7 @@ fn provider_statuses(agent_dir: Option<&Path>) -> Vec<ProviderStatus> {
                         (true, "env:GITHUB_COPILOT_TOKEN".to_owned(), base_model)
                     } else if non_empty_env("GITHUB_TOKEN").is_some() {
                         (true, "env:GITHUB_TOKEN".to_owned(), base_model)
-                    } else if auth_store_has_provider(kind) {
+                    } else if auth_store_has_provider(data_dir, kind) {
                         (true, "oms-auth:agent.db".to_owned(), base_model)
                     } else {
                         (false, "not configured".to_owned(), base_model)

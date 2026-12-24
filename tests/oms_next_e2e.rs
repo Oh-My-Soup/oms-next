@@ -704,7 +704,7 @@ mod terminal_ui {
             ui.wait_for(&format!("{backspace:?} deletes a character"), |output| {
                 cursor_column(output) == Some(start + 2)
             });
-            // P0-21: first Ctrl+C clears a non-empty composer draft; second Ctrl+C exits.
+            // First Ctrl+C clears a non-empty composer draft; second Ctrl+C exits.
             ui.send(b"\x03");
             ui.wait_for("first Ctrl+C clears the remaining draft", |output| {
                 cursor_column(output) == Some(start)

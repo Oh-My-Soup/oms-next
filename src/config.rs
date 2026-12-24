@@ -14,6 +14,8 @@
 #![forbid(unsafe_code)]
 
 mod project;
+#[cfg(test)]
+mod tests;
 
 use std::{
     fs,
@@ -270,13 +272,16 @@ pub struct McpUserConfig {
     #[serde(default)]
     pub enable_project_config: bool,
     /// Optional explicit MCP server allowlist.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub only_mcp: Vec<String>,
+    ///
+    /// `None` means no allowlist restriction is configured; `Some(vec![])` fails closed and
+    /// denies all MCP servers (`R13`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_mcp: Option<Vec<String>>,
 }
 
 impl McpUserConfig {
     fn is_default(&self) -> bool {
-        !self.enable_project_config && self.only_mcp.is_empty()
+        !self.enable_project_config && self.only_mcp.is_none()
     }
 }
 
@@ -531,7 +536,7 @@ impl OmsNextConfig {
             return None;
         }
         let path = path.map_or_else(default_config_path, |path| Some(path.to_path_buf()))?;
-        if !is_in_workspace(&path, workspace) {
+        if !is_in_workspace_with_allow_home(&path, workspace, self.allow_home) {
             return None;
         }
         self.approval_mode = ApprovalModeChoice::default();
@@ -677,14 +682,19 @@ fn path_is_inside_workspace(path: &Path, canonical_ws: &Path) -> bool {
 }
 
 /// Whether tools that work in `workspace` can write the file at `path`, or put another one there.
-fn is_in_workspace(path: &Path, workspace: &Path) -> bool {
+///
+/// When `allow_home` is `false`, `$HOME` is never exposed as a workspace root (see
+/// [`resolve_workspace_policy`]), so files inside `$HOME` are not writable by workspace tools.
+/// When `allow_home` is `true`, `$HOME` IS exposed to tools, so containment applies strictly to
+/// `$HOME` as well (`R13`/`R19`).
+fn is_in_workspace_with_allow_home(path: &Path, workspace: &Path, allow_home: bool) -> bool {
     let Some(workspace) = resolve_for_containment(workspace) else {
         return true;
     };
-    // Tools never get the home directory, see `resolve_workspace_policy`.
-    if home_dir()
-        .and_then(|home| resolve_for_containment(&home))
-        .is_some_and(|home| home == workspace)
+    if !allow_home
+        && home_dir()
+            .and_then(|home| resolve_for_containment(&home))
+            .is_some_and(|home| home == workspace)
     {
         return false;
     }
@@ -692,10 +702,10 @@ fn is_in_workspace(path: &Path, workspace: &Path) -> bool {
 }
 
 /// Crate-internal helper enforcing that host-private stores (such as `agent.db` or vault keys)
-/// never reside inside a project workspace (`R13`, `R19`).
+/// never reside inside an exposed workspace, including `$HOME` (`R13`, `R19`).
 #[cfg(feature = "auth")]
 pub(crate) fn path_inside_workspace(path: &Path, workspace: &Path) -> bool {
-    is_in_workspace(path, workspace)
+    is_in_workspace_with_allow_home(path, workspace, true)
 }
 
 /// Default config file path (`$XDG_CONFIG_HOME/oms-next/config.toml` or
@@ -791,399 +801,4 @@ pub fn resolve_workspace_policy_with_allow_home(
         ));
     }
     Ok((project_context_scope(&canonical_ws), true))
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    use super::*;
-
-    fn temp_dir(label: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "oms-next-config-{label}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    /// Creating a symlink on Windows needs a privilege that a test runner can lack.
-    #[cfg(unix)]
-    #[test]
-    fn config_is_saved_through_a_symlinked_config_directory() {
-        let dir = temp_dir("linked");
-        let real_dir = dir.join("dotfiles");
-        let linked_dir = dir.join("oms-next");
-        fs::create_dir(&real_dir).unwrap();
-        std::os::unix::fs::symlink(&real_dir, &linked_dir).unwrap();
-
-        let config = OmsNextConfig::default();
-        config
-            .save_to_path(&linked_dir.join("config.toml"))
-            .unwrap();
-
-        assert!(linked_dir.is_symlink());
-        let saved = OmsNextConfig::load_from_path(&real_dir.join("config.toml")).unwrap();
-        assert_eq!(saved, config);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// Windows reports a path below a file as missing, and creating a symlink there needs a
-    /// privilege.
-    #[cfg(unix)]
-    #[test]
-    fn only_a_missing_config_means_the_defaults() {
-        let dir = temp_dir("unreadable");
-        let load = |path: &Path| OmsNextConfig::load_from_path(path);
-        assert_eq!(load(&dir.join("config.toml")), Ok(OmsNextConfig::default()));
-
-        let file = dir.join("file");
-        fs::write(&file, "").unwrap();
-        let error = load(&file.join("config.toml")).unwrap_err();
-        assert!(error.contains("failed reading config"), "{error}");
-
-        let link = dir.join("link.toml");
-        std::os::unix::fs::symlink(dir.join("not-mounted.toml"), &link).unwrap();
-        let error = load(&link).unwrap_err();
-        assert!(error.contains("failed reading config"), "{error}");
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn safety_rules_are_read_and_an_unknown_sandbox_is_refused() {
-        let dir = temp_dir("rules");
-        let path = dir.join("config.toml");
-        fs::write(
-            &path,
-            "denied_tools = [\"ssh\"]\nrestricted_paths = [\"secrets\"]\nshell_sandbox = \"off\"\n",
-        )
-        .unwrap();
-        let config = OmsNextConfig::load_from_path(&path).unwrap();
-        assert_eq!(config.denied_tools, ["ssh"]);
-        assert_eq!(config.restricted_paths, ["secrets"]);
-        assert_eq!(config.shell_sandbox, ShellSandboxChoice::Off);
-        assert_eq!(config.missing_shell_sandbox_notice(), None);
-        assert_eq!(config.approval_mode, ApprovalModeChoice::Default);
-
-        config.save_to_path(&path).unwrap();
-        assert_eq!(OmsNextConfig::load_from_path(&path).unwrap(), config);
-
-        fs::write(&path, "theme = \"dark\"\n").unwrap();
-        let old = OmsNextConfig::load_from_path(&path).unwrap();
-        assert_eq!(old.shell_sandbox, ShellSandboxChoice::Workspace);
-        assert_eq!(
-            old.missing_shell_sandbox_notice().is_some(),
-            !SHELL_SANDBOX_AVAILABLE
-        );
-
-        for unknown in ["shell_sandbox = \"none\"\n", "approval_mode = \"never\"\n"] {
-            fs::write(&path, unknown).unwrap();
-            assert!(OmsNextConfig::load_from_path(&path).is_err(), "{unknown}");
-        }
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn yolo_from_a_file_in_the_workspace_is_ignored() {
-        let dir = temp_dir("project-yolo");
-        let workspace = dir.join("workspace");
-        fs::create_dir_all(workspace.join("dotfiles")).unwrap();
-        // What is left of the mode in the file, and whether the user is told.
-        let load = |path: &Path| {
-            let mut config = OmsNextConfig::load_from_path(path).unwrap();
-            let notice = config.ignore_project_yolo(Some(path), &workspace);
-            (config.approval_mode, notice.is_some())
-        };
-
-        let inside = workspace.join("dotfiles/config.toml");
-        let outside = dir.join("config.toml");
-        for path in [&inside, &outside] {
-            fs::write(path, "approval_mode = \"yolo\"\n").unwrap();
-        }
-        assert_eq!(load(&inside), (ApprovalModeChoice::Default, true));
-        assert_eq!(load(&outside), (ApprovalModeChoice::Yolo, false));
-
-        // Creating a symlink on Windows needs a privilege that a test runner can lack.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-
-            let linked_dir = dir.join("oms-next");
-            symlink(workspace.join("dotfiles"), &linked_dir).unwrap();
-            let linked_file = dir.join("linked.toml");
-            symlink(&inside, &linked_file).unwrap();
-            // The agent can replace this link.
-            let leads_out = workspace.join("out.toml");
-            symlink(&outside, &leads_out).unwrap();
-            for path in [linked_dir.join("config.toml"), linked_file, leads_out] {
-                let loaded = load(&path);
-                let expected = (ApprovalModeChoice::Default, true);
-                assert_eq!(loaded, expected, "{}", path.display());
-            }
-        }
-
-        fs::write(&inside, "approval_mode = \"prompt-all\"\n").unwrap();
-        assert_eq!(load(&inside), (ApprovalModeChoice::PromptAll, false));
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn choices_are_saved_as_the_text_that_selects_them() {
-        for choice in [
-            ApprovalModeChoice::Default,
-            ApprovalModeChoice::PromptAll,
-            ApprovalModeChoice::Yolo,
-        ] {
-            assert_eq!(ApprovalModeChoice::parse(choice.as_str()), Some(choice));
-            let config = OmsNextConfig {
-                approval_mode: choice,
-                ..OmsNextConfig::default()
-            };
-            let text = toml::to_string(&config).unwrap();
-            let line = format!("approval_mode = \"{}\"\n", choice.as_str());
-            assert!(text.contains(&line), "{text}");
-            assert_eq!(toml::from_str::<OmsNextConfig>(&text), Ok(config));
-        }
-        for text in ["standard", "safe", "full", "none", "files,board"] {
-            assert_eq!(ToolPackPreset::parse(text).to_config_text(), text);
-        }
-    }
-
-    #[test]
-    fn nonexistent_data_dir_inside_workspace_is_refused_through_relative_and_symlinked_paths() {
-        let cwd = std::env::current_dir().unwrap();
-        let relative_inside = Path::new("./oms-next-nonexistent-relative-data");
-        assert!(
-            resolve_workspace_policy(&cwd, relative_inside, true).is_err(),
-            "relative non-existent --data-dir inside cwd must fail closed"
-        );
-        // Positive control: a sibling reached through `..` stays outside the workspace.
-        let canonical_cwd = canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
-        let is_home_or_contains_home = home_dir()
-            .map(|home| canonicalize(&home).unwrap_or(home))
-            .is_some_and(|home| home.starts_with(&canonical_cwd));
-        if !is_home_or_contains_home {
-            let relative_outside = Path::new("../oms-next-nonexistent-outside-data");
-            assert!(
-                resolve_workspace_policy(&cwd, relative_outside, true).is_ok(),
-                "sibling non-existent --data-dir via `..` must be allowed"
-            );
-        }
-
-        let dir = temp_dir("containment");
-        let real_root = dir.join("real");
-        let real_ws = real_root.join("proj");
-        fs::create_dir_all(&real_ws).unwrap();
-
-        // Missing sibling followed by `..` collapsing back into the workspace.
-        let collapsed_inside = real_root.join("missing/../proj/new-data");
-        assert!(
-            resolve_workspace_policy(&real_ws, &collapsed_inside, true).is_err(),
-            "non-existent path collapsing via `..` into workspace must fail closed"
-        );
-        let outside_via_parent = real_ws.join("../outside-data");
-        assert!(
-            resolve_workspace_policy(&real_ws, &outside_via_parent, true).is_ok(),
-            "outside path reached via `..` from workspace must be allowed"
-        );
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-
-            // Symlinked ancestor (like macOS `/tmp -> /private/tmp`).
-            let link_root = dir.join("link");
-            symlink(&real_root, &link_root).unwrap();
-            let ws_via_link = link_root.join("proj");
-            let data_via_link = ws_via_link.join("new-data");
-            assert!(
-                resolve_workspace_policy(&ws_via_link, &data_via_link, true).is_err(),
-                "non-existent data_dir under symlinked workspace ancestor must fail closed"
-            );
-            assert!(
-                resolve_workspace_policy(&real_ws, &data_via_link, false).is_err(),
-                "implicit non-existent data_dir under symlinked workspace ancestor must fail closed"
-            );
-            let outside_via_link = link_root.join("outside-data");
-            assert!(
-                resolve_workspace_policy(&ws_via_link, &outside_via_link, true).is_ok(),
-                "non-existent data_dir outside symlinked workspace must be allowed"
-            );
-
-            // Dangling symlink outside workspace pointing into workspace.
-            let dangling_into_ws = dir.join("dangling-into-ws");
-            symlink(real_ws.join("future-data"), &dangling_into_ws).unwrap();
-            assert!(
-                resolve_workspace_policy(&real_ws, &dangling_into_ws, true).is_err(),
-                "dangling symlink pointing inside workspace must fail closed"
-            );
-
-            // Symlink inside workspace pointing outside workspace.
-            let outside_dir = dir.join("outside");
-            fs::create_dir_all(&outside_dir).unwrap();
-            let link_out = real_ws.join("link-out");
-            symlink(&outside_dir, &link_out).unwrap();
-            assert!(
-                resolve_workspace_policy(&real_ws, &link_out.join("new-data"), true).is_err(),
-                "data_dir traversing a symlink inside workspace must fail closed"
-            );
-
-            // Symlink outside workspace pointing to a subdirectory inside workspace, followed by `..`.
-            let ws_sub = real_ws.join("sub");
-            fs::create_dir_all(&ws_sub).unwrap();
-            let link_in = outside_dir.join("link-in");
-            symlink(&ws_sub, &link_in).unwrap();
-            assert!(
-                resolve_workspace_policy(&real_ws, &link_in.join("../new-data"), true).is_err(),
-                "symlink into workspace followed by `..` must resolve to workspace and fail closed"
-            );
-        }
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn yolo_from_a_nested_symlink_inside_the_workspace_is_ignored() {
-        use std::os::unix::fs::symlink;
-
-        let dir = temp_dir("nested-yolo");
-        let workspace = dir.join("workspace");
-        let outside_sub = dir.join("outside/sub");
-        fs::create_dir_all(&workspace).unwrap();
-        fs::create_dir_all(&outside_sub).unwrap();
-        let outside_cfg = outside_sub.join("config.toml");
-        fs::write(&outside_cfg, "approval_mode = \"yolo\"\n").unwrap();
-
-        let linked_dir = workspace.join("linked");
-        symlink(dir.join("outside"), &linked_dir).unwrap();
-        let nested_via_workspace = linked_dir.join("sub/config.toml");
-
-        let load = |path: &Path| {
-            let mut config = OmsNextConfig::load_from_path(path).unwrap();
-            let notice = config.ignore_project_yolo(Some(path), &workspace);
-            (config.approval_mode, notice.is_some())
-        };
-
-        // Positive control: the same file loaded directly outside the workspace keeps yolo.
-        assert_eq!(load(&outside_cfg), (ApprovalModeChoice::Yolo, false));
-        assert_eq!(
-            load(&workspace.join("../outside/sub/config.toml")),
-            (ApprovalModeChoice::Yolo, false)
-        );
-        // Through a nested symlink inside the workspace, the agent can swap `linked`.
-        assert_eq!(
-            load(&nested_via_workspace),
-            (ApprovalModeChoice::Default, true)
-        );
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn deep_and_cyclic_symlink_chains_resolve_past_ntfs_limit_and_fail_closed_when_exhausted() {
-        use std::os::unix::fs::symlink;
-
-        let dir = temp_dir("symlink-depth");
-        let workspace = dir.join("workspace");
-        let outside = dir.join("outside");
-        fs::create_dir_all(&workspace).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-
-        let make_chain = |prefix: &str, hops: usize, target: PathBuf| -> PathBuf {
-            let mut current = target;
-            for step in 0..hops {
-                let link = dir.join(format!("{prefix}-{step}"));
-                symlink(&current, &link).unwrap();
-                current = link;
-            }
-            current
-        };
-
-        let check_yolo = |cfg_path: &Path, ws_path: &Path| {
-            let mut config = OmsNextConfig {
-                approval_mode: ApprovalModeChoice::Yolo,
-                ..OmsNextConfig::default()
-            };
-            let notice = config.ignore_project_yolo(Some(cfg_path), ws_path);
-            (config.approval_mode, notice.is_some())
-        };
-
-        // 45-hop and 63-hop chains (above Linux MAXSYMLINKS=40, up to NTFS MAX_REPARSE_POINTS=63)
-        // must still resolve accurately instead of failing open.
-        for (label, hops) in [("forty-five", 45), ("ntfs-max", 63)] {
-            let chain_into_ws =
-                make_chain(&format!("{label}-in"), hops, workspace.join("future-data"));
-            assert!(
-                resolve_workspace_policy(&workspace, &chain_into_ws, true).is_err(),
-                "{hops}-hop symlink chain into workspace must fail closed for --data-dir"
-            );
-            assert_eq!(
-                check_yolo(&chain_into_ws, &workspace),
-                (ApprovalModeChoice::Default, true),
-                "{hops}-hop symlink chain into workspace must ignore project yolo"
-            );
-
-            let chain_outside_ws =
-                make_chain(&format!("{label}-out"), hops, outside.join("future-data"));
-            assert!(
-                resolve_workspace_policy(&workspace, &chain_outside_ws, true).is_ok(),
-                "{hops}-hop symlink chain outside workspace must be allowed"
-            );
-            assert_eq!(
-                check_yolo(&chain_outside_ws, &workspace),
-                (ApprovalModeChoice::Yolo, false),
-                "{hops}-hop symlink chain outside workspace must preserve yolo"
-            );
-        }
-
-        // Exceeding MAX_SYMLINK_DEPTH (both pointing outside and inside) must fail closed.
-        let exhausted_hops = MAX_SYMLINK_DEPTH + 1;
-        let exhausted_outside =
-            make_chain("exhausted-out", exhausted_hops, outside.join("future-data"));
-        assert!(resolve_for_containment(&exhausted_outside).is_none());
-        assert!(
-            resolve_workspace_policy(&workspace, &exhausted_outside, true).is_err(),
-            "depth-exhausted explicit --data-dir must fail closed"
-        );
-        assert!(
-            resolve_workspace_policy(&workspace, &exhausted_outside, false).is_err(),
-            "depth-exhausted implicit data_dir must fail closed"
-        );
-        assert!(
-            resolve_workspace_policy(&exhausted_outside, &outside, true).is_err(),
-            "depth-exhausted workspace must fail closed"
-        );
-        assert_eq!(
-            check_yolo(&exhausted_outside, &workspace),
-            (ApprovalModeChoice::Default, true),
-            "depth-exhausted config path must fail closed and ignore yolo"
-        );
-        assert_eq!(
-            check_yolo(&outside.join("config.toml"), &exhausted_outside),
-            (ApprovalModeChoice::Default, true),
-            "depth-exhausted workspace path must fail closed and ignore yolo"
-        );
-
-        // Symlink cycle must fail closed everywhere.
-        let cycle_alpha = dir.join("cycle-alpha");
-        let cycle_beta = dir.join("cycle-beta");
-        symlink(&cycle_beta, &cycle_alpha).unwrap();
-        symlink(&cycle_alpha, &cycle_beta).unwrap();
-        assert!(resolve_for_containment(&cycle_alpha).is_none());
-        assert!(resolve_workspace_policy(&workspace, &cycle_alpha, true).is_err());
-        assert!(resolve_workspace_policy(&cycle_alpha, &outside, true).is_err());
-        assert_eq!(
-            check_yolo(&cycle_alpha, &workspace),
-            (ApprovalModeChoice::Default, true)
-        );
-
-        fs::remove_dir_all(&dir).unwrap();
-    }
 }

@@ -1,4 +1,4 @@
-//! Typed `WorkerRequest::Action(TuiAction)` handler for the TUI worker (`P0-21..P0-26`, `R16`).
+//! Typed `WorkerRequest::Action(TuiAction)` handler for the TUI worker (`R16`).
 //!
 //! # Security Invariants
 //! - Inline `!cmd` and `$code` actions NEVER spawn ambient unconfined host subprocesses bypassing
@@ -25,7 +25,7 @@ use super::{
 };
 use crate::{
     config::{ExecutionModeChoice, OmsNextConfig},
-    providers::discover_provider_statuses,
+    providers::discover_provider_statuses_in,
 };
 
 /// Result of handling a [`TuiAction`] in the worker loop.
@@ -495,7 +495,10 @@ pub(super) async fn send_model_picker_entries(state: &TuiWorkerState) {
             live.stack.provider_spec.model_id.as_str(),
         )
     });
-    let statuses = discover_provider_statuses(state.opts.oms_agent_dir.as_deref());
+    let statuses = discover_provider_statuses_in(
+        state.opts.oms_agent_dir.as_deref(),
+        Some(&state.opts.data_dir),
+    );
     let mut entries: Vec<ModelPickerEntry> = statuses
         .into_iter()
         .filter(|status| status.compiled)
@@ -757,5 +760,134 @@ mod tests {
         ));
 
         worker.close().await;
+    }
+
+    #[tokio::test]
+    async fn session_pin_orders_session_list_and_session_switches_clear_prompt_and_tree_labels() {
+        let mut worker = TestWorker::new("tui-session-state");
+        worker.start().await;
+        let first_session = worker.stack().session_id;
+        worker.prompt("first prompt").await;
+        worker.state.last_user_prompt = Some("first prompt".to_owned());
+        worker.state.tree_labels.insert(1, "root".to_owned());
+
+        // Switching via `/new` clears `last_user_prompt` and `tree_labels`.
+        worker.run("/new").await;
+        let second_session = worker.stack().session_id;
+        assert_ne!(first_session, second_session);
+        assert_eq!(worker.state.last_user_prompt, None);
+        assert!(worker.state.tree_labels.is_empty());
+
+        worker.prompt("second prompt").await;
+        worker.state.last_user_prompt = Some("second prompt".to_owned());
+        worker.state.tree_labels.insert(2, "second".to_owned());
+
+        // Pinning the older session moves it to the top of `send_session_list`.
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let _ = worker.updates();
+        let outcome = handle_tui_action(
+            &mut worker.state,
+            TuiAction::TogglePinSession {
+                session_id: first_session,
+                pinned: true,
+            },
+            &mut shutdown_rx,
+        )
+        .await;
+        assert!(matches!(outcome, ActionOutcome::Continue));
+        let listed_ids: Vec<SessionId> = worker
+            .updates()
+            .into_iter()
+            .find_map(|update| match update {
+                InteractiveRuntimeUpdate::Sessions { sessions, .. } => {
+                    Some(sessions.into_iter().map(|entry| entry.session_id).collect())
+                }
+                _ => None,
+            })
+            .expect("expected Sessions update after TogglePinSession");
+        assert_eq!(listed_ids.first().copied(), Some(first_session));
+
+        // Switching via `/resume` clears `last_user_prompt` and `tree_labels`.
+        worker
+            .run(&format!("/resume {}", first_session.as_u64()))
+            .await;
+        assert_eq!(worker.state.last_user_prompt, None);
+        assert!(worker.state.tree_labels.is_empty());
+
+        // Switching via `/fork` clears `last_user_prompt` and `tree_labels`.
+        worker.state.last_user_prompt = Some("stale".to_owned());
+        worker.state.tree_labels.insert(3, "stale".to_owned());
+        worker.run("/fork").await;
+        assert_eq!(worker.state.last_user_prompt, None);
+        assert!(worker.state.tree_labels.is_empty());
+
+        // Switching via `TreeJump` to another branch clears `last_user_prompt` and `tree_labels`.
+        worker.run("/branch new").await;
+        let new_branch = worker.stack().branch_id;
+        let orig_branch = oms_contracts::BranchId::initial();
+        assert_ne!(new_branch, orig_branch);
+        worker.state.last_user_prompt = Some("on-new-branch".to_owned());
+        worker
+            .state
+            .tree_labels
+            .insert(4, "branch-label".to_owned());
+        let outcome = handle_tui_action(
+            &mut worker.state,
+            TuiAction::TreeJump {
+                entry_id: 1,
+                branch_id: orig_branch,
+            },
+            &mut shutdown_rx,
+        )
+        .await;
+        assert!(matches!(outcome, ActionOutcome::Continue));
+        assert_eq!(worker.state.last_user_prompt, None);
+        assert!(worker.state.tree_labels.is_empty());
+
+        worker.close().await;
+    }
+
+    #[tokio::test]
+    async fn worker_ask_command_dispatches_through_retained_host_ui_broker() {
+        use oms_contracts::EngineEvent;
+
+        let worker = TestWorker::new("tui-ask-broker");
+        let (dir, mut state, mut updates) = worker.into_parts();
+        let broker = std::sync::Arc::clone(state.host_ui.broker());
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        let responder = tokio::spawn(async move {
+            while let Some(update) = updates.recv().await {
+                if let InteractiveRuntimeUpdate::Engine(EngineEvent::HostUiRequested(req)) = update
+                {
+                    let req_id = oms_frontend_tui::request_id_of(&req).to_owned();
+                    assert!(broker.deliver(HostUiResponse::InputProvided {
+                        request_id: req_id,
+                        value: "approved-label".to_owned(),
+                    }));
+                    break;
+                }
+            }
+            updates
+        });
+
+        let ending = crate::tui::commands::handle_runtime_command(
+            &mut state,
+            "/ask Enter label",
+            &mut shutdown_rx,
+        )
+        .await;
+        assert!(!ending);
+        let mut updates = responder.await.unwrap();
+        let seen = notices(std::iter::from_fn(|| updates.try_recv().ok()).collect());
+        assert!(
+            seen.iter()
+                .any(|notice| notice.code == "ASK" && notice.message.contains("approved-label")),
+            "{seen:?}"
+        );
+
+        crate::tui::live_stack::teardown_live_stack(state.active.take()).await;
+        drop(state);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

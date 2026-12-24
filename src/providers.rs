@@ -83,7 +83,7 @@ pub(crate) use self::resolution::{ResolvedProviderSpec, ResolvedTarget, resolve_
 #[cfg(any(feature = "frontend-tui", feature = "mesh"))]
 pub(crate) use self::switch::choose_model;
 pub use self::{
-    discovery::{ProviderStatus, discover_provider_statuses},
+    discovery::{ProviderStatus, discover_provider_statuses, discover_provider_statuses_in},
     kind::ProviderKind,
     model_target::parse_model_target,
     target::Routing,
@@ -158,7 +158,7 @@ pub(crate) fn build_provider(
     store: SqliteSessionStore,
     session_id: SessionId,
     data_dir: &Path,
-    workspace: &Path,
+    exposed_workspace: Option<&Path>,
     system_instructions: Option<String>,
     thinking_hook: Option<ThinkingDeltaHook>,
 ) -> OmsResult<BuiltProvider> {
@@ -168,7 +168,7 @@ pub(crate) fn build_provider(
         catalog_model,
     } = resolved;
     let spec = &target.spec;
-    let _ = (data_dir, workspace);
+    let _ = (data_dir, exposed_workspace);
     match spec.kind {
         #[cfg(feature = "provider-openai")]
         ProviderKind::OpenAi => openai::build_openai_provider(
@@ -176,6 +176,8 @@ pub(crate) fn build_provider(
             epochs,
             store,
             session_id,
+            data_dir,
+            exposed_workspace,
             system_instructions,
             thinking_hook,
             catalog_model.map(|model| *model),
@@ -187,13 +189,19 @@ pub(crate) fn build_provider(
             store,
             session_id,
             data_dir,
-            workspace,
+            exposed_workspace,
             system_instructions,
         ),
         #[cfg(feature = "provider-google")]
-        ProviderKind::Google => {
-            google::build_google_provider(spec, epochs, store, session_id, system_instructions)
-        }
+        ProviderKind::Google => google::build_google_provider(
+            spec,
+            epochs,
+            store,
+            session_id,
+            data_dir,
+            exposed_workspace,
+            system_instructions,
+        ),
         #[cfg(feature = "provider-bedrock")]
         ProviderKind::Bedrock => {
             bedrock::build_bedrock_provider(spec, epochs, store, session_id, system_instructions)
@@ -221,6 +229,8 @@ pub(crate) fn build_provider(
             epochs,
             store,
             session_id,
+            data_dir,
+            exposed_workspace,
             system_instructions,
             thinking_hook,
         ),
@@ -230,6 +240,8 @@ pub(crate) fn build_provider(
             epochs,
             store,
             session_id,
+            data_dir,
+            exposed_workspace,
             system_instructions,
             thinking_hook,
         ),
@@ -240,7 +252,7 @@ pub(crate) fn build_provider(
             store,
             session_id,
             data_dir,
-            workspace,
+            exposed_workspace,
             system_instructions,
             thinking_hook,
         ),

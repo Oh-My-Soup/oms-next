@@ -65,6 +65,25 @@ fn data_dir_or_default(explicit: Option<PathBuf>) -> OmsResult<PathBuf> {
     explicit.map_or_else(default_data_dir, Ok)
 }
 
+/// Resolve the host data directory while ignoring `cfg.data_dir` if the config file resides inside
+/// `workspace` (`R13`/`R19`), without mutating `cfg` so downstream `sanitize_workspace_config`
+/// calls still emit every security warning.
+#[cfg(any(feature = "frontend-tui", feature = "frontend-acp"))]
+fn safe_data_dir_for_workspace(
+    explicit: Option<PathBuf>,
+    cfg: &OmsNextConfig,
+    config_path: Option<&Path>,
+    workspace: &Path,
+) -> OmsResult<PathBuf> {
+    if let Some(dir) = explicit {
+        return Ok(dir);
+    }
+    if let Some(configured) = cfg.safe_configured_data_dir(config_path, workspace) {
+        return Ok(PathBuf::from(configured));
+    }
+    default_data_dir()
+}
+
 /// Resolve the host data directory from explicit `--data-dir`, then user-level `cfg.data_dir`
 /// (already stripped if the config file lives inside `workspace`), then default XDG/AppData.
 fn data_dir_for_config(explicit: Option<PathBuf>, cfg: &OmsNextConfig) -> OmsResult<PathBuf> {
@@ -192,11 +211,15 @@ fn approval_mode_override(yolo: bool) -> Option<ApprovalModeChoice> {
 fn build_launch_options_from_tui(
     args: &TuiArgs,
     cfg: &OmsNextConfig,
+    config_path: Option<&Path>,
 ) -> OmsResult<RuntimeLaunchOptions> {
     let explicit_data_dir = args.data_dir.is_some();
+    let workspace = args.workspace.clone().unwrap_or_else(default_workspace);
+    let data_dir =
+        safe_data_dir_for_workspace(args.data_dir.clone(), cfg, config_path, &workspace)?;
     Ok(RuntimeLaunchOptions {
-        workspace: args.workspace.clone().unwrap_or_else(default_workspace),
-        data_dir: data_dir_for_config(args.data_dir.clone(), cfg)?,
+        workspace,
+        data_dir,
         explicit_data_dir,
         session_id: None,
         branch_id: None,
@@ -276,11 +299,15 @@ fn build_launch_options_from_run(
 fn build_launch_options_from_acp(
     args: &AcpArgs,
     cfg: &OmsNextConfig,
+    config_path: Option<&Path>,
 ) -> OmsResult<RuntimeLaunchOptions> {
     let explicit_data_dir = args.data_dir.is_some();
+    let workspace = args.workspace.clone().unwrap_or_else(default_workspace);
+    let data_dir =
+        safe_data_dir_for_workspace(args.data_dir.clone(), cfg, config_path, &workspace)?;
     Ok(RuntimeLaunchOptions {
-        workspace: args.workspace.clone().unwrap_or_else(default_workspace),
-        data_dir: data_dir_for_config(args.data_dir.clone(), cfg)?,
+        workspace,
+        data_dir,
         explicit_data_dir,
         session_id: None,
         branch_id: None,
@@ -775,19 +802,17 @@ async fn dispatch_bare_default(
     )
 )]
 async fn dispatch_tui(
-    mut cfg: OmsNextConfig,
+    cfg: OmsNextConfig,
     config_path: Option<PathBuf>,
     args: TuiArgs,
 ) -> OmsResult<()> {
     #[cfg(feature = "frontend-tui")]
     {
-        let workspace = args.workspace.clone().unwrap_or_else(default_workspace);
-        // Sanitize workspace-resident user config BEFORE resolving data_dir so untrusted files
-        // cannot redirect data_dir (`R13`/`R19`). Project `.oms/config.toml` is applied inside
-        // `run_interactive_tui` so notices also appear in the TUI transcript.
-        let _ = cfg.sanitize_workspace_config(config_path.as_deref(), &workspace);
+        // Leave `cfg` unmutated here so `run_interactive_tui` runs `sanitize_workspace_config`
+        // once and surfaces every R13/R19 warning in the TUI transcript, while
+        // `build_launch_options_from_tui` still ignores untrusted workspace-resident `data_dir`.
         let launch = TuiLaunch {
-            opts: build_launch_options_from_tui(&args, &cfg)?,
+            opts: build_launch_options_from_tui(&args, &cfg, config_path.as_deref())?,
             session: first_session(&args),
             offline: args.offline,
             theme: args.theme,
@@ -798,7 +823,7 @@ async fn dispatch_tui(
 
     #[cfg(not(feature = "frontend-tui"))]
     {
-        let _ = (&mut cfg, config_path, args);
+        let _ = (cfg, config_path, args);
         Err(oms_next::modules::format_enable_hint("frontend-tui", None))
     }
 }
@@ -811,21 +836,22 @@ async fn dispatch_tui(
     )
 )]
 async fn dispatch_acp(
-    mut cfg: OmsNextConfig,
+    cfg: OmsNextConfig,
     config_path: Option<PathBuf>,
     args: AcpArgs,
 ) -> OmsResult<()> {
     #[cfg(feature = "frontend-acp")]
     {
-        let workspace = args.workspace.clone().unwrap_or_else(default_workspace);
-        let _ = cfg.sanitize_workspace_config(config_path.as_deref(), &workspace);
-        let opts = build_launch_options_from_acp(&args, &cfg)?;
+        // Leave `cfg` unmutated here so `LiveAcpBackend::build_live_session` sanitizes against
+        // each session's workspace and emits every R13/R19 warning, while
+        // `build_launch_options_from_acp` still ignores untrusted workspace-resident `data_dir`.
+        let opts = build_launch_options_from_acp(&args, &cfg, config_path.as_deref())?;
         oms_next::acp::run_acp_stdio_server(cfg, config_path, opts).await
     }
 
     #[cfg(not(feature = "frontend-acp"))]
     {
-        let _ = (&mut cfg, config_path, args);
+        let _ = (cfg, config_path, args);
         Err(oms_next::modules::format_enable_hint("frontend-acp", None))
     }
 }

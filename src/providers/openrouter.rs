@@ -1,6 +1,6 @@
 //! `OpenRouter` provider behind a scoped credential broker.
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use oms_contracts::{RedirectPolicy, SecretHandleId, SessionId};
 use oms_provider_openrouter::{OpenRouterConfig, OpenRouterProvider, PROVIDER_MODULE_ID};
@@ -19,24 +19,92 @@ use super::{
 };
 use crate::config::OmsResult;
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "provider constructor binds spec, epochs, store, session, paths, instructions, and hook once"
+)]
 pub(super) fn build_openrouter_provider(
     spec: &ResolvedProviderSpec,
     epochs: LiveEpochFence,
     store: SqliteSessionStore,
     session_id: SessionId,
+    data_dir: &Path,
+    exposed_workspace: Option<&Path>,
     system_instructions: Option<String>,
     thinking_hook: Option<ThinkingDeltaHook>,
 ) -> OmsResult<BuiltProvider> {
-    let (_, api_key) = require_first_env(&["OPENROUTER_API_KEY"], "openrouter")?;
-    let redactor = build_redactor_for_secrets(&[("openrouter_api_key", &api_key)])?;
-    let secret_handle = SecretHandleId::new("openrouter-api-key")
-        .map_err(|error| format!("invalid secret handle: {error}"))?;
-    let affinity = build_key_affinity("oms-next-openrouter", &api_key)?;
+    let (redactor, secret_handle, affinity, broker): (
+        _,
+        SecretHandleId,
+        _,
+        Arc<dyn HttpCredentialBroker>,
+    ) = if let Ok((_, api_key)) = require_first_env(&["OPENROUTER_API_KEY"], "openrouter") {
+        let redactor = build_redactor_for_secrets(&[("openrouter_api_key", &api_key)])?;
+        let secret_handle = SecretHandleId::new("openrouter-api-key")
+            .map_err(|error| format!("invalid secret handle: {error}"))?;
+        let affinity = build_key_affinity("oms-next-openrouter", &api_key)?;
+        let broker: Arc<dyn HttpCredentialBroker> = build_http_broker(
+            epochs.clone(),
+            &redactor,
+            Some(HttpSecret {
+                handle: secret_handle.clone(),
+                value: api_key,
+                target_url: &spec.endpoint_url,
+                allowed_paths: Vec::new(),
+                provider: PROVIDER_MODULE_ID,
+                account: affinity.clone(),
+            }),
+        )? as _;
+        (redactor, secret_handle, affinity, broker)
+    } else {
+        #[cfg(feature = "auth")]
+        {
+            let redactor = build_redactor_for_secrets(&[])?;
+            let scoped = build_http_broker(epochs.clone(), &redactor, None)?;
+            let Some(handle) = crate::auth::select_and_register_provider_credential(
+                crate::auth::BrokeredAuthRequest {
+                    data_dir,
+                    workspace: exposed_workspace,
+                    kind: super::ProviderKind::OpenRouter,
+                    session_id,
+                    model_id: &spec.model_id,
+                    endpoint_url: &spec.endpoint_url,
+                    allowed_paths: Vec::new(),
+                    provider_module_id: PROVIDER_MODULE_ID,
+                    credential_header: "authorization",
+                    credential_prefix: Some("Bearer "),
+                    oauth_credential_header: Some("authorization"),
+                    oauth_credential_prefix: Some("Bearer "),
+                },
+                &scoped,
+            )?
+            else {
+                return Err(
+                    "missing credentials for `openrouter` provider: set OPENROUTER_API_KEY (or store a credential in `oms-auth`)"
+                        .to_owned(),
+                );
+            };
+            let broker: Arc<dyn HttpCredentialBroker> = scoped as _;
+            (
+                redactor,
+                handle.secret_handle,
+                handle.account_affinity,
+                broker,
+            )
+        }
+        #[cfg(not(feature = "auth"))]
+        {
+            let _ = (data_dir, exposed_workspace);
+            return Err(
+                "missing credentials for `openrouter` provider: set OPENROUTER_API_KEY".to_owned(),
+            );
+        }
+    };
 
     let mut cfg = OpenRouterConfig::with_endpoint(
         spec.endpoint_url.clone(),
         spec.model_id.clone(),
-        affinity.clone(),
+        affinity,
         secret_handle.clone(),
     )
     .with_app_title("oms-next")
@@ -52,18 +120,6 @@ pub(super) fn build_openrouter_provider(
     }
 
     let capabilities = provider_capabilities(&cfg.endpoint_url, Some(&secret_handle))?;
-    let broker: Arc<dyn HttpCredentialBroker> = build_http_broker(
-        epochs.clone(),
-        &redactor,
-        Some(HttpSecret {
-            handle: secret_handle,
-            value: api_key,
-            target_url: &cfg.endpoint_url,
-            allowed_paths: Vec::new(),
-            provider: PROVIDER_MODULE_ID,
-            account: affinity,
-        }),
-    )? as _;
 
     let mut provider = OpenRouterProvider::new(cfg, broker)
         .map_err(|error| format!("failed to construct OpenRouterProvider: {error}"))?
@@ -85,4 +141,90 @@ pub(super) fn build_openrouter_provider(
         redactor,
         capabilities,
     })
+}
+
+#[cfg(feature = "auth")]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openrouter_oms_auth_builds_provider_and_auto_redacts_secret() {
+        const PROBE_ENV: &str = "OMS_NEXT_TEST_OPENROUTER_AUTH";
+
+        if std::env::var_os(PROBE_ENV).is_some() {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "oms-next-openrouter-auth-{}-{nanos}",
+                std::process::id()
+            ));
+            let ws = dir.join("workspace");
+            let data = dir.join("data");
+            std::fs::create_dir_all(&ws).unwrap();
+            std::fs::create_dir_all(&data).unwrap();
+
+            let raw_key = "sk-or-v1-test-openrouter-oms-auth-secret-556677";
+            let auth_store = crate::auth::open_credential_store(&data, Some(&ws)).unwrap();
+            let secret = oms_auth::CredentialSecret::api_key(oms_auth::ApiKeySecret::new(
+                oms_auth::SecretString::new(raw_key).unwrap(),
+            ));
+            auth_store
+                .upsert_credential(&oms_auth::ProviderId::openrouter(), &secret, false)
+                .unwrap();
+            drop(auth_store);
+
+            let store = SqliteSessionStore::open(data.join("sessions.sqlite")).unwrap();
+            let spec = ResolvedProviderSpec {
+                kind: super::super::ProviderKind::OpenRouter,
+                provider_id: "openrouter".to_owned(),
+                model_id: "anthropic/claude-sonnet-4".to_owned(),
+                display_name: "openrouter/anthropic/claude-sonnet-4".to_owned(),
+                endpoint_url: "https://openrouter.ai/api/v1/chat/completions".to_owned(),
+                thinking_effort: "off".to_owned(),
+                context_window_tokens: 200_000,
+                source: "oms-auth:agent.db".to_owned(),
+                from_oms_catalog: false,
+            };
+            let built = build_openrouter_provider(
+                &spec,
+                LiveEpochFence::initial(),
+                store,
+                SessionId::new(1),
+                &data,
+                Some(&ws),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                built
+                    .redactor
+                    .redact_bytes(format!("token={raw_key}").as_bytes()),
+                b"token=[REDACTED]"
+            );
+            drop(built);
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "providers::openrouter::tests::openrouter_oms_auth_builds_provider_and_auto_redacts_secret",
+                "--nocapture",
+            ])
+            .env(PROBE_ENV, "1")
+            .env_remove("OPENROUTER_API_KEY")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "stdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

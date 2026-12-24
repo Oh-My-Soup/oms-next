@@ -27,6 +27,8 @@ use serde::Serialize;
 
 #[cfg(any(feature = "mesh", feature = "tool-board"))]
 pub(crate) use self::assembly::has_tool_pack;
+#[cfg(feature = "context-discovery")]
+pub(crate) use self::assembly::planned_tool_ids;
 pub(crate) use self::{
     assembly::assemble_tools,
     authority::{build_authority_layers, readonly_fs_authority_layers},

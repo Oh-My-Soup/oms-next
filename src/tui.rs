@@ -56,7 +56,7 @@ use oms_runtime::AutoApproveTrustedChannel;
 use oms_sdk::TrustedApprovalChannel;
 use tokio::sync::{mpsc, watch};
 
-pub use self::host_ui::{HostUiBroker, MAX_PENDING_HOST_UI_REQUESTS};
+pub use self::host_ui::{HostUiBroker, HostUiPort, MAX_PENDING_HOST_UI_REQUESTS};
 use self::{
     clipboard::run_clipboard,
     host_ui::run_host_ui_router,
@@ -154,6 +154,10 @@ struct TuiWorkerState {
     launch: LaunchFlags,
     approval_impl: Arc<dyn TrustedApprovalChannel>,
     ui: Ui,
+    /// R16-isolated non-security `HostUiRequest`/`HostUiResponse` bridge shared with the router.
+    host_ui: HostUiPort,
+    /// Monotonic counter generating unique non-security `HostUiRequest` IDs.
+    next_host_ui_id: u64,
     /// The run that the user cancels with `Esc`.
     turn_cancel_rx: watch::Receiver<Option<RunId>>,
     active: Option<LiveStackHandle>,
@@ -329,7 +333,7 @@ pub async fn run_interactive_tui(
         TrustedTuiApprovalChannel::new_isolated(32, APPROVAL_LIMIT);
     // R16: physically separated non-security HostUiRequest/HostUiResponse channel.
     let (untrusted_ui_handle, host_ui_rx) = UntrustedFrontendUiHandle::new_channel(32);
-    let host_ui_broker = HostUiBroker::new();
+    let host_ui_broker = Arc::new(HostUiBroker::new());
     let approval_impl: Arc<dyn TrustedApprovalChannel> = if opts.auto_approve {
         Arc::new(AutoApproveTrustedChannel)
     } else {
@@ -345,6 +349,7 @@ pub async fn run_interactive_tui(
     let (clipboard_tx, clipboard_rx) = mpsc::channel::<String>(1);
 
     let ui = Ui::new(update_tx);
+    let host_ui = HostUiPort::new(Arc::clone(&host_ui_broker), ui.sender().clone());
     let mut state = TuiWorkerState {
         cfg,
         config_path,
@@ -352,6 +357,8 @@ pub async fn run_interactive_tui(
         launch: flags,
         approval_impl,
         ui: ui.clone(),
+        host_ui,
+        next_host_ui_id: 1,
         turn_cancel_rx,
         active: None,
         mesh: MeshKeeper::from_environment(),
@@ -397,7 +404,7 @@ pub async fn run_interactive_tui(
     let clipboard_handle = tokio::spawn(run_clipboard(clipboard_rx, ui));
     let host_ui_handle = tokio::spawn(run_host_ui_router(
         host_ui_rx,
-        host_ui_broker,
+        Arc::clone(&host_ui_broker),
         host_ui_shutdown_rx,
     ));
     let mut tui_session =

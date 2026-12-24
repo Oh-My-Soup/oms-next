@@ -13,7 +13,7 @@ use crate::{
     modules::format_enable_hint,
     providers::{
         ProviderKind, ProviderStatus, ResolvedProviderSpec, choose_model, choose_provider,
-        discover_provider_statuses, spec_supports_thinking_effort,
+        discover_provider_statuses_in, spec_supports_thinking_effort,
     },
 };
 
@@ -86,7 +86,10 @@ fn model_overview(state: &TuiWorkerState) -> String {
 }
 
 fn provider_statuses(state: &TuiWorkerState) -> Vec<ProviderStatus> {
-    discover_provider_statuses(state.opts.oms_agent_dir.as_deref())
+    discover_provider_statuses_in(
+        state.opts.oms_agent_dir.as_deref(),
+        Some(&state.opts.data_dir),
+    )
 }
 
 async fn switch_model(

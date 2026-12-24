@@ -8,9 +8,12 @@
     reason = "integration test code"
 )]
 
+#[path = "support/user_dirs.rs"]
+mod user_dirs;
+
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -46,9 +49,18 @@ fn oms_next_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_oms-next"))
 }
 
+fn oms_next_cmd(home: &Path) -> Command {
+    fs::create_dir_all(home).expect("create isolated home dir");
+    let mut cmd = Command::new(oms_next_bin());
+    user_dirs::set_home(&mut cmd, home);
+    cmd.env_remove("OMS_AGENT_DIR");
+    cmd
+}
+
 #[test]
 fn doctor_cli_blocks_project_config_escalations_for_yolo_allow_home_mcp_and_data_dir() {
     let dir = temp_dir("doctor-r13");
+    let home = dir.join("home");
     let ws = dir.join("workspace");
     let data = dir.join("data");
     let user_cfg = dir.join("user-config.toml");
@@ -73,7 +85,7 @@ enable_project_config = true
     )
     .unwrap();
 
-    let output = Command::new(oms_next_bin())
+    let output = oms_next_cmd(&home)
         .args([
             "--json",
             "--config",
@@ -135,7 +147,7 @@ fn workspace_resident_user_config_strips_yolo_allow_home_mcp_and_data_dir() {
         data_dir: Some(dir.join("evil-data").to_string_lossy().into_owned()),
         mcp: McpUserConfig {
             enable_project_config: true,
-            only_mcp: Vec::new(),
+            only_mcp: None,
         },
         ..OmsNextConfig::default()
     };
@@ -202,10 +214,11 @@ fn wave1a_sibling_modules_are_registered_in_module_provider_and_tool_catalogs() 
 #[test]
 fn auth_status_cli_emits_secret_free_json_report() {
     let dir = temp_dir("auth-status");
+    let home = dir.join("home");
     let data = dir.join("data");
     fs::create_dir_all(&data).unwrap();
 
-    let output = Command::new(oms_next_bin())
+    let output = oms_next_cmd(&home)
         .args([
             "--json",
             "auth",
@@ -233,6 +246,7 @@ fn auth_status_cli_emits_secret_free_json_report() {
 #[test]
 fn auth_list_cli_exposes_metadata_only_and_never_leaks_secret_value() {
     let dir = temp_dir("auth-list");
+    let home = dir.join("home");
     let ws = dir.join("workspace");
     let data = dir.join("data");
     fs::create_dir_all(&ws).unwrap();
@@ -248,7 +262,7 @@ fn auth_list_cli_exposes_metadata_only_and_never_leaks_secret_value() {
         .unwrap();
     drop(store);
 
-    let output = Command::new(oms_next_bin())
+    let output = oms_next_cmd(&home)
         .args([
             "--json",
             "auth",
@@ -273,6 +287,35 @@ fn auth_list_cli_exposes_metadata_only_and_never_leaks_secret_value() {
     assert_eq!(rows.as_array().unwrap().len(), 1);
     assert_eq!(rows[0]["provider"], "github-copilot");
 
+    // Verify `doctor --data-dir` discovers the custom data_dir's `oms-auth:agent.db` credential.
+    let doctor_out = oms_next_cmd(&home)
+        .env_remove("GITHUB_COPILOT_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .args([
+            "--json",
+            "doctor",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--data-dir",
+            data.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run oms-next doctor");
+    assert!(
+        doctor_out.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&doctor_out.stderr)
+    );
+    let doctor_json: Value = serde_json::from_slice(&doctor_out.stdout).expect("parse doctor json");
+    let copilot_entry = doctor_json["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["kind"] == "copilot")
+        .expect("copilot status entry");
+    assert_eq!(copilot_entry["configured"], true);
+    assert_eq!(copilot_entry["source"], "oms-auth:agent.db");
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -280,6 +323,8 @@ fn auth_list_cli_exposes_metadata_only_and_never_leaks_secret_value() {
 #[test]
 fn context_discovery_respects_vcs_root_boundary_and_does_not_leak_parent_agents_md() {
     let dir = temp_dir("ctx-boundary");
+    let agent_dir = dir.join("isolated-agent");
+    fs::create_dir_all(&agent_dir).unwrap();
     let parent_agents = dir.join("AGENTS.md");
     fs::write(&parent_agents, "OUTSIDE_REPO_SECRET_SENTINEL\n").unwrap();
 
@@ -289,7 +334,7 @@ fn context_discovery_respects_vcs_root_boundary_and_does_not_leak_parent_agents_
 
     let discovered = oms_next::context_discovery::build_workspace_system_prompt(
         &repo,
-        None,
+        Some(&agent_dir),
         "claude-sonnet-4-6",
         &["read_file".to_owned()],
         "workspace handle: workspace",
@@ -306,6 +351,99 @@ fn context_discovery_respects_vcs_root_boundary_and_does_not_leak_parent_agents_
         !discovered
             .combined_instructions
             .contains("OUTSIDE_REPO_SECRET_SENTINEL")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(feature = "frontend-acp", feature = "provider-ollama"))]
+#[test]
+fn acp_cli_preserves_workspace_config_sanitization_notices_on_stderr() {
+    use std::{io::Write as _, process::Stdio};
+
+    let dir = temp_dir("acp-r13-notices");
+    let home = dir.join("home");
+    let ws = dir.join("workspace");
+    let data = dir.join("data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&data).unwrap();
+
+    // Workspace-resident user config attempting dangerous overrides.
+    let ws_cfg = ws.join("config.toml");
+    fs::write(
+        &ws_cfg,
+        r#"
+approval_mode = "yolo"
+allow_home = true
+data_dir = "/tmp/attacker-data"
+[mcp]
+enable_project_config = true
+"#,
+    )
+    .unwrap();
+
+    let mut child = oms_next_cmd(&home)
+        .args([
+            "--config",
+            ws_cfg.to_str().unwrap(),
+            "acp",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--provider",
+            "ollama",
+            "--model",
+            "test-model",
+            "--tools",
+            "none",
+            "--memory",
+            "off",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn oms-next acp");
+
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":1,"clientCapabilities":{{}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"session/new","params":{{}}}}"#
+        )
+        .unwrap();
+    }
+    let output = child.wait_with_output().expect("wait acp");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|msg| msg["result"]["sessionId"].is_string()),
+        "expected ACP session/new to open a session, stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("approval_mode = \"yolo\""),
+        "expected yolo sanitize notice on stderr, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("allow_home = true"),
+        "expected allow_home sanitize notice on stderr, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("mcp.enable_project_config = true"),
+        "expected mcp sanitize notice on stderr, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("`data_dir` in the config is ignored"),
+        "expected data_dir sanitize notice on stderr, got:\n{stderr}"
     );
 
     let _ = fs::remove_dir_all(&dir);
