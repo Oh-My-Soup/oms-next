@@ -208,7 +208,7 @@ impl ActiveRuntimeStack {
     #[cfg(any(feature = "frontend-acp", feature = "frontend-tui"))]
     pub(crate) async fn close(self) -> ShutdownReport {
         let mut report = ShutdownReport::default();
-        self.close_with_report(&mut report).await;
+        Box::pin(self.close_with_report(&mut report)).await;
         report
     }
 
@@ -217,7 +217,7 @@ impl ActiveRuntimeStack {
     #[cfg(any(feature = "frontend-acp", feature = "frontend-tui", feature = "mesh"))]
     pub(crate) async fn close_with_report(mut self, report: &mut ShutdownReport) {
         let events = self.coordinator.subscribe_events();
-        self.shut_down(report).await;
+        Box::pin(self.shut_down(report)).await;
         drop(self);
         wait_for_background_storage(events, SESSION_FLUSH_LIMIT).await;
     }
@@ -291,12 +291,7 @@ async fn wait_for_background_storage(
     limit: Duration,
 ) {
     let drain = async {
-        loop {
-            match events.recv().await {
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
+        while let Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) = events.recv().await {}
     };
     #[expect(
         clippy::let_underscore_must_use,
@@ -1009,7 +1004,7 @@ mod tests {
             drop(bg_tx);
         });
 
-        let _ = stack.close().await;
+        assert_eq!(stack.close().await.errors, [] as [String; 0]);
         assert!(
             released.load(Ordering::Acquire),
             "teardown returned before background storage task released its SQLite handle"

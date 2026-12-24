@@ -903,7 +903,7 @@ mod tests {
                 "oms-next-acp-bg-storage-{label}-{}",
                 std::process::id()
             ));
-            let _ = fs::remove_dir_all(&dir);
+            fs::remove_dir_all(&dir).ok();
             let mut opts = launch_options(&dir, "127.0.0.1:1");
             opts.observer_override = Some(ObserverChoice::Off);
             opts.memory_override = Some(memory_choice);

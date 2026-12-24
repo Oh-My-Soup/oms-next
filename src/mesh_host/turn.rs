@@ -122,17 +122,14 @@ pub(super) async fn run_turn(
                         stop.send_replace(true);
                     }
                     event = member.next_event(), if !is_over => {
-                        match event {
-                            Some(event) => {
-                                if take_mid_turn_event(member, inbox, event, limit).await {
-                                    has_news = true;
-                                    stop.send_replace(true);
-                                }
-                            }
-                            None => {
-                                is_over = true;
+                        if let Some(event) = event {
+                            if take_mid_turn_event(member, inbox, event, limit).await {
+                                has_news = true;
                                 stop.send_replace(true);
                             }
+                        } else {
+                            is_over = true;
+                            stop.send_replace(true);
                         }
                     }
                 }

@@ -364,7 +364,7 @@ mod tests {
         };
 
         let dir = std::env::temp_dir().join(format!("oms-next-guest-store-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir).ok();
         let workspace = dir.join("workspace");
         let data_dir = dir.join("data");
         fs::create_dir_all(&workspace).unwrap();
@@ -495,7 +495,7 @@ mod tests {
         };
 
         // Positive control (CS-53): a local subagent attempts to auto-load the active module.
-        let local_notices = open_for("LocalScout", local_node).await;
+        let local_notices = Box::pin(open_for("LocalScout", local_node)).await;
         assert!(
             local_notices
                 .iter()
@@ -504,7 +504,7 @@ mod tests {
         );
 
         // Remote guest subagent must NOT load or attempt to load any local store module.
-        let guest_notices = open_for("GuestScout", remote_node).await;
+        let guest_notices = Box::pin(open_for("GuestScout", remote_node)).await;
         assert!(
             !guest_notices
                 .iter()
