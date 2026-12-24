@@ -1,6 +1,6 @@
 //! Anthropic provider behind a scoped credential broker.
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use oms_contracts::{RedirectPolicy, SecretHandleId, SessionId};
 use oms_provider_anthropic::{
@@ -28,19 +28,10 @@ pub(super) fn build_anthropic_provider(
     epochs: LiveEpochFence,
     store: SqliteSessionStore,
     session_id: SessionId,
+    data_dir: &Path,
+    workspace: &Path,
     system_instructions: Option<String>,
 ) -> OmsResult<BuiltProvider> {
-    let (env_name, secret_val) =
-        require_first_env(&["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"], "anthropic")?;
-    let auth_mode = if env_name == "ANTHROPIC_OAUTH_TOKEN" {
-        AnthropicAuthMode::OAuthBearer
-    } else {
-        AnthropicAuthMode::ApiKey
-    };
-
-    let redactor = build_redactor_for_secrets(&[("anthropic_secret", &secret_val)])?;
-    let secret_handle = SecretHandleId::new("anthropic-api-key")
-        .map_err(|error| format!("invalid secret handle: {error}"))?;
     let endpoint = normalize_anthropic_endpoint(&spec.endpoint_url);
     let parsed = Url::parse(&endpoint).map_err(|error| {
         format!(
@@ -53,23 +44,94 @@ pub(super) fn build_anthropic_provider(
     } else {
         Vec::new()
     };
-    let affinity = match auth_mode {
-        AnthropicAuthMode::ApiKey => build_key_affinity("oms-next-anthropic", &secret_val)?,
-        AnthropicAuthMode::OAuthBearer => build_account_affinity("oms-next-anthropic-oauth")?,
+
+    let (auth_mode, redactor, secret_handle, affinity, broker): (
+        AnthropicAuthMode,
+        _,
+        SecretHandleId,
+        _,
+        Arc<dyn HttpCredentialBroker>,
+    ) = if let Ok((env_name, secret_val)) =
+        require_first_env(&["ANTHROPIC_API_KEY", "ANTHROPIC_OAUTH_TOKEN"], "anthropic")
+    {
+        let auth_mode = if env_name == "ANTHROPIC_OAUTH_TOKEN" {
+            AnthropicAuthMode::OAuthBearer
+        } else {
+            AnthropicAuthMode::ApiKey
+        };
+        let redactor = build_redactor_for_secrets(&[("anthropic_secret", &secret_val)])?;
+        let secret_handle = SecretHandleId::new("anthropic-api-key")
+            .map_err(|error| format!("invalid secret handle: {error}"))?;
+        let affinity = match auth_mode {
+            AnthropicAuthMode::ApiKey => build_key_affinity("oms-next-anthropic", &secret_val)?,
+            AnthropicAuthMode::OAuthBearer => build_account_affinity("oms-next-anthropic-oauth")?,
+        };
+        let broker: Arc<dyn HttpCredentialBroker> = build_http_broker(
+            epochs.clone(),
+            &redactor,
+            Some(HttpSecret {
+                handle: secret_handle.clone(),
+                value: secret_val,
+                target_url: &endpoint,
+                allowed_paths,
+                provider: PROVIDER_MODULE_ID,
+                account: affinity.clone(),
+            }),
+        )? as _;
+        (auth_mode, redactor, secret_handle, affinity, broker)
+    } else {
+        #[cfg(feature = "auth")]
+        {
+            let redactor = build_redactor_for_secrets(&[])?;
+            let scoped = build_http_broker(epochs.clone(), &redactor, None)?;
+            let Some(handle) = crate::auth::select_and_register_provider_credential(
+                crate::auth::BrokeredAuthRequest {
+                    data_dir,
+                    workspace: Some(workspace),
+                    kind: super::ProviderKind::Anthropic,
+                    session_id,
+                    model_id: &spec.model_id,
+                    endpoint_url: &endpoint,
+                    allowed_paths,
+                    provider_module_id: PROVIDER_MODULE_ID,
+                    credential_header: "x-api-key",
+                    credential_prefix: None,
+                },
+                &scoped,
+            )?
+            else {
+                return Err(
+                    "missing credentials for `anthropic` provider: set ANTHROPIC_API_KEY or ANTHROPIC_OAUTH_TOKEN (or store a credential in `oms-auth`)"
+                        .to_owned(),
+                );
+            };
+            let auth_mode = if handle
+                .credential_header
+                .eq_ignore_ascii_case("authorization")
+            {
+                AnthropicAuthMode::OAuthBearer
+            } else {
+                AnthropicAuthMode::ApiKey
+            };
+            let broker: Arc<dyn HttpCredentialBroker> = scoped as _;
+            (
+                auth_mode,
+                redactor,
+                handle.secret_handle,
+                handle.account_affinity,
+                broker,
+            )
+        }
+        #[cfg(not(feature = "auth"))]
+        {
+            let _ = (data_dir, workspace, allowed_paths);
+            return Err(
+                "missing credentials for `anthropic` provider: set ANTHROPIC_API_KEY or ANTHROPIC_OAUTH_TOKEN"
+                    .to_owned(),
+            );
+        }
     };
     let capabilities = provider_capabilities(&endpoint, Some(&secret_handle))?;
-    let broker: Arc<dyn HttpCredentialBroker> = build_http_broker(
-        epochs.clone(),
-        &redactor,
-        Some(HttpSecret {
-            handle: secret_handle.clone(),
-            value: secret_val,
-            target_url: &endpoint,
-            allowed_paths,
-            provider: PROVIDER_MODULE_ID,
-            account: affinity.clone(),
-        }),
-    )? as _;
 
     let mut cfg =
         AnthropicMessagesConfig::new(endpoint, spec.model_id.clone(), affinity, secret_handle)

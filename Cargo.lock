@@ -19,12 +19,47 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aead"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d122413f284cf2d62fb1b7db97e02edb8cda96d769b16e443a4f6195e35662b0"
+dependencies = [
+ "crypto-common 0.1.7",
+ "generic-array",
+]
+
+[[package]]
+name = "aead"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99"
 dependencies = [
  "crypto-common 0.2.2",
- "inout",
+ "inout 0.2.6",
+]
+
+[[package]]
+name = "aes"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b169f7a6d4742236a0a00c541b845991d0ac43e546831af1249753ab4c3aa3a0"
+dependencies = [
+ "cfg-if",
+ "cipher 0.4.4",
+ "cpufeatures 0.2.17",
+]
+
+[[package]]
+name = "aes-gcm"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "831010a0f742e1209b3bcea8fab6a8e149051ba6099432c8cb2cc117dec3ead1"
+dependencies = [
+ "aead 0.5.2",
+ "aes",
+ "cipher 0.4.4",
+ "ctr",
+ "ghash",
+ "subtle",
 ]
 
 [[package]]
@@ -216,7 +251,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
- "cipher",
+ "cipher 0.5.3",
  "cpufeatures 0.3.2",
  "rand_core 0.10.1",
  "zeroize",
@@ -228,11 +263,21 @@ version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb"
 dependencies = [
- "aead",
+ "aead 0.6.1",
  "chacha20",
- "cipher",
+ "cipher 0.5.3",
  "poly1305",
  "zeroize",
+]
+
+[[package]]
+name = "cipher"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
+dependencies = [
+ "crypto-common 0.1.7",
+ "inout 0.1.4",
 ]
 
 [[package]]
@@ -243,7 +288,7 @@ checksum = "45b4c992923b8e9b6bbf40cbc26a6e531c07c128d8baf2ec9ff67fddbfaf88b5"
 dependencies = [
  "block-buffer 0.12.3",
  "crypto-common 0.2.2",
- "inout",
+ "inout 0.2.6",
 ]
 
 [[package]]
@@ -548,6 +593,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
  "generic-array",
+ "rand_core 0.6.4",
  "typenum",
 ]
 
@@ -559,6 +605,15 @@ checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
  "hybrid-array",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "ctr"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0369ee1ad671834580515889b80f2ea915f23b8be8d0daa4bbaf2ac5c7590835"
+dependencies = [
+ "cipher 0.4.4",
 ]
 
 [[package]]
@@ -952,6 +1007,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ghash"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0d8a4362ccb29cb0b265253fb0a2728f592895ee6854fd9bc13f2ffda266ff1"
+dependencies = [
+ "opaque-debug",
+ "polyval",
+]
+
+[[package]]
 name = "gimli"
 version = "0.33.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1011,6 +1076,15 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
+name = "hkdf"
+version = "0.12.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b5f8eb2ad728638ea2c7d47a21db23b7b58a72ed6a38256b8a1849f15fbbdf7"
+dependencies = [
+ "hmac",
+]
 
 [[package]]
 name = "hmac"
@@ -1268,6 +1342,15 @@ dependencies = [
 
 [[package]]
 name = "inout"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
+dependencies = [
+ "generic-array",
+]
+
+[[package]]
+name = "inout"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
@@ -1509,6 +1592,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "oms-auth"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "async-trait",
+ "base64 0.22.1",
+ "getrandom 0.4.4",
+ "hkdf",
+ "oms-contracts",
+ "oms-platform-user",
+ "oms-provider-support",
+ "oms-sdk",
+ "oms-security-runtime",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "oms-beads-kernel"
 version = "0.1.0"
 dependencies = [
@@ -1539,6 +1648,20 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "oms-context-discovery"
+version = "0.1.0"
+dependencies = [
+ "oms-contracts",
+ "oms-platform-fs-safe",
+ "oms-platform-user",
+ "percent-encoding",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -1577,9 +1700,11 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "hex",
+ "oms-auth",
  "oms-board-kernel",
  "oms-compaction-kernel",
  "oms-confinement",
+ "oms-context-discovery",
  "oms-contracts",
  "oms-daemon",
  "oms-frontend-acp",
@@ -1596,6 +1721,7 @@ dependencies = [
  "oms-profile-builder",
  "oms-provider-anthropic",
  "oms-provider-bedrock",
+ "oms-provider-copilot",
  "oms-provider-google",
  "oms-provider-openai",
  "oms-redaction-kernel",
@@ -1610,6 +1736,7 @@ dependencies = [
  "oms-tool-mcp-bridge",
  "oms-tool-re-disasm",
  "oms-tool-shell",
+ "oms-tool-web",
  "oms-wire",
  "rustix 1.1.6",
  "semver",
@@ -1682,6 +1809,7 @@ dependencies = [
  "hex",
  "oms-contracts",
  "oms-mnemopi-kernel",
+ "oms-platform-fs-safe",
  "oms-platform-user",
  "oms-sdk",
  "rusqlite",
@@ -1704,7 +1832,9 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.4",
  "hex",
+ "oms-contracts",
  "oms-mesh-kernel",
+ "oms-platform-fs-safe",
  "oms-platform-ipc",
  "oms-platform-user",
  "oms-sdk",
@@ -1732,6 +1862,8 @@ dependencies = [
  "async-trait",
  "oms-compaction-kernel",
  "oms-contracts",
+ "oms-platform-fs-safe",
+ "oms-platform-user",
  "oms-sdk",
  "regex",
  "serde",
@@ -1750,13 +1882,17 @@ dependencies = [
 name = "oms-model-catalog"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "oms-contracts",
  "oms-platform-user",
  "oms-provider-openai",
  "oms-sdk",
  "oms-security-runtime",
+ "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "thiserror",
  "url",
 ]
 
@@ -1774,7 +1910,9 @@ dependencies = [
  "async-trait",
  "clap",
  "oms-admin",
+ "oms-auth",
  "oms-confinement",
+ "oms-context-discovery",
  "oms-contracts",
  "oms-frontend-acp",
  "oms-frontend-tui",
@@ -1790,6 +1928,7 @@ dependencies = [
  "oms-provider-anthropic",
  "oms-provider-azure",
  "oms-provider-bedrock",
+ "oms-provider-copilot",
  "oms-provider-google",
  "oms-provider-ollama",
  "oms-provider-openai",
@@ -1812,6 +1951,7 @@ dependencies = [
  "oms-tool-re-disasm",
  "oms-tool-shell",
  "oms-tool-ssh",
+ "oms-tool-web",
  "rustix 1.1.6",
  "semver",
  "serde",
@@ -1861,12 +2001,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "oms-platform-user"
+name = "oms-platform-pty"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "oms-platform-user"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "libc",
  "tokio",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -1941,6 +2091,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "oms-provider-copilot"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "oms-auth",
+ "oms-contracts",
+ "oms-provider-support",
+ "oms-sdk",
+ "oms-security-runtime",
+ "semver",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "oms-provider-google"
 version = "0.1.0"
 dependencies = [
@@ -1977,6 +2146,7 @@ name = "oms-provider-openai"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "oms-auth",
  "oms-contracts",
  "oms-provider-support",
  "oms-sdk",
@@ -2099,8 +2269,10 @@ dependencies = [
  "async-trait",
  "oms-contracts",
  "oms-platform-fs-safe",
+ "oms-platform-user",
  "oms-redaction-kernel",
  "oms-sdk",
+ "regex",
  "reqwest",
  "serde",
  "thiserror",
@@ -2262,8 +2434,11 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "oms-contracts",
+ "oms-platform-fs-safe",
+ "oms-provider-support",
  "oms-sdk",
  "oms-wire",
+ "regex",
  "serde",
  "serde_json",
 ]
@@ -2291,15 +2466,19 @@ name = "oms-tool-mcp-bridge"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "oms-confinement",
  "oms-contracts",
  "oms-kernel",
+ "oms-platform-fs-safe",
+ "oms-provider-support",
  "oms-sdk",
  "oms-wire",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -2327,12 +2506,16 @@ dependencies = [
  "async-trait",
  "oms-confinement",
  "oms-contracts",
+ "oms-platform-pty",
  "oms-platform-user",
  "oms-sdk",
  "oms-wire",
+ "regex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
+ "tokio",
  "windows-registry",
 ]
 
@@ -2354,6 +2537,25 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "oms-tool-web"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "oms-contracts",
+ "oms-provider-support",
+ "oms-sdk",
+ "oms-security-runtime",
+ "oms-wire",
+ "percent-encoding",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "url",
 ]
 
 [[package]]
@@ -2402,6 +2604,12 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "opaque-debug"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
 name = "parking_lot"
@@ -2468,7 +2676,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
 dependencies = [
  "cpufeatures 0.3.2",
- "universal-hash",
+ "universal-hash 0.6.1",
+]
+
+[[package]]
+name = "polyval"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d1fe60d06143b2430aa532c94cfe9e29783047f06c0d7fd359a9a51b729fa25"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "opaque-debug",
+ "universal-hash 0.5.1",
 ]
 
 [[package]]
@@ -2764,6 +2984,15 @@ checksum = "d3022b5f1df60f26e1ffddd6c66e8aa15de382ae63b3a0c1bfc0e4d3e3f325cb"
 dependencies = [
  "ppv-lite86",
  "rand_core 0.9.5",
+]
+
+[[package]]
+name = "rand_core"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
+dependencies = [
+ "getrandom 0.2.17",
 ]
 
 [[package]]
@@ -3674,6 +3903,16 @@ name = "unicode-width"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fc81956842c57dac11422a97c3b8195a1ff727f06e85c84ed2e8aa277c9a0fd"
+
+[[package]]
+name = "universal-hash"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc1de2c688dc15305988b563c3854064043356019f97a4b46276fe734c4f07ea"
+dependencies = [
+ "crypto-common 0.1.7",
+ "subtle",
+]
 
 [[package]]
 name = "universal-hash"

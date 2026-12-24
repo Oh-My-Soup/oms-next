@@ -128,17 +128,38 @@ fn default_endpoint_for_provider(kind: ProviderKind, model_id: &str) -> String {
                 format!("{base}/chat/completions")
             }
         }
+        ProviderKind::Copilot => {
+            if let Some(base) = non_empty_env("COPILOT_API_BASE_URL") {
+                normalize_copilot_endpoint(&base)
+            } else {
+                "https://api.githubcopilot.com/chat/completions".to_owned()
+            }
+        }
     }
 }
 
 fn normalize_openai_endpoint(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.ends_with("/responses") || trimmed.ends_with("/chat/completions") {
+    if trimmed.ends_with("/codex/responses")
+        || trimmed.ends_with("/responses")
+        || trimmed.ends_with("/chat/completions")
+    {
         trimmed.to_owned()
     } else if trimmed.ends_with("/v1") {
         format!("{trimmed}/responses")
     } else {
         format!("{trimmed}/v1/responses")
+    }
+}
+
+pub(super) fn normalize_copilot_endpoint(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        "https://api.githubcopilot.com/chat/completions".to_owned()
+    } else if trimmed.ends_with("/chat/completions") || trimmed.ends_with("/responses") {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}/chat/completions")
     }
 }
 
@@ -221,6 +242,7 @@ pub(super) fn normalize_vertex_base_url(raw: &str) -> String {
     feature = "provider-anthropic",
     feature = "provider-azure",
     feature = "provider-bedrock",
+    feature = "provider-copilot",
     feature = "provider-google",
     feature = "provider-ollama",
     feature = "provider-openai",
@@ -280,6 +302,7 @@ pub(super) fn resolve_endpoint_for_spec(
             ProviderKind::Ollama => normalize_ollama_endpoint(raw),
             ProviderKind::OpenRouter => normalize_openrouter_endpoint(raw),
             ProviderKind::Xai => normalize_xai_endpoint_str(raw),
+            ProviderKind::Copilot => normalize_copilot_endpoint(raw),
             ProviderKind::Vertex => normalize_vertex_base_url(raw),
             ProviderKind::Google | ProviderKind::Bedrock | ProviderKind::Azure => raw.to_owned(),
         },
@@ -296,6 +319,7 @@ mod tests {
         feature = "provider-anthropic",
         feature = "provider-azure",
         feature = "provider-bedrock",
+        feature = "provider-copilot",
         feature = "provider-google",
         feature = "provider-ollama",
         feature = "provider-openai",

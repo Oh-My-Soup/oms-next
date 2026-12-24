@@ -15,6 +15,7 @@ mod choice;
 #[cfg(any(
     feature = "provider-openai",
     feature = "provider-anthropic",
+    feature = "provider-copilot",
     feature = "provider-google",
     feature = "provider-bedrock",
     feature = "provider-ollama",
@@ -31,6 +32,7 @@ mod model_target;
 #[cfg(any(
     feature = "provider-openai",
     feature = "provider-anthropic",
+    feature = "provider-copilot",
     feature = "provider-google",
     feature = "provider-bedrock",
     feature = "provider-ollama",
@@ -51,6 +53,8 @@ mod anthropic;
 mod azure;
 #[cfg(feature = "provider-bedrock")]
 mod bedrock;
+#[cfg(feature = "provider-copilot")]
+mod copilot;
 #[cfg(feature = "provider-google")]
 mod google;
 #[cfg(feature = "provider-ollama")]
@@ -64,7 +68,7 @@ mod vertex;
 #[cfg(feature = "provider-xai")]
 mod xai;
 
-use std::{fmt, sync::Arc};
+use std::{fmt, path::Path, sync::Arc};
 
 use oms_contracts::{CapabilitySpec, SessionId};
 use oms_sdk::Provider;
@@ -94,6 +98,7 @@ use crate::config::OmsResult;
     feature = "provider-anthropic",
     feature = "provider-azure",
     feature = "provider-bedrock",
+    feature = "provider-copilot",
     feature = "provider-google",
     feature = "provider-ollama",
     feature = "provider-openai",
@@ -131,6 +136,7 @@ impl fmt::Debug for BuiltProvider {
 /// broker with `RedirectPolicy::DenyAll` and streaming secret redaction.
 #[cfg_attr(
     not(any(
+        feature = "provider-copilot",
         feature = "provider-ollama",
         feature = "provider-openai",
         feature = "provider-openrouter",
@@ -139,14 +145,20 @@ impl fmt::Debug for BuiltProvider {
     expect(
         clippy::needless_pass_by_value,
         unused_variables,
-        reason = "only these providers keep the thinking hook"
+        reason = "only these providers keep the thinking hook or use data_dir/workspace"
     )
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "provider assembly binds resolved target, fencing, stores, paths, and hooks once"
 )]
 pub(crate) fn build_provider(
     resolved: ResolvedTarget,
     epochs: LiveEpochFence,
     store: SqliteSessionStore,
     session_id: SessionId,
+    data_dir: &Path,
+    workspace: &Path,
     system_instructions: Option<String>,
     thinking_hook: Option<ThinkingDeltaHook>,
 ) -> OmsResult<BuiltProvider> {
@@ -156,6 +168,7 @@ pub(crate) fn build_provider(
         catalog_model,
     } = resolved;
     let spec = &target.spec;
+    let _ = (data_dir, workspace);
     match spec.kind {
         #[cfg(feature = "provider-openai")]
         ProviderKind::OpenAi => openai::build_openai_provider(
@@ -173,6 +186,8 @@ pub(crate) fn build_provider(
             epochs,
             store,
             session_id,
+            data_dir,
+            workspace,
             system_instructions,
         ),
         #[cfg(feature = "provider-google")]
@@ -218,10 +233,22 @@ pub(crate) fn build_provider(
             system_instructions,
             thinking_hook,
         ),
+        #[cfg(feature = "provider-copilot")]
+        ProviderKind::Copilot => copilot::build_copilot_provider(
+            spec,
+            epochs,
+            store,
+            session_id,
+            data_dir,
+            workspace,
+            system_instructions,
+            thinking_hook,
+        ),
         #[cfg(not(all(
             feature = "provider-anthropic",
             feature = "provider-azure",
             feature = "provider-bedrock",
+            feature = "provider-copilot",
             feature = "provider-google",
             feature = "provider-ollama",
             feature = "provider-openai",

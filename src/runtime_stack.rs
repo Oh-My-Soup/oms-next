@@ -31,7 +31,6 @@ use oms_platform_user::private::create_dir_all;
 use oms_runtime::{
     AutoApproveTrustedChannel, ContributionBlobLoader, RuntimeError, SessionCoordinator,
     SessionCoordinatorBuilder, SessionCoordinatorConfig, ToolHost, TurnSummary,
-    readonly_workspace_authority_layers,
 };
 use oms_sdk::{CancelSignal, SessionStore, Tool, TrustedApprovalChannel};
 use oms_security_runtime::{
@@ -537,8 +536,12 @@ async fn try_build_runtime_stack(
     }
 
     // 1. Resolve workspace confinement policy ($HOME protection + fail-closed data_dir check).
-    let (context_scope, expose_workspace_root) =
-        config::resolve_workspace_policy(&opts.workspace, &opts.data_dir, opts.explicit_data_dir)?;
+    let (context_scope, expose_workspace_root) = config::resolve_workspace_policy_with_allow_home(
+        &opts.workspace,
+        &opts.data_dir,
+        opts.explicit_data_dir,
+        cfg.allow_home,
+    )?;
 
     // A new folder must not inherit rules that let other users write to it. An existing one may be
     // a link.
@@ -570,7 +573,7 @@ async fn try_build_runtime_stack(
     let ws_handle = workspace_handle()?;
     let authority_layers = match mode {
         ExecutionModeChoice::Plan | ExecutionModeChoice::Explore => {
-            readonly_workspace_authority_layers(&ws_handle)
+            tools::readonly_fs_authority_layers(expose_workspace_root)
         }
         ExecutionModeChoice::Normal => {
             tools::build_authority_layers(&ws_handle, &preset, expose_workspace_root)
@@ -638,6 +641,8 @@ async fn try_build_runtime_stack(
         epochs.clone(),
         session_store.clone(),
         session_id,
+        &opts.data_dir,
+        &opts.workspace,
         Some(system_instructions.clone()),
         thinking_hook,
     )?;
@@ -677,6 +682,8 @@ async fn try_build_runtime_stack(
         policy_epoch,
         &auth_domain,
         Arc::clone(&fs_broker),
+        &epochs,
+        &built_provider.redactor,
         &opts.explicit_store_modules,
         role.allow_store_modules(),
         #[cfg(feature = "mesh")]
@@ -690,6 +697,33 @@ async fn try_build_runtime_stack(
     assembled
         .skipped_notices
         .extend(unknown_denied_tools(cfg, &assembled.active_tool_ids));
+
+    // 7b. When `context-discovery` is compiled and workspace access is enabled, enrich the
+    //     system instructions with VCS-bounded project context (`AGENTS.md`), skills, and rules.
+    #[cfg(feature = "context-discovery")]
+    let system_instructions = if expose_workspace_root {
+        match crate::context_discovery::build_workspace_system_prompt(
+            &opts.workspace,
+            opts.agent_dir(cfg),
+            &built_provider.spec.model_id,
+            &assembled.active_tool_ids,
+            &system_instructions,
+            role.is_subagent(),
+        ) {
+            Ok(discovered) => {
+                assembled.skipped_notices.extend(discovered.warnings);
+                discovered.combined_instructions
+            }
+            Err(error) => {
+                assembled
+                    .skipped_notices
+                    .push(format!("Context discovery skipped: {error}"));
+                system_instructions
+            }
+        }
+    } else {
+        system_instructions
+    };
 
     // 8. Build SessionCoordinatorConfig with approval policy.
     let engine_id = session_store

@@ -51,6 +51,9 @@ oms-provider-openai = { path = "../../../oms-provider-openai" }
 oms-provider-anthropic = { path = "../../../oms-provider-anthropic" }
 oms-provider-google = { path = "../../../oms-provider-google" }
 oms-provider-bedrock = { path = "../../../oms-provider-bedrock" }
+oms-provider-copilot = { path = "../../../oms-provider-copilot" }
+oms-auth = { path = "../../../oms-auth" }
+oms-context-discovery = { path = "../../../oms-context-discovery" }
 oms-memory-mnemopi = { path = "../../../oms-memory-mnemopi" }
 oms-observer-observational = { path = "../../../oms-observer-observational" }
 oms-tool-shell = { path = "../../../oms-tool-shell" }
@@ -58,6 +61,7 @@ oms-tool-mcp-bridge = { path = "../../../oms-tool-mcp-bridge" }
 oms-tool-re-disasm = { path = "../../../oms-tool-re-disasm" }
 oms-tool-desktop = { path = "../../../oms-tool-desktop" }
 oms-tool-board = { path = "../../../oms-tool-board" }
+oms-tool-web = { path = "../../../oms-tool-web" }
 oms-middleware-core = { path = "../../../oms-middleware-core" }
 oms-frontend-tui = { path = "../../../oms-frontend-tui" }
 oms-frontend-acp = { path = "../../../oms-frontend-acp" }

@@ -5,9 +5,11 @@ use std::sync::Arc;
 use oms_contracts::{RedirectPolicy, SecretHandleId, SessionId};
 use oms_model_catalog::LoadedLiveModelProfile;
 use oms_provider_openai::{
-    AnyOpenAiProvider, ChatCompletionsCompat, OpenAiApiKind, OpenAiChatCompletionsConfig,
-    OpenAiChatCompletionsProvider, OpenAiResponsesConfig, OpenAiResponsesProvider,
-    PROVIDER_MODULE_ID, resolve_chat_completions_endpoint, resolve_responses_endpoint,
+    AnyOpenAiProvider, ChatCompletionsCompat, CodexResponsesConfig, CodexResponsesProvider,
+    OpenAiApiKind, OpenAiChatCompletionsConfig, OpenAiChatCompletionsProvider,
+    OpenAiResponsesConfig, OpenAiResponsesProvider, PROVIDER_MODULE_ID,
+    resolve_chat_completions_endpoint, resolve_codex_responses_endpoint,
+    resolve_responses_endpoint,
 };
 use oms_runtime::SqliteContributionResolver;
 use oms_sdk::{ContributionResolver, EpochProvider, HttpCredentialBroker};
@@ -43,6 +45,7 @@ pub(super) fn build_openai_provider(
         let desired_url = match loaded.profile.api_kind {
             OpenAiApiKind::ChatCompletions => resolve_chat_completions_endpoint(&spec.endpoint_url),
             OpenAiApiKind::Responses => resolve_responses_endpoint(&spec.endpoint_url),
+            OpenAiApiKind::CodexResponses => resolve_codex_responses_endpoint(&spec.endpoint_url),
         };
         if !desired_url.is_empty() && desired_url != loaded.profile.endpoint_url {
             loaded.retarget_endpoint(&desired_url).map_err(|error| {
@@ -110,6 +113,33 @@ pub(super) fn build_openai_provider(
                     .with_replay_store(replay_store)
                     .with_contribution_resolver(contributions);
                 AnyOpenAiProvider::Responses(provider)
+            }
+            OpenAiApiKind::CodexResponses => {
+                let affinity = loaded.profile.account_affinity().map_err(|error| {
+                    format!("invalid OpenAI Codex catalog account affinity: {error}")
+                })?;
+                let mut cfg = CodexResponsesConfig::with_endpoint(
+                    loaded.profile.endpoint_url.clone(),
+                    loaded.profile.model_id.clone(),
+                    affinity,
+                    loaded.profile.secret_handle.clone(),
+                )
+                .with_redirect_policy(RedirectPolicy::DenyAll);
+                cfg.instructions_override = system_instructions;
+                if !loaded.profile.thinking_effort.trim().is_empty()
+                    && !spec.thinking_effort.eq_ignore_ascii_case("off")
+                    && !spec.thinking_effort.eq_ignore_ascii_case("none")
+                {
+                    cfg.reasoning_effort = Some(loaded.profile.thinking_effort.trim().to_owned());
+                }
+                let provider = CodexResponsesProvider::new(cfg, broker)
+                    .map_err(|error| {
+                        format!("failed to construct CodexResponsesProvider: {error}")
+                    })?
+                    .with_epoch_provider(epoch_provider)
+                    .with_replay_store(replay_store)
+                    .with_contribution_resolver(contributions);
+                AnyOpenAiProvider::CodexResponses(provider)
             }
         };
 

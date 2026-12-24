@@ -19,6 +19,7 @@ use oms_contracts::{ExecutionContextScope, SessionId};
 #[cfg(feature = "frontend-tui")]
 use oms_next::tui::{FirstSession, TuiLaunch};
 use oms_next::{
+    auth::{run_auth_list_cmd, run_auth_status_cmd},
     beads_command::{BeadsAction, run_beads_cmd},
     config::{
         ApprovalModeChoice, ExecutionModeChoice, MemoryBackendChoice, ObserverChoice,
@@ -48,8 +49,8 @@ use oms_next::{
 use oms_platform_user::{canonicalize, user_name};
 
 use self::cli::{
-    AcpArgs, BeadsSubcommands, BedrockCommands, Cli, Commands, DaemonCommands, MemoryCommands,
-    ModuleCommands, RunArgs, SessionCommands, StoreCommands, TuiArgs,
+    AcpArgs, AuthCommands, BeadsSubcommands, BedrockCommands, Cli, Commands, DaemonCommands,
+    MemoryCommands, ModuleCommands, RunArgs, SessionCommands, StoreCommands, TuiArgs,
 };
 
 /// Longest wait for tasks and blocked calls after a command ended. Dropped tool tasks kill their
@@ -62,6 +63,41 @@ fn default_workspace() -> PathBuf {
 
 fn data_dir_or_default(explicit: Option<PathBuf>) -> OmsResult<PathBuf> {
     explicit.map_or_else(default_data_dir, Ok)
+}
+
+/// Resolve the host data directory from explicit `--data-dir`, then user-level `cfg.data_dir`
+/// (already stripped if the config file lives inside `workspace`), then default XDG/AppData.
+fn data_dir_for_config(explicit: Option<PathBuf>, cfg: &OmsNextConfig) -> OmsResult<PathBuf> {
+    if let Some(dir) = explicit {
+        return Ok(dir);
+    }
+    if let Some(configured) = cfg
+        .data_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(PathBuf::from(configured));
+    }
+    default_data_dir()
+}
+
+/// Enforce `R13`/`R19` workspace trust boundaries on `cfg`: sanitize if the user `--config`
+/// resides inside `workspace`, and apply `<workspace>/.oms/config.toml` through the non-escalation
+/// sanitizer.
+fn apply_workspace_config_guards(
+    cfg: &mut OmsNextConfig,
+    config_path: Option<&Path>,
+    workspace: &Path,
+) -> OmsResult<()> {
+    for notice in cfg.sanitize_workspace_config(config_path, workspace) {
+        print_note(Some(&notice));
+    }
+    let report = cfg.apply_project_config(workspace)?;
+    for notice in report.notices() {
+        print_note(Some(&notice));
+    }
+    Ok(())
 }
 
 fn default_actor(explicit: Option<String>) -> String {
@@ -153,11 +189,14 @@ fn approval_mode_override(yolo: bool) -> Option<ApprovalModeChoice> {
 }
 
 #[cfg(feature = "frontend-tui")]
-fn build_launch_options_from_tui(args: &TuiArgs) -> OmsResult<RuntimeLaunchOptions> {
+fn build_launch_options_from_tui(
+    args: &TuiArgs,
+    cfg: &OmsNextConfig,
+) -> OmsResult<RuntimeLaunchOptions> {
     let explicit_data_dir = args.data_dir.is_some();
     Ok(RuntimeLaunchOptions {
         workspace: args.workspace.clone().unwrap_or_else(default_workspace),
-        data_dir: data_dir_or_default(args.data_dir.clone())?,
+        data_dir: data_dir_for_config(args.data_dir.clone(), cfg)?,
         explicit_data_dir,
         session_id: None,
         branch_id: None,
@@ -203,11 +242,14 @@ fn session_by_id(id: Option<NonZeroU64>) -> SessionRequest {
     })
 }
 
-fn build_launch_options_from_run(args: &RunArgs) -> OmsResult<RuntimeLaunchOptions> {
+fn build_launch_options_from_run(
+    args: &RunArgs,
+    cfg: &OmsNextConfig,
+) -> OmsResult<RuntimeLaunchOptions> {
     let explicit_data_dir = args.data_dir.is_some();
     Ok(RuntimeLaunchOptions {
         workspace: args.workspace.clone().unwrap_or_else(default_workspace),
-        data_dir: data_dir_or_default(args.data_dir.clone())?,
+        data_dir: data_dir_for_config(args.data_dir.clone(), cfg)?,
         explicit_data_dir,
         session_id: None,
         branch_id: None,
@@ -231,11 +273,14 @@ fn build_launch_options_from_run(args: &RunArgs) -> OmsResult<RuntimeLaunchOptio
 }
 
 #[cfg(feature = "frontend-acp")]
-fn build_launch_options_from_acp(args: &AcpArgs) -> OmsResult<RuntimeLaunchOptions> {
+fn build_launch_options_from_acp(
+    args: &AcpArgs,
+    cfg: &OmsNextConfig,
+) -> OmsResult<RuntimeLaunchOptions> {
     let explicit_data_dir = args.data_dir.is_some();
     Ok(RuntimeLaunchOptions {
         workspace: args.workspace.clone().unwrap_or_else(default_workspace),
-        data_dir: data_dir_or_default(args.data_dir.clone())?,
+        data_dir: data_dir_for_config(args.data_dir.clone(), cfg)?,
         explicit_data_dir,
         session_id: None,
         branch_id: None,
@@ -376,8 +421,8 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
         },
         Some(Commands::Doctor(args)) => {
             let workspace = args.workspace.unwrap_or_else(default_workspace);
-            let data_dir = data_dir_or_default(args.data_dir)?;
-            print_note(cfg.ignore_project_yolo(config_override.as_deref(), &workspace));
+            apply_workspace_config_guards(&mut cfg, config_override.as_deref(), &workspace)?;
+            let data_dir = data_dir_for_config(args.data_dir, &cfg)?;
             run_doctor(
                 &cfg,
                 config_override.as_deref(),
@@ -387,18 +432,29 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             )
         }
         Some(Commands::Run(args)) => {
-            let mut opts = build_launch_options_from_run(&args)?;
+            let workspace = args.workspace.clone().unwrap_or_else(default_workspace);
+            apply_workspace_config_guards(&mut cfg, config_override.as_deref(), &workspace)?;
+            let mut opts = build_launch_options_from_run(&args, &cfg)?;
             let request = if args.continue_last {
                 SessionRequest::Latest
             } else {
                 session_by_id(args.session_id)
             };
             print_note(choose_session(request, &mut opts)?.notice());
-            print_note(cfg.ignore_project_yolo(config_override.as_deref(), &opts.workspace));
             print_note(opts.config_yolo_notice(&cfg));
             Box::pin(run_single_turn(&cfg, opts, &args.prompt, json_out)).await
         }
         Some(Commands::Providers) => run_providers_cmd(&cfg, json_out),
+        Some(Commands::Auth { command }) => match command {
+            AuthCommands::Status { data_dir } => {
+                let dir = data_dir_for_config(data_dir, &cfg)?;
+                run_auth_status_cmd(&dir, json_out)
+            }
+            AuthCommands::List { data_dir, provider } => {
+                let dir = data_dir_for_config(data_dir, &cfg)?;
+                run_auth_list_cmd(&dir, provider.as_deref(), json_out)
+            }
+        },
         Some(Commands::Bedrock { command }) => match command {
             BedrockCommands::Models { region, profile } => {
                 run_bedrock_models_cmd(region.as_deref(), profile.as_deref(), json_out).await
@@ -719,14 +775,19 @@ async fn dispatch_bare_default(
     )
 )]
 async fn dispatch_tui(
-    cfg: OmsNextConfig,
+    mut cfg: OmsNextConfig,
     config_path: Option<PathBuf>,
     args: TuiArgs,
 ) -> OmsResult<()> {
     #[cfg(feature = "frontend-tui")]
     {
+        let workspace = args.workspace.clone().unwrap_or_else(default_workspace);
+        // Sanitize workspace-resident user config BEFORE resolving data_dir so untrusted files
+        // cannot redirect data_dir (`R13`/`R19`). Project `.oms/config.toml` is applied inside
+        // `run_interactive_tui` so notices also appear in the TUI transcript.
+        let _ = cfg.sanitize_workspace_config(config_path.as_deref(), &workspace);
         let launch = TuiLaunch {
-            opts: build_launch_options_from_tui(&args)?,
+            opts: build_launch_options_from_tui(&args, &cfg)?,
             session: first_session(&args),
             offline: args.offline,
             theme: args.theme,
@@ -737,7 +798,7 @@ async fn dispatch_tui(
 
     #[cfg(not(feature = "frontend-tui"))]
     {
-        let _ = (cfg, config_path, args);
+        let _ = (&mut cfg, config_path, args);
         Err(oms_next::modules::format_enable_hint("frontend-tui", None))
     }
 }
@@ -750,19 +811,21 @@ async fn dispatch_tui(
     )
 )]
 async fn dispatch_acp(
-    cfg: OmsNextConfig,
+    mut cfg: OmsNextConfig,
     config_path: Option<PathBuf>,
     args: AcpArgs,
 ) -> OmsResult<()> {
     #[cfg(feature = "frontend-acp")]
     {
-        let opts = build_launch_options_from_acp(&args)?;
+        let workspace = args.workspace.clone().unwrap_or_else(default_workspace);
+        let _ = cfg.sanitize_workspace_config(config_path.as_deref(), &workspace);
+        let opts = build_launch_options_from_acp(&args, &cfg)?;
         oms_next::acp::run_acp_stdio_server(cfg, config_path, opts).await
     }
 
     #[cfg(not(feature = "frontend-acp"))]
     {
-        let _ = (cfg, config_path, args);
+        let _ = (&mut cfg, config_path, args);
         Err(oms_next::modules::format_enable_hint("frontend-acp", None))
     }
 }

@@ -185,9 +185,17 @@ impl LiveAcpBackend {
 
         // The client chooses the workspace of each session.
         let mut cfg = self.cfg.clone();
-        let ignored = cfg.ignore_project_yolo(self.config_path.as_deref(), &launch_opts.workspace);
-        if let Some(notice) = ignored.or_else(|| launch_opts.config_yolo_notice(&cfg)) {
-            print_notices(&[notice.to_owned()]);
+        let mut notices =
+            cfg.sanitize_workspace_config(self.config_path.as_deref(), &launch_opts.workspace);
+        match cfg.apply_project_config(&launch_opts.workspace) {
+            Ok(report) => notices.extend(report.notices()),
+            Err(error) => return Err(AcpError::InvalidParams(error)),
+        }
+        if let Some(yolo_notice) = launch_opts.config_yolo_notice(&cfg) {
+            notices.push(yolo_notice.to_owned());
+        }
+        if !notices.is_empty() {
+            print_notices(&notices);
         }
         let stack = build_runtime_stack(
             &cfg,

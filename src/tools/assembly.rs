@@ -13,7 +13,8 @@ use std::{collections::BTreeSet, path::Path, sync::Arc};
     feature = "tool-lsp",
     feature = "tool-re-disasm",
     feature = "tool-shell",
-    feature = "tool-ssh"
+    feature = "tool-ssh",
+    feature = "tool-web"
 ))]
 use async_trait::async_trait;
 use oms_contracts::{AuthorizationDomain, ExecutionContextScope, PolicyEpoch};
@@ -28,7 +29,8 @@ use oms_contracts::{AuthorizationDomain, ExecutionContextScope, PolicyEpoch};
     feature = "tool-lsp",
     feature = "tool-re-disasm",
     feature = "tool-shell",
-    feature = "tool-ssh"
+    feature = "tool-ssh",
+    feature = "tool-web"
 ))]
 use oms_contracts::{
     CapabilitySpec, ConflictFootprint, ResourceHandleId, ToolDescriptor, ToolInvocation, ToolOutput,
@@ -46,10 +48,11 @@ use oms_sdk::Tool;
     feature = "tool-lsp",
     feature = "tool-re-disasm",
     feature = "tool-shell",
-    feature = "tool-ssh"
+    feature = "tool-ssh",
+    feature = "tool-web"
 ))]
 use oms_sdk::{SdkError, ToolExecutionContext};
-use oms_security_runtime::ConfinedFsCapBroker;
+use oms_security_runtime::{ConfinedFsCapBroker, LiveEpochFence, StreamingLiteralRedactor};
 use oms_store::StoreManager;
 #[cfg(any(
     feature = "mesh",
@@ -62,7 +65,8 @@ use oms_store::StoreManager;
     feature = "tool-lsp",
     feature = "tool-re-disasm",
     feature = "tool-shell",
-    feature = "tool-ssh"
+    feature = "tool-ssh",
+    feature = "tool-web"
 ))]
 use oms_store::with_workspace_handle;
 #[cfg(any(
@@ -76,12 +80,15 @@ use oms_store::with_workspace_handle;
     feature = "tool-lsp",
     feature = "tool-re-disasm",
     feature = "tool-shell",
-    feature = "tool-ssh"
+    feature = "tool-ssh",
+    feature = "tool-web"
 ))]
 use serde_json::Value;
 
 #[cfg(feature = "tool-board")]
 use super::board_database;
+#[cfg(feature = "tool-web")]
+use super::web;
 use super::{all_tool_infos, normalize_tool_pack_name};
 #[cfg(any(
     feature = "mesh",
@@ -94,7 +101,8 @@ use super::{all_tool_infos, normalize_tool_pack_name};
     feature = "tool-lsp",
     feature = "tool-re-disasm",
     feature = "tool-shell",
-    feature = "tool-ssh"
+    feature = "tool-ssh",
+    feature = "tool-web"
 ))]
 use crate::runtime_stack::workspace_handle;
 #[cfg(any(
@@ -149,6 +157,7 @@ fn requested_tool_packs(
             "ssh",
             "browser",
             "desktop",
+            "web",
             "mcp",
             "mesh",
         ],
@@ -221,7 +230,8 @@ type Adapt<'a> = &'a (dyn Fn(Arc<dyn Tool>) -> Arc<dyn Tool> + Sync);
     feature = "tool-lsp",
     feature = "tool-re-disasm",
     feature = "tool-shell",
-    feature = "tool-ssh"
+    feature = "tool-ssh",
+    feature = "tool-web"
 ))]
 struct WorkspaceHandleTool {
     inner: Arc<dyn Tool>,
@@ -239,7 +249,8 @@ struct WorkspaceHandleTool {
     feature = "tool-lsp",
     feature = "tool-re-disasm",
     feature = "tool-shell",
-    feature = "tool-ssh"
+    feature = "tool-ssh",
+    feature = "tool-web"
 ))]
 impl WorkspaceHandleTool {
     fn rewrite_footprint(&self, mut footprint: ConflictFootprint) -> ConflictFootprint {
@@ -267,7 +278,8 @@ impl WorkspaceHandleTool {
     feature = "tool-lsp",
     feature = "tool-re-disasm",
     feature = "tool-shell",
-    feature = "tool-ssh"
+    feature = "tool-ssh",
+    feature = "tool-web"
 ))]
 #[async_trait]
 impl Tool for WorkspaceHandleTool {
@@ -312,7 +324,8 @@ impl Tool for WorkspaceHandleTool {
     feature = "tool-lsp",
     feature = "tool-re-disasm",
     feature = "tool-shell",
-    feature = "tool-ssh"
+    feature = "tool-ssh",
+    feature = "tool-web"
 ))]
 fn register(
     registry: &mut ToolRegistry,
@@ -343,17 +356,19 @@ fn register(
 #[cfg_attr(
     not(all(
         feature = "tool-board",
+        feature = "tool-web",
         any(
             feature = "tool-browser",
             feature = "tool-dap",
             feature = "tool-lsp",
+            feature = "tool-mcp-bridge",
             feature = "tool-shell",
             feature = "tool-ssh"
         )
     )),
     expect(
         unused_variables,
-        reason = "only `board` needs the data directory, and only tools with settings need the config"
+        reason = "only specific tool packs use data_dir, epochs, redactor, or config"
     )
 )]
 pub(crate) async fn assemble_tools(
@@ -366,6 +381,8 @@ pub(crate) async fn assemble_tools(
     policy_epoch: PolicyEpoch,
     auth_domain: &AuthorizationDomain,
     fs_broker: Arc<ConfinedFsCapBroker>,
+    epochs: &LiveEpochFence,
+    redactor: &StreamingLiteralRedactor,
     explicit_store_modules: &[String],
     allow_store_modules: bool,
     #[cfg(feature = "mesh")] swarm_tools: &[Arc<dyn Tool>],
@@ -533,15 +550,55 @@ pub(crate) async fn assemble_tools(
                 let observe_tool =
                     oms_tool_desktop::DesktopObserveTool::new(Arc::clone(&supervisor));
                 let desktop_tool = oms_tool_desktop::DesktopTool::from_supervisor(supervisor);
-                register(&mut registry, adapt, "desktop_observe", Arc::new(observe_tool))?;
+                register(
+                    &mut registry,
+                    adapt,
+                    "desktop_observe",
+                    Arc::new(observe_tool),
+                )?;
                 register(&mut registry, adapt, "desktop", Arc::new(desktop_tool))?;
             }
+            #[cfg(feature = "tool-web")]
+            "web" => {
+                let (fetch_tool, search_tool) = web::build_web_tools(epochs.clone(), redactor)?;
+                register(&mut registry, adapt, "fetch", fetch_tool)?;
+                register(&mut registry, adapt, "web_search", search_tool)?;
+            }
             #[cfg(feature = "tool-mcp-bridge")]
-            "mcp" => skipped_notices.push(format!(
-                "MCP bridge `{}` (protocol {}) is compiled and ready; attach external MCP servers per session via confined store/MCP manifests.",
-                oms_tool_mcp_bridge::MODULE_ID,
-                oms_tool_mcp_bridge::MCP_PROTOCOL_VERSION,
-            )),
+            "mcp" => {
+                let mut opts = oms_tool_mcp_bridge::McpDiscoveryOptions::new()
+                    .with_project_config(cfg.mcp.enable_project_config);
+                if !cfg.mcp.only_mcp.is_empty() {
+                    opts = opts.with_only_mcp(cfg.mcp.only_mcp.iter().cloned());
+                }
+                let user_cfg_dir = oms_platform_user::config_home().map(|dir| dir.join("oms-next"));
+                let discovered = oms_tool_mcp_bridge::discover_mcp_configs_with_options(
+                    user_cfg_dir.as_deref(),
+                    expose_workspace_root.then_some(workspace),
+                    &opts,
+                );
+                match discovered {
+                    Ok(found) => {
+                        if !found.skipped_project_configs.is_empty() {
+                            skipped_notices.push(format!(
+                                "Skipped {} project MCP config file(s) (`mcp.enable_project_config = false`; R13).",
+                                found.skipped_project_configs.len()
+                            ));
+                        }
+                        skipped_notices.push(format!(
+                            "MCP bridge `{}` (protocol {}, {} server(s) discovered; project_config={}) is ready.",
+                            oms_tool_mcp_bridge::MODULE_ID,
+                            oms_tool_mcp_bridge::MCP_PROTOCOL_VERSION,
+                            found.len(),
+                            cfg.mcp.enable_project_config,
+                        ));
+                    }
+                    Err(error) => skipped_notices.push(format!(
+                        "MCP bridge `{}` config discovery skipped: {error}",
+                        oms_tool_mcp_bridge::MODULE_ID
+                    )),
+                }
+            }
             #[cfg(feature = "mesh")]
             "mesh" => {
                 for tool in swarm_tools {
@@ -640,10 +697,14 @@ pub(crate) async fn assemble_tools(
 mod tests {
     use std::fs;
 
-    use oms_security_runtime::LiveEpochFence;
+    use oms_security_runtime::{DEFAULT_MAX_PATTERN_BYTES, LiveEpochFence};
     use oms_store::HostGrantStore;
 
     use super::*;
+
+    fn test_redactor() -> StreamingLiteralRedactor {
+        StreamingLiteralRedactor::new(Vec::new(), DEFAULT_MAX_PATTERN_BYTES).unwrap()
+    }
 
     #[cfg(feature = "mesh")]
     struct Named(&'static str);
@@ -692,6 +753,8 @@ mod tests {
         };
         for (modules, is_complete) in [(vec![], true), (vec!["test/missing".to_owned()], false)] {
             registered.lock().unwrap().clear();
+            let epochs = LiveEpochFence::initial();
+            let redactor = test_redactor();
             let assembled = assemble_tools(
                 &ToolPackPreset::parse("mesh"),
                 &dir,
@@ -701,7 +764,9 @@ mod tests {
                 &ExecutionContextScope::UserGlobal,
                 PolicyEpoch::initial(),
                 &AuthorizationDomain::new("test").unwrap(),
-                Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
+                Arc::new(ConfinedFsCapBroker::new(epochs.clone())),
+                &epochs,
+                &redactor,
                 &modules,
                 true,
                 &swarm_tools,
@@ -731,6 +796,8 @@ mod tests {
         );
         let scope = ExecutionContextScope::UserGlobal;
         let notices = async || {
+            let epochs = LiveEpochFence::initial();
+            let redactor = test_redactor();
             assemble_tools(
                 &ToolPackPreset::None,
                 &dir,
@@ -740,7 +807,9 @@ mod tests {
                 &scope,
                 PolicyEpoch::initial(),
                 &AuthorizationDomain::new("test").unwrap(),
-                Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
+                Arc::new(ConfinedFsCapBroker::new(epochs.clone())),
+                &epochs,
+                &redactor,
                 &[],
                 true,
                 #[cfg(feature = "mesh")]
@@ -781,6 +850,8 @@ mod tests {
         fs::write(pointer, "not json").unwrap();
 
         let explicit = vec!["test/missing".to_owned()];
+        let epochs = LiveEpochFence::initial();
+        let redactor = test_redactor();
         // Positive control: when store loading is enabled, explicit missing module fails.
         assert!(
             assemble_tools(
@@ -792,7 +863,9 @@ mod tests {
                 &scope,
                 PolicyEpoch::initial(),
                 &AuthorizationDomain::new("test").unwrap(),
-                Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
+                Arc::new(ConfinedFsCapBroker::new(epochs.clone())),
+                &epochs,
+                &redactor,
                 &explicit,
                 true,
                 #[cfg(feature = "mesh")]
@@ -816,7 +889,9 @@ mod tests {
             &scope,
             PolicyEpoch::initial(),
             &AuthorizationDomain::new("test").unwrap(),
-            Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
+            Arc::new(ConfinedFsCapBroker::new(epochs.clone())),
+            &epochs,
+            &redactor,
             &explicit,
             false,
             #[cfg(feature = "mesh")]
@@ -850,6 +925,8 @@ mod tests {
             registered.lock().unwrap().push(Arc::clone(&tool));
             tool
         };
+        let epochs = LiveEpochFence::initial();
+        let redactor = test_redactor();
         let assembled = assemble_tools(
             &ToolPackPreset::parse("files"),
             &dir,
@@ -859,7 +936,9 @@ mod tests {
             &ExecutionContextScope::UserGlobal,
             PolicyEpoch::initial(),
             &AuthorizationDomain::new("test").unwrap(),
-            Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
+            Arc::new(ConfinedFsCapBroker::new(epochs.clone())),
+            &epochs,
+            &redactor,
             &[],
             false,
             #[cfg(feature = "mesh")]

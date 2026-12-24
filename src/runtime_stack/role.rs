@@ -64,6 +64,16 @@ impl StackRole<'_> {
             Self::Subagent(session) => !session.is_guest,
         }
     }
+
+    /// Whether this runtime serves a subagent rather than the primary interactive agent.
+    #[cfg(feature = "context-discovery")]
+    pub(super) const fn is_subagent(self) -> bool {
+        match self {
+            Self::Main(..) => false,
+            #[cfg(feature = "mesh")]
+            Self::Subagent(_) => true,
+        }
+    }
 }
 
 #[cfg(feature = "tool-board")]

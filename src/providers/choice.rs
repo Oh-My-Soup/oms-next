@@ -94,7 +94,7 @@ fn parse_provider(raw: &str, origin: Origin) -> OmsResult<Named> {
             Origin::Config => format!("unknown default_provider `{raw}` in config"),
         };
         format!(
-            "{what} (expected one of: openai, anthropic, google, bedrock, ollama, azure, vertex, openrouter, xai, oms-catalog)"
+            "{what} (expected one of: openai, anthropic, google, bedrock, ollama, azure, vertex, openrouter, xai, copilot, oms-catalog)"
         )
     })
 }

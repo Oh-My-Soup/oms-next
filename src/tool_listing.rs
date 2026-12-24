@@ -31,7 +31,7 @@ pub(crate) fn format_tool_line(info: &ToolPackInfo) -> String {
     )
 }
 
-/// Inspect all 12 tool modules (compiled vs dynamically store-installable).
+/// Inspect all 13 tool modules (compiled vs dynamically store-installable).
 pub fn run_tools_cmd(json_out: bool) -> OmsResult<()> {
     let tools = all_tool_infos();
     let out = ToolsCmdOutput { tools };
@@ -41,7 +41,7 @@ pub fn run_tools_cmd(json_out: bool) -> OmsResult<()> {
     }
 
     println!(
-        "oms-next Tools (12 opt-in repositories; all but `mcp` and `mesh` also loadable from signed stores):"
+        "oms-next Tools (13 opt-in repositories; all but `mcp` and `mesh` also loadable from signed stores):"
     );
     println!();
     for tool in &out.tools {

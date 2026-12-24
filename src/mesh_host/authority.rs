@@ -2,10 +2,9 @@
 
 use oms_contracts::ResourceHandleId;
 use oms_kernel::{AuthorityLayers, CapFlags};
-use oms_runtime::{
-    RuntimeError, delegate_subagent_layers, delegate_subagent_strict_attenuate,
-    readonly_workspace_authority_layers,
-};
+use oms_runtime::{RuntimeError, delegate_subagent_layers, delegate_subagent_strict_attenuate};
+
+use crate::tools::readonly_fs_authority_layers;
 
 /// Let the agent with these rights pass a part of them on. Without that it cannot start subagents.
 pub(crate) fn may_delegate(layers: &mut AuthorityLayers) {
@@ -37,9 +36,9 @@ pub(super) fn for_subagent(
 /// workspace, as far as the main agent can.
 pub(super) fn for_guest(
     main: &AuthorityLayers,
-    workspace: &ResourceHandleId,
+    _workspace: &ResourceHandleId,
 ) -> Result<AuthorityLayers, RuntimeError> {
-    let read_only = readonly_workspace_authority_layers(workspace).effective();
+    let read_only = readonly_fs_authority_layers(true).effective();
     delegate_subagent_layers(main, &main.effective().intersect(&read_only))
 }
 
@@ -90,14 +89,36 @@ mod tests {
 
     #[test]
     fn a_guest_can_only_read_the_workspace() {
+        use oms_contracts::{CapabilitySpec, FsConstraints, RelativeResourcePath};
+        use oms_runtime::capability_set_from_spec;
+
         for pack in ["standard", "full"] {
             let guest = for_guest(&main_agent(pack), &workspace()).unwrap();
             let rights = guest.effective();
             let mut only_read = CapFlags::empty();
             only_read.fs_read = true;
             assert_eq!(rights.flags.to_bitmask(), only_read.to_bitmask(), "{pack}");
-            assert!(matches!(rights.resource_scope, ResourceScope::Single(_)));
+            assert_eq!(rights.resource_scope, ResourceScope::Any);
             assert!(matches!(rights.secret_scope, ResourceScope::Empty));
+
+            let concrete_read = capability_set_from_spec(&CapabilitySpec::FsRead {
+                root_handle: workspace(),
+                subpath: Some(RelativeResourcePath::parse("notes.txt").unwrap()),
+                constraints: FsConstraints::default(),
+            });
+            assert!(
+                oms_kernel::admit_capability(&guest, &concrete_read).is_ok(),
+                "guest must be allowed to read concrete workspace subpaths ({pack})"
+            );
+            let concrete_write = capability_set_from_spec(&CapabilitySpec::FsWrite {
+                root_handle: workspace(),
+                subpath: Some(RelativeResourcePath::parse("notes.txt").unwrap()),
+                max_write_bytes: Some(64),
+            });
+            assert!(
+                oms_kernel::admit_capability(&guest, &concrete_write).is_err(),
+                "guest must never be allowed to write workspace files ({pack})"
+            );
         }
         // The main agent of a folder that is protected cannot share what it does not have.
         let preset = ToolPackPreset::Custom(vec!["ssh".to_owned()]);

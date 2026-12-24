@@ -46,7 +46,7 @@ pub(crate) fn format_provider_line(status: &ProviderStatus) -> String {
     )
 }
 
-/// Inspect all 9 providers (compiled state + environment/catalog availability).
+/// Inspect all 10 providers (compiled state + environment/catalog/auth-store availability).
 pub fn run_providers_cmd(cfg: &OmsNextConfig, json_out: bool) -> OmsResult<()> {
     let oms_agent_dir = cfg.oms_agent_dir.as_deref().map(Path::new);
     let providers = discover_provider_statuses(oms_agent_dir);
@@ -60,7 +60,7 @@ pub fn run_providers_cmd(cfg: &OmsNextConfig, json_out: bool) -> OmsResult<()> {
         return print_json(&out);
     }
 
-    println!("oms-next Providers (9 opt-in repositories):");
+    println!("oms-next Providers (10 opt-in repositories):");
     if let Some(ref provider) = out.default_provider {
         println!("  default_provider : {provider}");
     }

@@ -57,7 +57,7 @@ fn no_compiled_providers_error() -> String {
         "No LLM provider module is compiled into this lean `oms-next` build.\n\
          Pick one or more providers (provider-openai, provider-anthropic, provider-google, \
          provider-bedrock, provider-ollama, provider-azure, provider-vertex, \
-         provider-openrouter, provider-xai) or run `oms-next init`.\n\
+         provider-openrouter, provider-xai, provider-copilot) or run `oms-next init`.\n\
          {hint}"
     )
 }
@@ -386,6 +386,9 @@ impl Resolver<'_> {
                 }
                 oms_provider_openai::OpenAiApiKind::Responses => {
                     oms_provider_openai::resolve_responses_endpoint(endpoint)
+                }
+                oms_provider_openai::OpenAiApiKind::CodexResponses => {
+                    oms_provider_openai::resolve_codex_responses_endpoint(endpoint)
                 }
             },
         );

@@ -27,11 +27,12 @@ pub enum ProviderKind {
     Vertex,
     OpenRouter,
     Xai,
+    Copilot,
 }
 
 impl ProviderKind {
-    /// Complete ordered list of all 9 opt-in provider kinds.
-    pub const ALL: [Self; 9] = [
+    /// Complete ordered list of all 10 opt-in provider kinds.
+    pub const ALL: [Self; 10] = [
         Self::OpenAi,
         Self::Anthropic,
         Self::Google,
@@ -41,12 +42,18 @@ impl ProviderKind {
         Self::Vertex,
         Self::OpenRouter,
         Self::Xai,
+        Self::Copilot,
     ];
 
     /// Parse a provider identifier or common alias (case-insensitive).
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "openai" | "openai-compat" | "openai-responses" | "openai-completions"
+            "openai"
+            | "openai-compat"
+            | "openai-responses"
+            | "openai-completions"
+            | "openai-codex"
+            | "openai-codex-responses"
             | "oms-catalog" => Some(Self::OpenAi),
             "anthropic" | "claude" => Some(Self::Anthropic),
             "google" | "gemini" | "google-gemini" => Some(Self::Google),
@@ -56,6 +63,7 @@ impl ProviderKind {
             "vertex" | "google-vertex" => Some(Self::Vertex),
             "openrouter" => Some(Self::OpenRouter),
             "xai" | "grok" => Some(Self::Xai),
+            "copilot" | "github-copilot" => Some(Self::Copilot),
             _ => None,
         }
     }
@@ -72,6 +80,7 @@ impl ProviderKind {
             Self::Vertex => "vertex",
             Self::OpenRouter => "openrouter",
             Self::Xai => "xai",
+            Self::Copilot => "copilot",
         }
     }
 
@@ -87,6 +96,7 @@ impl ProviderKind {
             Self::Vertex => "provider-vertex",
             Self::OpenRouter => "provider-openrouter",
             Self::Xai => "provider-xai",
+            Self::Copilot => "provider-copilot",
         }
     }
 
@@ -102,6 +112,7 @@ impl ProviderKind {
             Self::Vertex => cfg!(feature = "provider-vertex"),
             Self::OpenRouter => cfg!(feature = "provider-openrouter"),
             Self::Xai => cfg!(feature = "provider-xai"),
+            Self::Copilot => cfg!(feature = "provider-copilot"),
         }
     }
 
@@ -115,6 +126,7 @@ impl ProviderKind {
             Self::Ollama => "qwen3:32b",
             Self::OpenRouter => "anthropic/claude-sonnet-4",
             Self::Xai => "grok-4",
+            Self::Copilot => "gpt-4.1",
         }
     }
 
@@ -124,7 +136,7 @@ impl ProviderKind {
             Self::OpenAi | Self::Azure | Self::Xai => 256_000,
             Self::Anthropic | Self::Bedrock | Self::OpenRouter => 200_000,
             Self::Google | Self::Vertex => 1_000_000,
-            Self::Ollama => 128_000,
+            Self::Ollama | Self::Copilot => 128_000,
         }
     }
 
@@ -140,7 +152,8 @@ impl ProviderKind {
             | Self::Bedrock
             | Self::Azure
             | Self::OpenRouter
-            | Self::Xai => NativeCorrelationPolicy::RequireUniqueNonEmpty,
+            | Self::Xai
+            | Self::Copilot => NativeCorrelationPolicy::RequireUniqueNonEmpty,
         }
     }
 
@@ -187,6 +200,12 @@ impl ProviderKind {
             ],
             Self::OpenRouter => &["OPENROUTER_API_KEY"],
             Self::Xai => &["XAI_API_KEY", "XAI_BASE_URL", "XAI_REGION"],
+            Self::Copilot => &[
+                "GITHUB_COPILOT_TOKEN",
+                "GITHUB_TOKEN",
+                "COPILOT_API_BASE_URL",
+                "COPILOT_ENTERPRISE_HOST",
+            ],
         }
     }
 }
@@ -237,7 +256,8 @@ pub(crate) fn spec_supports_thinking_effort(spec: &ResolvedProviderSpec) -> bool
         | ProviderKind::Azure
         | ProviderKind::Vertex
         | ProviderKind::OpenRouter
-        | ProviderKind::Xai => true,
+        | ProviderKind::Xai
+        | ProviderKind::Copilot => true,
     }
 }
 
@@ -274,6 +294,11 @@ mod tests {
         assert_eq!(ProviderKind::parse("gemini"), Some(ProviderKind::Google));
         assert_eq!(ProviderKind::parse("aws"), Some(ProviderKind::Bedrock));
         assert_eq!(ProviderKind::parse("grok"), Some(ProviderKind::Xai));
+        assert_eq!(
+            ProviderKind::parse("github-copilot"),
+            Some(ProviderKind::Copilot)
+        );
+        assert_eq!(ProviderKind::parse("copilot"), Some(ProviderKind::Copilot));
         assert_eq!(ProviderKind::parse("unknown-xyz"), None);
     }
 }

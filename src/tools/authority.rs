@@ -2,25 +2,56 @@
 
 use oms_contracts::ResourceHandleId;
 use oms_kernel::{AuthorityLayers, CapFlags, CapabilitySet, ResourceScope};
-use oms_runtime::{canonical_resource_id, readonly_workspace_authority_layers};
 
 use super::normalize_tool_pack_name;
 use crate::config::ToolPackPreset;
 
+/// Least-privilege read-only filesystem [`AuthorityLayers`] for confined workspace access.
+///
+/// Wave 1A `oms-tool-files` (`read_file`, `list_dir`, `grep`, `glob`) declares concrete per-call
+/// `CapabilitySpec::FsRead { root_handle, subpath: Some(rel) }`, which `oms-runtime` hashes via
+/// `canonical_resource_id(root_handle, subpath)` into distinct resource IDs. Because `oms-kernel`
+/// `ResourceScope` has no prefix tree (`Empty | Single(u64) | Any`), `ResourceScope::Any` is
+/// required to admit concrete subpaths under `"workspace"`, while `ConfinedFsCapBroker` strictly
+/// confines root handles to the registered `"workspace"` directory (and registers zero roots when
+/// `expose_workspace_root == false`).
+pub(crate) fn readonly_fs_authority_layers(expose_workspace_root: bool) -> AuthorityLayers {
+    let mut flags = CapFlags::empty();
+    let resource_scope = if expose_workspace_root {
+        flags.fs_read = true;
+        ResourceScope::Any
+    } else {
+        ResourceScope::Empty
+    };
+    let cap = CapabilitySet {
+        flags,
+        resource_scope,
+        secret_scope: ResourceScope::Empty,
+    };
+    AuthorityLayers {
+        admin: CapabilitySet::unbounded(),
+        user: cap,
+        module: cap,
+        session: cap,
+        parent: CapabilitySet::unbounded(),
+        invocation: CapabilitySet::unbounded(),
+    }
+}
+
 /// Build Verus-verified 6-layer [`AuthorityLayers`] matching `preset` and workspace exposure,
 /// while preserving `ApprovalPolicyConfig` interactive approval gating for mutating/exec tools.
 pub(crate) fn build_authority_layers(
-    ws_handle: &ResourceHandleId,
+    _ws_handle: &ResourceHandleId,
     preset: &ToolPackPreset,
     expose_workspace_root: bool,
 ) -> AuthorityLayers {
     match preset {
         ToolPackPreset::Safe | ToolPackPreset::None => {
-            readonly_workspace_authority_layers(ws_handle)
+            readonly_fs_authority_layers(expose_workspace_root)
         }
         ToolPackPreset::Standard => {
             if !expose_workspace_root {
-                return readonly_workspace_authority_layers(ws_handle);
+                return readonly_fs_authority_layers(false);
             }
             let mut flags = CapFlags::empty();
             flags.fs_read = true;
@@ -149,6 +180,14 @@ pub(crate) fn build_authority_layers(
                         flags.network_connect = true;
                         needs_any_resource = true;
                     }
+                    Some("web") => {
+                        only_files = false;
+                        only_workspace_fs = false;
+                        flags.network_connect = true;
+                        flags.secret_use = true;
+                        needs_any_resource = true;
+                        needs_secret_scope = true;
+                    }
                     Some("desktop") => {
                         only_files = false;
                         only_workspace_fs = false;
@@ -164,15 +203,15 @@ pub(crate) fn build_authority_layers(
             }
 
             if only_files {
-                return readonly_workspace_authority_layers(ws_handle);
+                return readonly_fs_authority_layers(expose_workspace_root);
             }
 
             let cap = CapabilitySet {
                 flags,
-                resource_scope: if needs_any_resource {
+                resource_scope: if needs_any_resource
+                    || (only_workspace_fs && expose_workspace_root)
+                {
                     ResourceScope::Any
-                } else if only_workspace_fs && expose_workspace_root {
-                    ResourceScope::Single(canonical_resource_id(ws_handle.as_str(), ""))
                 } else {
                     ResourceScope::Empty
                 },
@@ -196,6 +235,9 @@ pub(crate) fn build_authority_layers(
 
 #[cfg(test)]
 mod tests {
+    use oms_contracts::{CapabilitySpec, FsConstraints, RelativeResourcePath};
+    use oms_runtime::capability_set_from_spec;
+
     use super::*;
 
     #[test]
@@ -211,10 +253,27 @@ mod tests {
         assert!(eff.flags.fs_write);
         assert!(!eff.flags.process_spawn);
         assert!(!eff.flags.network_connect);
-        assert_eq!(
-            eff.resource_scope,
-            ResourceScope::Single(canonical_resource_id("workspace", ""))
+        assert!(!eff.flags.secret_use);
+        assert_eq!(eff.resource_scope, ResourceScope::Any);
+        assert_eq!(eff.secret_scope, ResourceScope::Empty);
+
+        let concrete_read = capability_set_from_spec(&CapabilitySpec::FsRead {
+            root_handle: ws.clone(),
+            subpath: Some(RelativeResourcePath::parse("hello.rs").unwrap()),
+            constraints: FsConstraints::default(),
+        });
+        assert!(
+            oms_kernel::admit_capability(&custom, &concrete_read).is_ok(),
+            "custom files+edit must admit concrete workspace subpath reads"
         );
+        let safe = build_authority_layers(&ws, &ToolPackPreset::Safe, true);
+        assert!(oms_kernel::admit_capability(&safe, &concrete_read).is_ok());
+        let concrete_write = capability_set_from_spec(&CapabilitySpec::FsWrite {
+            root_handle: ws,
+            subpath: Some(RelativeResourcePath::parse("hello.rs").unwrap()),
+            max_write_bytes: Some(128),
+        });
+        assert!(oms_kernel::admit_capability(&safe, &concrete_write).is_err());
     }
 
     #[test]

@@ -17,6 +17,8 @@ mod authority;
 mod board_identity;
 #[cfg(feature = "tool-board")]
 mod signed_board;
+#[cfg(feature = "tool-web")]
+mod web;
 
 #[cfg(feature = "tool-board")]
 use std::path::{Path, PathBuf};
@@ -25,12 +27,15 @@ use serde::Serialize;
 
 #[cfg(any(feature = "mesh", feature = "tool-board"))]
 pub(crate) use self::assembly::has_tool_pack;
-pub(crate) use self::{assembly::assemble_tools, authority::build_authority_layers};
+pub(crate) use self::{
+    assembly::assemble_tools,
+    authority::{build_authority_layers, readonly_fs_authority_layers},
+};
 #[cfg(feature = "tool-board")]
 pub(crate) use self::{board_identity::BoardIdentity, signed_board::sign_board};
 
 /// Names of the tools that the packs below can register.
-pub(crate) const BUILT_IN_TOOL_IDS: [&str; 15] = [
+pub(crate) const BUILT_IN_TOOL_IDS: [&str; 17] = [
     "beads",
     "board",
     "browser",
@@ -39,6 +44,7 @@ pub(crate) const BUILT_IN_TOOL_IDS: [&str; 15] = [
     "desktop_observe",
     "disasm",
     "edit",
+    "fetch",
     "list_dir",
     "lsp",
     "mesh",
@@ -46,6 +52,7 @@ pub(crate) const BUILT_IN_TOOL_IDS: [&str; 15] = [
     "shell",
     "ssh",
     "swarm",
+    "web_search",
 ];
 
 /// Metadata describing an opt-in static (and dynamically loadable) tool pack.
@@ -59,7 +66,7 @@ pub struct ToolPackInfo {
     pub description: &'static str,
 }
 
-/// Complete catalog of all 12 opt-in tool packs with compile-time presence flags.
+/// Complete catalog of all 13 opt-in tool packs with compile-time presence flags.
 pub fn all_tool_infos() -> Vec<ToolPackInfo> {
     vec![
         ToolPackInfo {
@@ -140,6 +147,13 @@ pub fn all_tool_infos() -> Vec<ToolPackInfo> {
             description: "Coordinate-safe desktop observation & gated computer use",
         },
         ToolPackInfo {
+            short_name: "web",
+            feature: "tool-web",
+            store_module_id: Some("oms/tool-web"),
+            compiled: cfg!(feature = "tool-web"),
+            description: "SSRF-safe URL reader (fetch) & brokered multi-provider web_search",
+        },
+        ToolPackInfo {
             short_name: "mesh",
             feature: "mesh",
             store_module_id: None,
@@ -174,6 +188,7 @@ fn normalize_tool_pack_name(raw: &str) -> Option<&'static str> {
         "ssh" | "tool-ssh" | "oms/tool-ssh" => Some("ssh"),
         "browser" | "tool-browser" | "oms/tool-browser" => Some("browser"),
         "desktop" | "tool-desktop" | "oms/tool-desktop" => Some("desktop"),
+        "web" | "fetch" | "web-search" | "web_search" | "tool-web" | "oms/tool-web" => Some("web"),
         "mesh" | "swarm" | "oms-mesh" => Some("mesh"),
         _ => None,
     }
@@ -184,13 +199,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_tool_infos_lists_twelve_packs() {
+    fn all_tool_infos_lists_thirteen_packs() {
         let infos = all_tool_infos();
-        assert_eq!(infos.len(), 12);
+        assert_eq!(infos.len(), 13);
         assert!(infos.iter().any(|info| info.short_name == "files"));
         assert!(infos.iter().any(|info| info.short_name == "edit"));
         assert!(infos.iter().any(|info| info.short_name == "board"));
         assert!(infos.iter().any(|info| info.short_name == "desktop"));
+        assert!(infos.iter().any(|info| info.short_name == "web"));
     }
 
     #[test]
@@ -220,6 +236,10 @@ mod tests {
             oms_tool_re_disasm::DISASM_TOOL_ID,
             #[cfg(feature = "tool-shell")]
             oms_tool_shell::SHELL_TOOL_ID,
+            #[cfg(feature = "tool-web")]
+            oms_tool_web::FETCH_TOOL_ID,
+            #[cfg(feature = "tool-web")]
+            oms_tool_web::WEB_SEARCH_TOOL_ID,
         ];
         for name in compiled {
             assert!(BUILT_IN_TOOL_IDS.contains(name), "{name}");
