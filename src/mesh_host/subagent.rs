@@ -3,8 +3,8 @@
 use std::sync::{Arc, Weak};
 
 use oms_mesh::{
-    address::{MemberId, Recipient},
-    channels::{MemberEvent, MemberHandle, OutgoingMessage, TurnOutcome},
+    address::MemberId,
+    channels::{MemberEvent, MemberHandle, TurnOutcome},
     roster::MemberRecord,
 };
 use oms_runtime::RuntimeError;
@@ -15,9 +15,11 @@ use super::{
     briefing::Duties,
     inbox::Inbox,
     link::SwarmLink,
-    relayed_turns::{MAX_RELAYED_TURNS, Permit},
+    relayed_turns::Permit,
     swarm::Swarm,
-    turn::{is_overdue, outcome, run_turn},
+    turn::{
+        RELAYED_TURN_LIMIT_REASON, TurnLimit, is_overdue, notify_relayed_limit, outcome, run_turn,
+    },
 };
 use crate::{
     config::OmsResult,
@@ -72,25 +74,9 @@ async fn next_task(swarm: &Weak<Swarm>, member: &MemberHandle, inbox: &Inbox) ->
         if permit == Permit::Granted {
             return Some(task);
         }
-        if permit == Permit::JustUsedUp {
-            let problem = format!(
-                "The subagents have started {MAX_RELAYED_TURNS} turns for each other, so they get no more until you or the main agent write to one of them. `{}` was the first one that had to stop.",
-                member.id()
-            );
-            report(swarm, [problem]);
-        }
-        let reason = "subagents have started too many turns for each other, and wait for a message of `main` or `operator`";
-        // Whoever asks gets the failure of the turn, but an instruction is no question.
-        if let Some(from) = instructor {
-            let text = format!("Your instruction waits, because {reason}.");
-            if let Ok(text) = text.parse() {
-                let message = OutgoingMessage::new(Recipient::Member(from.into()), text);
-                // Somebody who has ended does not need it.
-                member.send(message).await.ok();
-            }
-        }
+        notify_relayed_limit(swarm, member, permit, instructor).await;
         member
-            .finish_turn(TurnOutcome::Failed(reason.to_owned()))
+            .finish_turn(TurnOutcome::Failed(RELAYED_TURN_LIMIT_REASON.to_owned()))
             .await;
     }
 }
@@ -284,6 +270,7 @@ async fn work(
                 &mut stack.coordinator,
                 String::new(),
                 CancelSignal::never(),
+                TurnLimit::Relayed(swarm),
             ) => result,
             () = is_overdue(member) => Err(RuntimeError::Cancelled),
         };
@@ -302,7 +289,7 @@ mod tests {
 
     use oms_mesh::{
         caps::MeshCap,
-        channels::{MemberSpec, WaitRequest},
+        channels::{MemberSpec, OutgoingMessage, WaitRequest},
         one::{MeshOne, MeshOneConfig},
         text::Label,
     };
