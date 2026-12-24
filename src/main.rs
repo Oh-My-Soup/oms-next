@@ -8,23 +8,26 @@ mod cli;
 
 use std::{
     io::{self, Write},
+    num::NonZeroU64,
     path::{Path, PathBuf},
     process::ExitCode,
     time::Duration,
 };
 
-use clap::Parser;
 use oms_admin::terminal_text::{clean_terminal_text, escape_json_controls};
-use oms_contracts::ExecutionContextScope;
+use oms_contracts::{ExecutionContextScope, SessionId};
+#[cfg(feature = "frontend-tui")]
+use oms_next::tui::{FirstSession, TuiLaunch};
 use oms_next::{
     beads_command::{BeadsAction, run_beads_cmd},
     config::{
-        ExecutionModeChoice, MemoryBackendChoice, ObserverChoice, OmsNextConfig, OmsResult,
-        ToolPackPreset, default_data_dir, resolve_workspace_policy,
+        ApprovalModeChoice, ExecutionModeChoice, MemoryBackendChoice, ObserverChoice,
+        OmsNextConfig, OmsResult, ToolPackPreset, default_data_dir, resolve_workspace_policy,
     },
     doctor::run_doctor,
     init_wizard::run_init_wizard_with_path,
     memory_command::{run_memory_cmd, run_memory_forget},
+    mesh_options::MeshOptions,
     module_selection::{
         apply_module_selection, remove_replaced_programs, run_module_disable_with_path,
         run_module_enable_with_path, run_module_list,
@@ -38,6 +41,7 @@ use oms_next::{
     },
     provider_listing::{run_bedrock_models_cmd, run_providers_cmd},
     runtime_stack::RuntimeLaunchOptions,
+    session_resume::{SessionRequest, choose_session},
     tool_listing::run_tools_cmd,
 };
 use oms_platform_user::{canonicalize, user_name};
@@ -142,17 +146,19 @@ fn resolve_memory_scope(
     }
 }
 
+/// The approval mode that an option asks for. Without one the config decides.
+fn approval_mode_override(yolo: bool) -> Option<ApprovalModeChoice> {
+    yolo.then_some(ApprovalModeChoice::Yolo)
+}
+
 #[cfg(feature = "frontend-tui")]
 fn build_launch_options_from_tui(args: &TuiArgs) -> OmsResult<RuntimeLaunchOptions> {
-    if matches!(args.session_id, Some(0)) {
-        return Err("--session-id must be >= 1".to_owned());
-    }
     let explicit_data_dir = args.data_dir.is_some();
     Ok(RuntimeLaunchOptions {
         workspace: args.workspace.clone().unwrap_or_else(default_workspace),
         data_dir: data_dir_or_default(args.data_dir.clone())?,
         explicit_data_dir,
-        session_id: args.session_id,
+        session_id: None,
         branch_id: None,
         require_existing_session: false,
         provider_override: args.provider.clone(),
@@ -166,21 +172,42 @@ fn build_launch_options_from_tui(args: &TuiArgs) -> OmsResult<RuntimeLaunchOptio
         goal_override: None,
         explicit_store_modules: args.modules.clone(),
         auto_approve: args.auto_approve,
-        yolo: args.yolo,
+        approval_mode_override: approval_mode_override(args.yolo),
         oms_agent_dir: args.oms_agent_dir.clone(),
+        mesh: MeshOptions {
+            uses_network: true,
+            listen: args.mesh_listen.clone(),
+            control_plane: args.mesh_control_plane.clone(),
+            node_name: args.mesh_node_name.clone(),
+        },
+    })
+}
+
+/// The session that the options of the terminal UI ask for.
+#[cfg(feature = "frontend-tui")]
+fn first_session(args: &TuiArgs) -> FirstSession {
+    let request = match (args.continue_last, args.resume, args.session_id) {
+        (_, Some(None), _) => return FirstSession::Choose,
+        (_, Some(Some(id)), _) => SessionRequest::Existing(SessionId::new(id.get())),
+        (true, None, _) => SessionRequest::Latest,
+        (false, None, id) => session_by_id(id),
+    };
+    FirstSession::Open(request)
+}
+
+fn session_by_id(id: Option<NonZeroU64>) -> SessionRequest {
+    id.map_or(SessionRequest::New, |id| {
+        SessionRequest::OpenOrCreate(SessionId::new(id.get()))
     })
 }
 
 fn build_launch_options_from_run(args: &RunArgs) -> OmsResult<RuntimeLaunchOptions> {
-    if matches!(args.session_id, Some(0)) {
-        return Err("--session-id must be >= 1".to_owned());
-    }
     let explicit_data_dir = args.data_dir.is_some();
     Ok(RuntimeLaunchOptions {
         workspace: args.workspace.clone().unwrap_or_else(default_workspace),
         data_dir: data_dir_or_default(args.data_dir.clone())?,
         explicit_data_dir,
-        session_id: args.session_id,
+        session_id: None,
         branch_id: None,
         require_existing_session: false,
         provider_override: args.provider.clone(),
@@ -194,8 +221,9 @@ fn build_launch_options_from_run(args: &RunArgs) -> OmsResult<RuntimeLaunchOptio
         goal_override: None,
         explicit_store_modules: args.modules.clone(),
         auto_approve: args.auto_approve,
-        yolo: args.yolo,
+        approval_mode_override: approval_mode_override(args.yolo),
         oms_agent_dir: args.oms_agent_dir.clone(),
+        mesh: MeshOptions::default(),
     })
 }
 
@@ -220,13 +248,21 @@ fn build_launch_options_from_acp(args: &AcpArgs) -> OmsResult<RuntimeLaunchOptio
         goal_override: None,
         explicit_store_modules: Vec::new(),
         auto_approve: args.auto_approve,
-        yolo: false,
+        approval_mode_override: None,
         oms_agent_dir: args.oms_agent_dir.clone(),
+        mesh: MeshOptions::default(),
     })
 }
 
+/// Tell the user something on stderr, so that stdout stays clean.
+fn print_note(note: Option<&str>) {
+    if let Some(note) = note {
+        print_to_stderr(&format!("note: {note}"));
+    }
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::from_command_line();
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -289,7 +325,10 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
     }
 
     match cli.command {
-        None => dispatch_bare_default(cfg, config_override, json_out).await,
+        None => match cli.tui {
+            Some(args) => dispatch_tui(cfg, config_override, args).await,
+            None => dispatch_bare_default(cfg, config_override, json_out).await,
+        },
         Some(Commands::Tui(args)) => dispatch_tui(cfg, config_override, args).await,
         Some(Commands::Init(args)) => run_init_wizard_with_path(
             &mut cfg,
@@ -334,6 +373,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
         Some(Commands::Doctor(args)) => {
             let workspace = args.workspace.unwrap_or_else(default_workspace);
             let data_dir = data_dir_or_default(args.data_dir)?;
+            print_note(cfg.ignore_project_yolo(config_override.as_deref(), &workspace));
             run_doctor(
                 &cfg,
                 config_override.as_deref(),
@@ -343,7 +383,15 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             )
         }
         Some(Commands::Run(args)) => {
-            let opts = build_launch_options_from_run(&args)?;
+            let mut opts = build_launch_options_from_run(&args)?;
+            let request = if args.continue_last {
+                SessionRequest::Latest
+            } else {
+                session_by_id(args.session_id)
+            };
+            print_note(choose_session(request, &mut opts)?.notice());
+            print_note(cfg.ignore_project_yolo(config_override.as_deref(), &opts.workspace));
+            print_note(opts.config_yolo_notice(&cfg));
             Box::pin(run_single_turn(&cfg, opts, &args.prompt, json_out)).await
         }
         Some(Commands::Providers) => run_providers_cmd(&cfg, json_out),
@@ -418,7 +466,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             };
             run_beads_cmd(&workspace, action, json_out)
         }
-        Some(Commands::Acp(args)) => dispatch_acp(cfg, args).await,
+        Some(Commands::Acp(args)) => dispatch_acp(cfg, config_override, args).await,
         Some(Commands::Store { command }) => match command {
             StoreCommands::InitDev {
                 store_dir,
@@ -673,16 +721,14 @@ async fn dispatch_tui(
 ) -> OmsResult<()> {
     #[cfg(feature = "frontend-tui")]
     {
-        let opts = build_launch_options_from_tui(&args)?;
-        Box::pin(oms_next::tui::run_interactive_tui(
-            cfg,
-            config_path,
-            opts,
-            args.offline,
-            args.theme,
-            args.shape,
-        ))
-        .await
+        let launch = TuiLaunch {
+            opts: build_launch_options_from_tui(&args)?,
+            session: first_session(&args),
+            offline: args.offline,
+            theme: args.theme,
+            shape: args.shape,
+        };
+        Box::pin(oms_next::tui::run_interactive_tui(cfg, config_path, launch)).await
     }
 
     #[cfg(not(feature = "frontend-tui"))]
@@ -699,16 +745,20 @@ async fn dispatch_tui(
         reason = "the function awaits only when this module is compiled in"
     )
 )]
-async fn dispatch_acp(cfg: OmsNextConfig, args: AcpArgs) -> OmsResult<()> {
+async fn dispatch_acp(
+    cfg: OmsNextConfig,
+    config_path: Option<PathBuf>,
+    args: AcpArgs,
+) -> OmsResult<()> {
     #[cfg(feature = "frontend-acp")]
     {
         let opts = build_launch_options_from_acp(&args)?;
-        oms_next::acp::run_acp_stdio_server(cfg, opts).await
+        oms_next::acp::run_acp_stdio_server(cfg, config_path, opts).await
     }
 
     #[cfg(not(feature = "frontend-acp"))]
     {
-        let _ = (cfg, args);
+        let _ = (cfg, config_path, args);
         Err(oms_next::modules::format_enable_hint("frontend-acp", None))
     }
 }

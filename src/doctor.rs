@@ -33,10 +33,10 @@ use crate::{
 };
 
 /// Total formally verified Verus kernels in the `Oh-My-Soup` v2 architecture.
-const TOTAL_VERUS_KERNELS: usize = 8;
+const TOTAL_VERUS_KERNELS: usize = 9;
 
-/// Total machine-checked Verus proofs across all 8 kernels.
-pub(crate) const TOTAL_VERUS_PROOFS: usize = 1_329;
+/// Total machine-checked Verus proofs across all 9 kernels.
+const TOTAL_VERUS_PROOFS: usize = 1_522;
 
 #[derive(Debug, Serialize)]
 struct VerusKernelStatus {
@@ -170,6 +170,7 @@ struct ObserverSlotReport {
 /// Rules of the user config that limit what tools may do.
 #[derive(Debug, Serialize)]
 struct ToolRulesReport {
+    approval_mode: &'static str,
     denied_tools: Vec<String>,
     restricted_paths: Vec<String>,
     shell_sandbox: &'static str,
@@ -294,6 +295,14 @@ fn verus_kernel_statuses() -> VerusSummary {
             runtime_consumer: "oms-memory-mnemopi",
             role: "Mnemopi 5-voice RRF fusion, belief ledger & conservative reward counters",
         },
+        VerusKernelStatus {
+            name: "oms-mesh-kernel",
+            linked: cfg!(feature = "mesh"),
+            integrated: cfg!(feature = "mesh"),
+            required_feature: Some("mesh"),
+            runtime_consumer: "oms-mesh",
+            role: "swarm wait cycles, wake-ups, mailboxes, delegated rights & replay fences",
+        },
     ];
     let linked_kernels = kernels.iter().filter(|kernel| kernel.linked).count();
     let integrated_in_runtime_path = kernels.iter().filter(|kernel| kernel.integrated).count();
@@ -304,6 +313,34 @@ fn verus_kernel_statuses() -> VerusSummary {
         total_proofs: TOTAL_VERUS_PROOFS,
         kernels,
     }
+}
+
+/// The verified kernels on one line, for the terminal UI.
+#[cfg(feature = "frontend-tui")]
+pub(crate) fn verus_line() -> String {
+    let summary = verus_kernel_statuses();
+    format!(
+        "{} of {} Verus kernels are in this program, with {} proofs in total",
+        summary.linked_kernels, summary.total_kernels, summary.total_proofs
+    )
+}
+
+/// The sandbox of this system and what it enforces, for the terminal UI. The error says why there
+/// is none.
+#[cfg(feature = "frontend-tui")]
+pub(crate) fn sandbox_lines() -> Result<[String; 3], String> {
+    let report = ConfinementReport::probe();
+    let backend = report.backend.ok_or_else(|| {
+        report
+            .error
+            .clone()
+            .unwrap_or_else(|| "unsupported platform".to_owned())
+    })?;
+    Ok([
+        backend.to_string(),
+        report.guarantees_with(GuaranteeStatus::Enforced),
+        report.guarantees_with(GuaranteeStatus::NotAvailable),
+    ])
 }
 
 fn detect_oms_models_yml(cfg: &OmsNextConfig) -> Option<PathBuf> {
@@ -407,6 +444,7 @@ pub fn run_doctor(
     };
 
     let tool_rules = ToolRulesReport {
+        approval_mode: cfg.approval_mode.as_str(),
         denied_tools: cfg.denied_tools.clone(),
         restricted_paths: cfg.restricted_paths.clone(),
         shell_sandbox: cfg.shell_sandbox.as_str(),
@@ -551,6 +589,7 @@ pub fn run_doctor(
     }
 
     println!("\n◆ Tool Rules:");
+    println!("  approval_mode    : {}", report.tool_rules.approval_mode);
     println!("  shell_sandbox    : {}", report.tool_rules.shell_sandbox);
     if let Some(problem) = &report.tool_rules.shell_problem {
         println!("  ! {problem}");

@@ -30,8 +30,8 @@ $ProviderFeatures = @(
     'provider-ollama', 'provider-azure', 'provider-vertex', 'provider-openrouter', 'provider-xai'
 )
 $ToolFeatures = @(
-    'tool-files', 'tool-shell', 'tool-board', 'tool-mcp-bridge', 'tool-lsp', 'tool-dap',
-    'tool-re-disasm', 'tool-ssh', 'tool-browser', 'tool-desktop'
+    'tool-files', 'tool-edit', 'tool-shell', 'tool-board', 'tool-mcp-bridge', 'tool-lsp',
+    'tool-dap', 'tool-re-disasm', 'tool-ssh', 'tool-browser', 'tool-desktop', 'mesh'
 )
 $OtherFeatures = @(
     'memory-mnemopi', 'observer-observational', 'middleware-core', 'frontend-tui', 'frontend-acp'
@@ -52,6 +52,8 @@ $Aliases = @{
     'gemini'        = 'provider-google'
     'grok'          = 'provider-xai'
     'beads'         = 'tool-board'
+    'hashline'      = 'tool-edit'
+    'swarm'         = 'mesh'
     'mcp'           = 'tool-mcp-bridge'
     'mnemopi'       = 'memory-mnemopi'
     'observational' = 'observer-observational'
@@ -62,7 +64,7 @@ $Aliases = @{
 foreach ($feature in $ProviderFeatures) {
     $Aliases[$feature.Substring('provider-'.Length)] = $feature
 }
-foreach ($feature in $ToolFeatures) {
+foreach ($feature in $ToolFeatures -like 'tool-*') {
     $Aliases[$feature.Substring('tool-'.Length)] = $feature
     $Aliases["oms/$feature"] = $feature
 }
@@ -87,7 +89,7 @@ Options:
                              anthropic  (tui, provider-anthropic, tool-files, tool-shell)
                              google     (tui, provider-google, tool-files)
                              local      (tui, provider-ollama, tool-files, tool-board, memory-mnemopi)
-                             full       (all 24 optional modules)
+                             full       (all 26 optional modules)
   -Release                 Build an optimized binary (default: fast debug build)
   -Prefix <dir>            Install prefix (default: %LOCALAPPDATA%\Programs\oms-next)
   -NonInteractive, -y      Do not ask questions
@@ -167,7 +169,7 @@ function Read-Selection {
 
     Write-Host ''
     Write-Host '5) Tools (comma-separated, `none`, or `all-tools`):'
-    Write-Host '   files, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, desktop'
+    Write-Host '   files, edit, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, desktop, mesh'
     $picked += Read-Line '   Select tools' 'none'
 
     Write-Host ''
@@ -206,7 +208,7 @@ function Get-BracketDepth([string]$Line, [int]$Depth) {
     return $Depth
 }
 
-# The tool rules of the old config, so that a new install does not drop them.
+# The tool rules and the mesh of the old config, so that a new install does not drop them.
 function Get-KeptToolRules([string]$Path) {
     $rules = @()
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return , $rules }
@@ -219,7 +221,7 @@ function Get-KeptToolRules([string]$Path) {
             $kept = $line -cmatch '^[ \t]*\[\[[ \t]*(language_servers|debug_adapters)[ \t]*\]\]'
         }
         elseif ($depth -eq 0 -and -not $inTable) {
-            $kept = $line -cmatch '^[ \t]*(denied_tools|restricted_paths|shell_sandbox|shell_program|ssh_hosts|browser_origins|browser_public_subresources)[ \t]*='
+            $kept = $line -cmatch '^[ \t]*(approval_mode|denied_tools|restricted_paths|shell_sandbox|shell_program|ssh_hosts|browser_origins|browser_public_subresources|mesh_listen|mesh_control_plane|mesh_node_name)[ \t]*='
         }
         if ($kept) { $rules += $line }
         $depth = Get-BracketDepth $line $depth
@@ -245,6 +247,24 @@ function Assert-UniqueKeys([string[]]$Lines) {
 function ConvertTo-TomlString([string]$Text) {
     if (-not $Text.Contains("'")) { return "'$Text'" }
     return '"' + $Text.Replace('\', '\\').Replace('"', '\"') + '"'
+}
+
+# Cargo reads every repo that Cargo.toml names, also those of modules that are not selected.
+function Assert-SiblingRepos {
+    $parent = Split-Path -Parent $PSScriptRoot
+    $manifest = [IO.File]::ReadAllLines((Join-Path $PSScriptRoot 'Cargo.toml'))
+    $names = @($manifest | ForEach-Object {
+            if ($_ -cmatch '[{ ]path = "\.\./([^/"]*)') { $Matches[1] }
+        } | Sort-Object -Unique)
+    $missing = @($names | ForEach-Object {
+            $repo = Join-Path $parent $_
+            if (-not (Test-Path -LiteralPath $repo -PathType Container)) {
+                "  git clone https://github.com/Oh-My-Soup/$_ `"$repo`""
+            }
+        })
+    if ($missing.Count -gt 0) {
+        throw "Cargo needs repos that are missing next to this one. The config is unchanged. Get them and run the installer again:`n" + ($missing -join "`n")
+    }
 }
 
 function Write-Config([string[]]$Lines) {
@@ -433,6 +453,7 @@ if ($DryRun) {
     return
 }
 
+Assert-SiblingRepos
 Show-MissingCompiler
 Write-Config $configLines
 

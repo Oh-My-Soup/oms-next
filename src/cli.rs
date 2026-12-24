@@ -1,8 +1,8 @@
 //! Command line of `oms-next`. The doc comments are the help text.
 
-use std::path::PathBuf;
+use std::{ffi::OsString, num::NonZeroU64, path::PathBuf};
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory as _, Parser, Subcommand, error::ErrorKind};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -19,8 +19,34 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub(crate) config: Option<PathBuf>,
 
+    /// The options of `tui` also work without that command.
+    #[command(
+        flatten,
+        next_help_heading = "Terminal UI options, also for `oms-next tui`"
+    )]
+    pub(crate) tui: Option<TuiArgs>,
+
     #[command(subcommand)]
     pub(crate) command: Option<Commands>,
+}
+
+impl Cli {
+    /// Read the command line of this program. A mistake, `--help` and `--version` end the program.
+    pub(crate) fn from_command_line() -> Self {
+        Self::from_args(std::env::args_os()).unwrap_or_else(|error| error.exit())
+    }
+
+    fn from_args(args: impl IntoIterator<Item = OsString>) -> Result<Self, clap::Error> {
+        let cli = Self::try_parse_from(args)?;
+        // Otherwise `oms-next --tools none run …` would run with all tools.
+        if cli.tui.is_some() && cli.command.is_some() {
+            return Err(Self::command().error(
+                ErrorKind::ArgumentConflict,
+                "options of the terminal UI cannot stand in front of a command. Put the options of a command behind it, for example `oms-next run --model <MODEL> <PROMPT>`",
+            ));
+        }
+        Ok(cli)
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -45,7 +71,7 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: BedrockCommands,
     },
-    /// List all 11 opt-in tool packs (compiled vs dynamically store-installable).
+    /// List all 12 opt-in tool packs (compiled vs dynamically store-installable).
     Tools,
     /// Inspect active memory backend status or run a recall query.
     Memory {
@@ -83,6 +109,10 @@ pub(crate) enum Commands {
         reason = "the options are read only when the terminal UI is compiled in"
     )
 )]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each one is an option of its own"
+)]
 pub(crate) struct TuiArgs {
     /// Workspace root directory (defaults to current working directory).
     #[arg(long)]
@@ -90,9 +120,24 @@ pub(crate) struct TuiArgs {
     /// Local OMS host data directory (defaults to `~/.local/share/oms-next`).
     #[arg(long)]
     pub(crate) data_dir: Option<PathBuf>,
+    /// Go on with the most recent session, if possible one of this workspace.
+    #[arg(short = 'c', long = "continue", conflicts_with_all = ["resume", "session_id"])]
+    pub(crate) continue_last: bool,
+    /// Go on with this session. Without an ID, choose one from a list.
+    #[arg(
+        short = 'r',
+        long,
+        value_name = "SESSION_ID",
+        conflicts_with = "session_id"
+    )]
+    #[expect(
+        clippy::option_option,
+        reason = "clap tells an option without a value apart from no option"
+    )]
+    pub(crate) resume: Option<Option<NonZeroU64>>,
     /// Numeric non-zero session ID (resumes if it already exists).
     #[arg(long)]
-    pub(crate) session_id: Option<u64>,
+    pub(crate) session_id: Option<NonZeroU64>,
     /// Provider override (`openai`, `anthropic`, `google`, `bedrock`, `ollama`, `azure`, `vertex`, `openrouter`, `xai`).
     #[arg(long)]
     pub(crate) provider: Option<String>,
@@ -126,10 +171,19 @@ pub(crate) struct TuiArgs {
     /// Built-in composer frame shape (`band`, `box`, `claude`, `pi`, `borderless`, `rule`, `field`, `rail`).
     #[arg(long)]
     pub(crate) shape: Option<String>,
-    /// Auto-approve tool capability requests instead of using the R16 approval dock.
+    /// Let other machines join the swarm at this address (`host:port`). Without it no port is open.
+    #[arg(long, value_name = "ADDR", conflicts_with = "mesh_control_plane")]
+    pub(crate) mesh_listen: Option<String>,
+    /// Join the mesh with its control plane at this address (`host:port`). The first time, `OMS_MESH_INVITE` must hold an invitation.
+    #[arg(long, value_name = "ADDR")]
+    pub(crate) mesh_control_plane: Option<String>,
+    /// Name of this machine in the mesh.
+    #[arg(long, value_name = "NAME")]
+    pub(crate) mesh_node_name: Option<String>,
+    /// Answer yes to every approval request, also for restricted paths.
     #[arg(long)]
     pub(crate) auto_approve: bool,
-    /// Full autonomous approval bypass (`--yolo`).
+    /// Never ask for approval, except for restricted paths. Wins over `approval_mode` in the config.
     #[arg(long)]
     pub(crate) yolo: bool,
     /// Run graphical TUI offline without requiring live provider credentials.
@@ -170,7 +224,7 @@ pub(crate) struct InitArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ModuleCommands {
-    /// List all 25 opt-in modules with compile-time and profile status.
+    /// List all 26 opt-in modules with compile-time and profile status.
     List,
     /// Enable one or more opt-in modules in your profile.
     Enable {
@@ -224,9 +278,12 @@ pub(crate) struct RunArgs {
     /// Local OMS host data directory (defaults to `~/.local/share/oms-next`).
     #[arg(long)]
     pub(crate) data_dir: Option<PathBuf>,
+    /// Go on with the most recent session, if possible one of this workspace.
+    #[arg(short = 'c', long = "continue", conflicts_with = "session_id")]
+    pub(crate) continue_last: bool,
     /// Numeric non-zero session ID (resumes if it already exists).
     #[arg(long)]
-    pub(crate) session_id: Option<u64>,
+    pub(crate) session_id: Option<NonZeroU64>,
     /// Provider override.
     #[arg(long)]
     pub(crate) provider: Option<String>,
@@ -254,10 +311,10 @@ pub(crate) struct RunArgs {
     /// Installed verified confined store module ID(s) to load (repeatable).
     #[arg(long = "module")]
     pub(crate) modules: Vec<String>,
-    /// Auto-approve tool capability requests.
+    /// Answer yes to every approval request, also for restricted paths.
     #[arg(long)]
     pub(crate) auto_approve: bool,
-    /// Full autonomous approval bypass (`--yolo`).
+    /// Never ask for approval. Restricted paths are refused, because nobody can be asked. Wins over `approval_mode` in the config.
     #[arg(long)]
     pub(crate) yolo: bool,
     /// Optional `~/.oms/agent` legacy catalog directory override.
@@ -411,7 +468,7 @@ pub(crate) struct AcpArgs {
     /// Memory backend override (`mnemopi`, `local`, `off`).
     #[arg(long)]
     pub(crate) memory: Option<String>,
-    /// Auto-approve tool capability requests.
+    /// Answer yes to every approval request, also for restricted paths.
     #[arg(long)]
     pub(crate) auto_approve: bool,
     /// Optional `~/.oms/agent` legacy catalog directory override.
@@ -625,4 +682,119 @@ pub(crate) struct BuildArgs {
     /// Optional path to a 32-byte hex Ed25519 secret signing key file to sign the attestation.
     #[arg(long)]
     pub(crate) signing_key_file: Option<PathBuf>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(line: &str) -> Result<Cli, clap::Error> {
+        let args = std::iter::once("oms-next").chain(line.split_whitespace());
+        Cli::from_args(args.map(OsString::from))
+    }
+
+    /// The options of the terminal UI in `line`, with or without `tui` in front.
+    fn tui_args(line: &str) -> TuiArgs {
+        let cli = parse(line).unwrap_or_else(|error| panic!("{line}: {error}"));
+        match (cli.tui, cli.command) {
+            (Some(args), None) | (None, Some(Commands::Tui(args))) => args,
+            other => panic!("{line}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn terminal_ui_options_work_with_and_without_the_command() {
+        for command in ["", "tui "] {
+            let args = |options: &str| tui_args(&format!("{command}{options}"));
+            assert!(args("--yolo").yolo);
+            assert!(args("--auto-approve").auto_approve);
+            assert!(args("--offline").offline);
+            assert_eq!(
+                args("--mesh-listen 0.0.0.0:7700 --mesh-node-name desk").mesh_listen,
+                Some("0.0.0.0:7700".to_owned())
+            );
+            let joining = args("--mesh-control-plane hub:7700");
+            assert_eq!(joining.mesh_control_plane, Some("hub:7700".to_owned()));
+            for options in ["-c", "--continue"] {
+                assert!(args(options).continue_last, "{options}");
+            }
+            for options in ["-r", "--resume"] {
+                assert_eq!(args(options).resume, Some(None), "{options}");
+            }
+            for options in ["-r 3", "-r3", "--resume 3", "--resume=3"] {
+                assert_eq!(args(options).resume, Some(NonZeroU64::new(3)), "{options}");
+            }
+            let args = args("-r --yolo --model openai/gpt-5:high --tools none --module oms/x");
+            assert_eq!(args.resume, Some(None));
+            assert!(args.yolo);
+            assert_eq!(args.model.as_deref(), Some("openai/gpt-5:high"));
+            assert_eq!(args.modules, ["oms/x"]);
+            assert_eq!(args.session_id, None);
+        }
+        let cli = parse("-c --config used.toml --json").unwrap();
+        assert!(cli.tui.unwrap().continue_last && cli.json);
+        assert_eq!(cli.config, Some(PathBuf::from("used.toml")));
+        assert!(parse("").unwrap().tui.is_none());
+    }
+
+    #[test]
+    fn every_command_still_works_with_its_own_options() {
+        for line in [
+            "tui",
+            "init --yes --modules tui,files --provider openai --model gpt-5 --theme dark",
+            "module list",
+            "module enable files --apply",
+            "doctor --workspace . --data-dir data",
+            "run hello --yolo --model gpt-5 --session-id 4 --module oms/x",
+            "run -c hello",
+            "providers",
+            "bedrock models --region us-east-1",
+            "tools",
+            "memory recall word --limit 3 --workspace .",
+            "memory forget -y",
+            "beads --workspace . ready",
+            "acp --workspace . --tools none --auto-approve",
+            "store profile --context user",
+            "session list --limit 5",
+            "session export-v4 --session-id 1",
+            "daemon ping --socket s",
+            "build --profile p.toml --output out --release",
+            "--config used.toml --json run hello",
+            "run hello --json --config used.toml",
+        ] {
+            let cli = parse(line).unwrap_or_else(|error| panic!("{line}: {error}"));
+            assert!(cli.command.is_some() && cli.tui.is_none(), "{line}");
+        }
+    }
+
+    #[test]
+    fn options_that_would_be_ignored_or_contradict_each_other_are_refused() {
+        for (line, kind) in [
+            // `run` would not get these options.
+            ("--tools none run hello", ErrorKind::ArgumentConflict),
+            ("--yolo tui", ErrorKind::ArgumentConflict),
+            ("-c doctor", ErrorKind::ArgumentConflict),
+            ("-c -r", ErrorKind::ArgumentConflict),
+            (
+                "--mesh-listen 127.0.0.1:0 --mesh-control-plane hub:1",
+                ErrorKind::ArgumentConflict,
+            ),
+            (
+                "run --mesh-listen 127.0.0.1:0 hello",
+                ErrorKind::UnknownArgument,
+            ),
+            ("-c --session-id 3", ErrorKind::ArgumentConflict),
+            ("tui -r 3 --session-id 3", ErrorKind::ArgumentConflict),
+            ("run -c --session-id 3 hello", ErrorKind::ArgumentConflict),
+            ("-r 0", ErrorKind::ValueValidation),
+            ("-r run", ErrorKind::ValueValidation),
+            ("--session-id 0", ErrorKind::ValueValidation),
+            ("run --session-id 0 hello", ErrorKind::ValueValidation),
+            ("frobnicate", ErrorKind::InvalidSubcommand),
+            ("run --theme dark hello", ErrorKind::UnknownArgument),
+        ] {
+            let error = parse(line).expect_err(line);
+            assert_eq!(error.kind(), kind, "{line}: {error}");
+        }
+    }
 }

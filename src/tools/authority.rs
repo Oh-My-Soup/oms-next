@@ -79,6 +79,8 @@ pub(crate) fn build_authority_layers(
                             flags.fs_read = true;
                         }
                     }
+                    // Messages need no rights, and subagents get theirs from this agent.
+                    Some("mesh") => {}
                     Some("edit") => {
                         only_files = false;
                         if expose_workspace_root {

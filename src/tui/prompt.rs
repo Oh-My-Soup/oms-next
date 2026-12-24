@@ -7,15 +7,13 @@ use std::{
 };
 
 use oms_contracts::{EngineEvent, RunId, SessionId, TurnId};
-use oms_frontend_tui::{InteractiveRuntimeUpdate, NoticeLevel};
+use oms_frontend_tui::InteractiveRuntimeUpdate;
 use oms_runtime::{ActiveRunHandle, RuntimeError};
 use oms_sdk::CancelSignal;
 use tokio::sync::watch;
 
 use super::{
-    TuiWorkerState,
-    live_stack::wait_for_forwarder_terminal,
-    notices::{collapse_single_line, send_notice},
+    TuiWorkerState, commands::NO_RUNTIME, live_stack::wait_for_forwarder_terminal, ui::single_line,
     wait_for_shutdown,
 };
 use crate::runtime_stack::scrub_with_redactor;
@@ -39,37 +37,28 @@ async fn wait_for_turn_cancel(
     pending::<()>().await;
 }
 
-/// Returns `true` if shutdown was signaled while processing the prompt.
-#[expect(
-    clippy::let_underscore_must_use,
-    reason = "a closed UI or cancel receiver means the session is shutting down"
-)]
+/// Run one prompt. Returns whether the program is ending.
 pub(super) async fn handle_user_prompt(
     state: &mut TuiWorkerState,
     prompt: String,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> bool {
     let Some(live) = state.active.as_mut() else {
-        let code = if state.offline {
-            "OFFLINE"
-        } else {
-            "NO_PROVIDER"
-        };
-        let msg = state.offline_reason.clone().unwrap_or_else(|| {
-            "No live provider active. Run `/provider` to inspect/switch providers or `oms-next init`."
-                .to_owned()
-        });
+        let reason = state
+            .offline_reason
+            .clone()
+            .unwrap_or_else(|| NO_RUNTIME.to_owned());
         if state.offline {
-            send_notice(&state.update_tx, NoticeLevel::Warning, code, &msg).await;
+            state.ui.warning("OFFLINE", reason).await;
         } else {
-            let _ = state
-                .update_tx
+            state
+                .ui
                 .send(InteractiveRuntimeUpdate::Engine(EngineEvent::TurnFailed {
                     session_id: SessionId::initial(),
                     run_id: RunId::initial(),
                     turn_id: TurnId::initial(),
-                    code: code.to_owned(),
-                    message: collapse_single_line(&msg),
+                    code: "NO_PROVIDER".to_owned(),
+                    message: single_line(&reason),
                 }))
                 .await;
         }
@@ -94,14 +83,11 @@ pub(super) async fn handle_user_prompt(
             () = wait_for_shutdown(&mut cancel_shutdown_rx) => {}
             () = wait_for_turn_cancel(&mut turn_cancel_rx, &active_run) => {}
         }
-        let _ = cancel_tx.send(true);
+        // The turn may have ended in the meantime.
+        cancel_tx.send_replace(true);
     });
 
-    let turn_res = live
-        .stack
-        .coordinator
-        .run_turn_cancellable(&prompt, cancel_signal)
-        .await;
+    let turn_res = live.stack.run_turn(&prompt, cancel_signal).await;
     cancel_watcher.abort();
 
     match turn_res {
@@ -119,16 +105,16 @@ pub(super) async fn handle_user_prompt(
 
             if needs_reconcile {
                 if was_lagged && saw_text_len > 0 {
-                    send_notice(
-                        &state.update_tx,
-                        NoticeLevel::Warning,
-                        "STREAM_LAGGED",
-                        "Event stream lagged during turn; reconciled complete final response.",
-                    )
-                    .await;
+                    state
+                        .ui
+                        .warning(
+                            "STREAM_LAGGED",
+                            "The interface was too slow for the stream. This is the complete answer:",
+                        )
+                        .await;
                 }
-                let _ = state
-                    .update_tx
+                state
+                    .ui
                     .send(InteractiveRuntimeUpdate::Engine(
                         EngineEvent::AssistantTextDelta {
                             session_id: sid,
@@ -137,20 +123,10 @@ pub(super) async fn handle_user_prompt(
                         },
                     ))
                     .await;
-                let _ = state
-                    .update_tx
-                    .send(InteractiveRuntimeUpdate::Engine(
-                        EngineEvent::TurnCompleted {
-                            session_id: sid,
-                            run_id: summary.run_id,
-                            turn_id: summary.turn_id,
-                            finish_reason: summary.finish_reason,
-                        },
-                    ))
-                    .await;
-            } else if !saw_terminal {
-                let _ = state
-                    .update_tx
+            }
+            if needs_reconcile || !saw_terminal {
+                state
+                    .ui
                     .send(InteractiveRuntimeUpdate::Engine(
                         EngineEvent::TurnCompleted {
                             session_id: sid,
@@ -162,7 +138,7 @@ pub(super) async fn handle_user_prompt(
                     .await;
             }
 
-            let elapsed = started.elapsed().as_secs_f64().max(0.001);
+            let elapsed = started.elapsed();
             let est_from_chars = metrics
                 .streamed_chars
                 .load(Ordering::Relaxed)
@@ -173,17 +149,23 @@ pub(super) async fn handle_user_prompt(
                 clippy::cast_precision_loss,
                 reason = "approximate token rate for display"
             )]
-            let tps = (out_tokens > 0).then(|| (out_tokens as f64) / elapsed);
-            let _ = state
-                .update_tx
+            let tokens_per_second =
+                (out_tokens > 0).then(|| (out_tokens as f64) / elapsed.as_secs_f64().max(0.001));
+            state.usage.add_turn(&summary, elapsed, tokens_per_second);
+            state
+                .ui
                 .send(InteractiveRuntimeUpdate::Telemetry {
-                    tok_per_sec: tps,
+                    tok_per_sec: tokens_per_second,
                     context_used_tokens: (summary.context_tokens > 0)
                         .then_some(summary.context_tokens),
                 })
                 .await;
         }
         Err(err) => {
+            state.usage.add_failed_turn(started.elapsed());
+            if matches!(err, RuntimeError::Cancelled) {
+                state.own_turns.stop();
+            }
             // `oms-runtime` unconditionally emits `EngineEvent::TurnFailed` on error.
             // Wait briefly for the forwarder to deliver it; only synthesize a fallback
             // `TurnFailed` if broadcast lag prevented delivery so `Working…` always clears.
@@ -196,8 +178,8 @@ pub(super) async fn handle_user_prompt(
                 } else {
                     "TURN_ERROR"
                 };
-                let _ = state
-                    .update_tx
+                state
+                    .ui
                     .send(InteractiveRuntimeUpdate::Engine(EngineEvent::TurnFailed {
                         session_id: sid,
                         run_id: RunId::initial(),

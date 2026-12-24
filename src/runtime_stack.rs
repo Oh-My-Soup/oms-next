@@ -4,24 +4,24 @@
 //! # Security Invariants
 //! - `#![forbid(unsafe_code)]`
 //! - Every optional subsystem (`memory-mnemopi`, `observer-observational`, `middleware-core`,
-//!   `tool-board`) is strictly `#[cfg(feature = "...")]`-gated with zero dead code or unused
-//!   imports across lean and full feature combinations.
+//!   `mesh`, `tool-board`) is strictly `#[cfg(feature = "...")]`-gated with zero dead code or
+//!   unused imports across lean and full feature combinations.
 //! - Workspace confinement (`resolve_workspace_policy` + `HostGrantStore::assert_outside_project`),
 //!   live epoch fencing, brokered credentials, and streaming secret redaction are always enforced.
 
 #![forbid(unsafe_code)]
 
 mod approval_rules;
+mod launch_options;
 mod memory;
 #[cfg(feature = "middleware-core")]
 mod mode_gate;
 mod observer;
+mod role;
+#[cfg(feature = "mesh")]
+mod swarm_connection;
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use oms_contracts::{
     AuthorizationDomain, BranchId, EngineEvent, LeaseEpoch, PolicyEpoch, ResourceHandleId,
@@ -30,10 +30,10 @@ use oms_contracts::{
 use oms_platform_user::private::create_dir_all;
 use oms_runtime::{
     AutoApproveTrustedChannel, ContributionBlobLoader, RuntimeError, SessionCoordinator,
-    SessionCoordinatorBuilder, SessionCoordinatorConfig, ToolHost,
+    SessionCoordinatorBuilder, SessionCoordinatorConfig, ToolHost, TurnSummary,
     readonly_workspace_authority_layers,
 };
-use oms_sdk::{SessionStore, TrustedApprovalChannel};
+use oms_sdk::{CancelSignal, SessionStore, TrustedApprovalChannel};
 use oms_security_runtime::{
     BrokeredRoot, ConfinedFsCapBroker, DEFAULT_MAX_WRITE_BYTES, LiveEpochFence, LiveEpochs,
     StreamingLiteralRedactor,
@@ -42,21 +42,25 @@ use oms_storage_sqlite::SqliteSessionStore;
 use oms_store::{HostGrantStore, StoreManager};
 use tokio::sync::broadcast;
 
+pub use self::launch_options::RuntimeLaunchOptions;
 #[cfg(feature = "middleware-core")]
 use self::mode_gate::connect_mode_gate;
-pub(crate) use self::observer::{
-    ObserverLossReport, is_wss_url, last_observer_losses, resolve_observer_ws_url,
-};
+#[cfg(feature = "mesh")]
+pub(crate) use self::{approval_rules::is_denied_tool, swarm_connection::SubagentSession};
 use self::{
     approval_rules::{approval_policy, unknown_denied_tools},
     memory::{CompositeContributionBlobLoader, connect_memory},
     observer::{ObserverConnection, connect_observer},
 };
+pub(crate) use self::{
+    observer::{ObserverLossReport, is_wss_url, last_observer_losses, resolve_observer_ws_url},
+    role::{Client, MeshKeeper, StackRole},
+};
+#[cfg(feature = "mesh")]
+use crate::mesh_host::{Agent, MainMember};
 use crate::{
-    config::{
-        self, ExecutionModeChoice, MemoryBackendChoice, ObserverChoice, OmsNextConfig, OmsResult,
-        ToolPackPreset,
-    },
+    config::{self, ExecutionModeChoice, OmsNextConfig, OmsResult},
+    mesh_options::MeshSettings,
     providers::{self, ResolvedProviderSpec, ThinkingDeltaHook},
     tool_processes::ToolProcesses,
     tools,
@@ -117,7 +121,7 @@ pub(crate) struct ShutdownReport {
 
 impl ShutdownReport {
     /// Texts for the user, empty if there is nothing to tell.
-    #[cfg(any(feature = "frontend-acp", feature = "frontend-tui"))]
+    #[cfg(any(feature = "frontend-acp", feature = "frontend-tui", feature = "mesh"))]
     pub(crate) fn notices(&self) -> Vec<String> {
         self.errors
             .iter()
@@ -129,34 +133,6 @@ impl ShutdownReport {
             )
             .collect()
     }
-}
-
-/// Options controlling how a durable session is started or resumed.
-#[derive(Debug, Clone)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "public options struct; each bool is an independent launch flag that callers set by name"
-)]
-pub struct RuntimeLaunchOptions {
-    pub workspace: PathBuf,
-    pub data_dir: PathBuf,
-    pub explicit_data_dir: bool,
-    pub session_id: Option<u64>,
-    pub branch_id: Option<u64>,
-    pub require_existing_session: bool,
-    pub provider_override: Option<String>,
-    pub model_override: Option<String>,
-    pub endpoint_override: Option<String>,
-    pub thinking_effort_override: Option<String>,
-    pub tools_override: Option<ToolPackPreset>,
-    pub memory_override: Option<MemoryBackendChoice>,
-    pub observer_override: Option<ObserverChoice>,
-    pub mode_override: Option<ExecutionModeChoice>,
-    pub goal_override: Option<String>,
-    pub auto_approve: bool,
-    pub yolo: bool,
-    pub explicit_store_modules: Vec<String>,
-    pub oms_agent_dir: Option<PathBuf>,
 }
 
 /// Live wired runtime stack ready for CLI, TUI, or ACP turn execution.
@@ -187,6 +163,9 @@ pub(crate) struct ActiveRuntimeStack {
     pub session_id: SessionId,
     pub branch_id: BranchId,
     pub data_dir: PathBuf,
+    /// The place of the main agent in its swarm.
+    #[cfg(feature = "mesh")]
+    pub swarm: Option<MainMember>,
 }
 
 impl ActiveRuntimeStack {
@@ -197,9 +176,23 @@ impl ActiveRuntimeStack {
             .losses(self.session_id, self.coordinator.observer_losses())
     }
 
-    /// Record late answers of tools, deliver finished exchanges to the memory backend, then
-    /// gracefully shut down the trajectory observer worker, every confined RPC tool handle
-    /// registered in the coordinator, and all supervised processes in `tool_host`.
+    /// Run one turn. If the agent has a swarm, the turn also brings what others have written to it.
+    pub(crate) async fn run_turn(
+        &mut self,
+        prompt: &str,
+        cancel: CancelSignal,
+    ) -> Result<TurnSummary, RuntimeError> {
+        #[cfg(feature = "mesh")]
+        if let Some(member) = &mut self.swarm {
+            let turn = member.run_turn(&mut self.coordinator, &self.redactor, prompt, cancel);
+            return Box::pin(turn).await;
+        }
+        self.coordinator.run_turn_cancellable(prompt, cancel).await
+    }
+
+    /// End the subagents, record late answers of tools, deliver finished exchanges to the memory
+    /// backend, then gracefully shut down the trajectory observer worker, every confined RPC tool
+    /// handle registered in the coordinator, and all supervised processes in `tool_host`.
     ///
     /// What the observer lost is also saved for `oms-next doctor`.
     ///
@@ -215,8 +208,20 @@ impl ActiveRuntimeStack {
     /// Like [`Self::shutdown_gracefully`], but fills `report` step by step, so that a caller who
     /// stops waiting still has what was found until then.
     pub(crate) async fn shut_down(&mut self, report: &mut ShutdownReport) {
+        #[cfg(feature = "mesh")]
+        let subagents_end = async {
+            if let Some(member) = self.swarm.take() {
+                member.close(LATE_ANSWER_LIMIT).await;
+            }
+        };
+        #[cfg(not(feature = "mesh"))]
+        let subagents_end = std::future::ready(());
         // A stopped tool cannot answer any more.
-        if let Err(err) = Box::pin(self.coordinator.finish_late_evidence(LATE_ANSWER_LIMIT)).await {
+        let (recorded, ()) = tokio::join!(
+            Box::pin(self.coordinator.finish_late_evidence(LATE_ANSWER_LIMIT)),
+            subagents_end
+        );
+        if let Err(err) = recorded {
             report
                 .errors
                 .push(format!("late tool answers were not recorded: {err}"));
@@ -284,6 +289,11 @@ pub(crate) fn allocate_next_session_id(store: &SqliteSessionStore) -> OmsResult<
 /// Scrub `text` through `redactor`, replacing any registered secret literals with `[REDACTED]`.
 pub(crate) fn scrub_with_redactor(redactor: &StreamingLiteralRedactor, text: &str) -> String {
     String::from_utf8_lossy(&redactor.redact_bytes(text.as_bytes())).into_owned()
+}
+
+/// The name under which file tools know the workspace.
+pub(crate) fn workspace_handle() -> OmsResult<ResourceHandleId> {
+    ResourceHandleId::new("workspace").map_err(|error| format!("invalid workspace handle: {error}"))
 }
 
 /// The durable stores of a data directory and the epochs they start with.
@@ -442,6 +452,7 @@ pub(crate) async fn build_runtime_stack(
     approval_channel: Arc<dyn TrustedApprovalChannel>,
     event_tx: Option<broadcast::Sender<EngineEvent>>,
     thinking_hook: Option<ThinkingDeltaHook>,
+    role: StackRole<'_>,
 ) -> Result<ActiveRuntimeStack, StackError> {
     let mut attempt = 1;
     loop {
@@ -451,6 +462,7 @@ pub(crate) async fn build_runtime_stack(
             Arc::clone(&approval_channel),
             event_tx.clone(),
             thinking_hook.clone(),
+            role,
         ))
         .await;
         match built {
@@ -465,12 +477,17 @@ pub(crate) async fn build_runtime_stack(
     }
 }
 
+#[cfg_attr(
+    not(feature = "mesh"),
+    expect(unused_variables, reason = "only a swarm depends on the role")
+)]
 async fn try_build_runtime_stack(
     cfg: &OmsNextConfig,
     opts: &RuntimeLaunchOptions,
     approval_channel: Arc<dyn TrustedApprovalChannel>,
     event_tx: Option<broadcast::Sender<EngineEvent>>,
     thinking_hook: Option<ThinkingDeltaHook>,
+    role: StackRole<'_>,
 ) -> Result<ActiveRuntimeStack, StackError> {
     if matches!(opts.session_id, Some(0)) {
         return Err("--session-id must be >= 1".to_owned().into());
@@ -515,8 +532,7 @@ async fn try_build_runtime_stack(
         .tools_override
         .clone()
         .unwrap_or_else(|| cfg.tool_pack());
-    let ws_handle = ResourceHandleId::new("workspace")
-        .map_err(|error| format!("invalid workspace handle: {error}"))?;
+    let ws_handle = workspace_handle()?;
     let authority_layers = match mode {
         ExecutionModeChoice::Plan | ExecutionModeChoice::Explore => {
             readonly_workspace_authority_layers(&ws_handle)
@@ -525,6 +541,8 @@ async fn try_build_runtime_stack(
             tools::build_authority_layers(&ws_handle, &preset, expose_workspace_root)
         }
     };
+    #[cfg(feature = "mesh")]
+    let authority_layers = role.authority(authority_layers, &preset);
     let allow_broker_write = expose_workspace_root
         && mode == ExecutionModeChoice::Normal
         && authority_layers.effective().flags.fs_write;
@@ -548,10 +566,7 @@ async fn try_build_runtime_stack(
     let (session_id, branch_id, should_recover) = choose_session(&session_store, opts).await?;
 
     // 5. Resolve & construct active Slot 1 provider behind scoped credential broker.
-    let effective_agent_dir = opts
-        .oms_agent_dir
-        .as_deref()
-        .or_else(|| cfg.oms_agent_dir.as_deref().map(Path::new));
+    let effective_agent_dir = opts.agent_dir(cfg);
 
     let provider_spec = providers::resolve_active_provider_spec_with_effort(
         cfg,
@@ -562,12 +577,33 @@ async fn try_build_runtime_stack(
         effective_agent_dir,
     )?;
 
+    // 6. Find the swarm of the session. The instructions name the code of its messages.
+    let mut mesh_notices = Vec::new();
+    let mesh_settings = MeshSettings::new(cfg, &opts.mesh);
+    #[cfg(feature = "mesh")]
+    let connection = role
+        .connect(
+            session_id,
+            mesh_settings,
+            &opts.data_dir,
+            &preset,
+            opts.approves_unseen(cfg),
+            &mut mesh_notices,
+        )
+        .await;
+    #[cfg(not(feature = "mesh"))]
+    if mesh_settings.uses_network() {
+        mesh_notices.push(crate::modules::format_enable_hint("mesh", None));
+    }
+
     let system_instructions = render_system_instructions(
         mode,
         opts.goal_override.as_deref(),
         &ws_handle,
         expose_workspace_root,
     );
+    #[cfg(feature = "mesh")]
+    let system_instructions = connection.instructions(system_instructions);
 
     let built_provider = providers::build_provider(
         &provider_spec,
@@ -579,7 +615,23 @@ async fn try_build_runtime_stack(
         effective_agent_dir,
     )?;
 
-    // 6. Assemble Slot 3 static + dynamic store tools.
+    // 7. Assemble Slot 3 static + dynamic store tools.
+    #[cfg(feature = "mesh")]
+    connection.protect_secrets(&built_provider.redactor)?;
+    #[cfg(all(feature = "mesh", feature = "tool-board"))]
+    let board_identity =
+        role.board_identity(&opts.data_dir, &opts.workspace, session_id, &preset)?;
+    #[cfg(feature = "mesh")]
+    let adapt = |tool| {
+        connection.adapt(
+            tool,
+            #[cfg(feature = "tool-board")]
+            board_identity.as_ref(),
+        )
+    };
+    #[cfg(not(feature = "mesh"))]
+    let adapt = std::convert::identity;
+
     let auth_domain = AuthorizationDomain::new(format!(
         "oms-next:session:{}:branch:{}",
         session_id.as_u64(),
@@ -599,15 +651,19 @@ async fn try_build_runtime_stack(
         &auth_domain,
         Arc::clone(&fs_broker),
         &opts.explicit_store_modules,
+        #[cfg(feature = "mesh")]
+        &connection.tools(),
         cfg,
-        opts.auto_approve || opts.yolo,
+        opts.approves_unseen(cfg),
+        &adapt,
     )
     .await?;
+    assembled.skipped_notices.extend(mesh_notices);
     assembled
         .skipped_notices
         .extend(unknown_denied_tools(cfg, &assembled.active_tool_ids));
 
-    // 7. Build SessionCoordinatorConfig with approval policy.
+    // 8. Build SessionCoordinatorConfig with approval policy.
     let engine_id = session_store
         .allocate_engine_id()
         .map_err(|error| format!("failed allocating an engine ID: {error}"))?;
@@ -621,7 +677,13 @@ async fn try_build_runtime_stack(
     coord_cfg.authorization_domain = auth_domain;
     coord_cfg.system_instructions = system_instructions;
     coord_cfg.native_correlation_policy = built_provider.spec.kind.native_correlation_policy();
-    coord_cfg.approval_policy = approval_policy(cfg, &opts.workspace, opts.yolo);
+    coord_cfg.approval_policy = approval_policy(cfg, &opts.workspace, opts.approval_mode(cfg));
+    #[cfg(feature = "mesh")]
+    if let Some(steps) = connection.max_turn_steps() {
+        coord_cfg.max_turn_steps = steps;
+    }
+    #[cfg(feature = "mesh")]
+    let main_approvals = Arc::clone(&approval_channel);
 
     let effective_approval: Arc<dyn TrustedApprovalChannel> = if opts.auto_approve {
         Arc::new(AutoApproveTrustedChannel)
@@ -646,7 +708,7 @@ async fn try_build_runtime_stack(
         builder = builder.with_event_sender(tx);
     }
 
-    // 8. Wire Slot 2 Memory backend (`mnemopi`, `local`, or `off`) + composite blob loader.
+    // 9. Wire Slot 2 Memory backend (`mnemopi`, `local`, or `off`) + composite blob loader.
     let memory = connect_memory(
         builder,
         opts.memory_override.unwrap_or(cfg.memory),
@@ -661,7 +723,7 @@ async fn try_build_runtime_stack(
         });
     let builder = memory.builder.with_contribution_loader(composite_loader);
 
-    // 9. Wire Slot 2 Companion Trajectory Observer (`observational` or `off`).
+    // 10. Wire Slot 2 Companion Trajectory Observer (`observational` or `off`).
     let observer = connect_observer(
         builder,
         opts.observer_override.unwrap_or(cfg.observer),
@@ -671,7 +733,7 @@ async fn try_build_runtime_stack(
     assembled.skipped_notices.extend(observer.notice);
     let builder = observer.builder;
 
-    // 10. Wire Slot 5 ModeGateMiddleware when `middleware-core` is compiled.
+    // 11. Wire Slot 5 ModeGateMiddleware when `middleware-core` is compiled.
     #[cfg(feature = "middleware-core")]
     let builder = connect_mode_gate(builder, mode, &active_descriptors)?;
     #[cfg(not(feature = "middleware-core"))]
@@ -683,7 +745,7 @@ async fn try_build_runtime_stack(
         ));
     }
 
-    // 11. Create or recover durable SessionCoordinator.
+    // 12. Create or recover durable SessionCoordinator.
     let started = start_session(
         builder,
         session_id,
@@ -707,6 +769,25 @@ async fn try_build_runtime_stack(
         }
     };
 
+    #[cfg(feature = "mesh")]
+    let known_notices = assembled.skipped_notices.clone();
+    #[cfg(feature = "mesh")]
+    let swarm = connection.join(
+        || Agent {
+            cfg: cfg.clone(),
+            opts: opts.clone(),
+            provider: built_provider.spec.provider_name(),
+            authority: authority_layers,
+            approvals: main_approvals,
+            #[cfg(feature = "tool-board")]
+            main_session: session_id.as_u64(),
+            depth: 0,
+            guest_of: None,
+            known_notices,
+        },
+        &mut assembled.skipped_notices,
+    );
+
     Ok(ActiveRuntimeStack {
         coordinator,
         tool_host: assembled.host,
@@ -722,6 +803,8 @@ async fn try_build_runtime_stack(
         session_id,
         branch_id,
         data_dir: opts.data_dir.clone(),
+        #[cfg(feature = "mesh")]
+        swarm,
     })
 }
 
@@ -735,6 +818,19 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::{
+        config::{MemoryBackendChoice, ObserverChoice, ToolPackPreset},
+        mesh_options::MeshOptions,
+    };
+
+    async fn build(cfg: &OmsNextConfig, opts: &RuntimeLaunchOptions) -> ActiveRuntimeStack {
+        let keeper = MeshKeeper::default();
+        let role = StackRole::Main(&keeper, Client::SingleTurn);
+        let approvals = Arc::new(AutoApproveTrustedChannel);
+        build_runtime_stack(cfg, opts, approvals, None, None, role)
+            .await
+            .unwrap()
+    }
 
     fn observed_session(
         name: &str,
@@ -764,9 +860,10 @@ mod tests {
             mode_override: None,
             goal_override: None,
             auto_approve: false,
-            yolo: false,
+            approval_mode_override: None,
             explicit_store_modules: Vec::new(),
             oms_agent_dir: None,
+            mesh: MeshOptions::default(),
         };
         (dir, cfg, opts)
     }
@@ -774,10 +871,7 @@ mod tests {
     #[tokio::test]
     async fn observer_losses_are_reported_if_another_step_fails() {
         let (dir, cfg, opts) = observed_session("shutdown", "ws://127.0.0.1:1");
-        let mut stack =
-            build_runtime_stack(&cfg, &opts, Arc::new(AutoApproveTrustedChannel), None, None)
-                .await
-                .unwrap();
+        let mut stack = build(&cfg, &opts).await;
         stack.coordinator.run_turn("hello").await.unwrap_err();
         // The report cannot be saved below a file.
         let file = dir.join("file");
@@ -802,10 +896,7 @@ mod tests {
         };
 
         let (dir, cfg, opts) = observed_session("partial", "ws://127.0.0.1:1");
-        let mut stack =
-            build_runtime_stack(&cfg, &opts, Arc::new(AutoApproveTrustedChannel), None, None)
-                .await
-                .unwrap();
+        let mut stack = build(&cfg, &opts).await;
         stack.coordinator.run_turn("hello").await.unwrap_err();
 
         // The report is saved right after the flush. Stop waiting as soon as the file exists, which
@@ -833,10 +924,7 @@ mod tests {
     #[tokio::test]
     async fn wss_observer_address_leaves_the_observer_off_with_a_notice() {
         let (dir, cfg, opts) = observed_session("wss", "wss://127.0.0.1:1");
-        let mut stack =
-            build_runtime_stack(&cfg, &opts, Arc::new(AutoApproveTrustedChannel), None, None)
-                .await
-                .unwrap();
+        let mut stack = build(&cfg, &opts).await;
 
         assert_eq!(stack.observer_label, "off (wss:// not supported)");
         assert!(stack.observer_losses().is_none());

@@ -16,11 +16,12 @@
 use std::{
     fs,
     io::ErrorKind,
-    path::{Path, PathBuf},
+    path::{self, Path, PathBuf},
 };
 
 pub use oms_admin::{git_status::detect_git_status, private_file::write_private_file};
 use oms_contracts::ExecutionContextScope;
+use oms_kernel::ApprovalMode;
 use oms_platform_user::{canonicalize, config_home, home_dir};
 use oms_store::project_context_scope;
 use serde::{Deserialize, Serialize};
@@ -129,6 +130,49 @@ impl ExecutionModeChoice {
     }
 }
 
+/// When the agent asks before it uses a tool.
+///
+/// In every mode `denied_tools` are refused, and a call on one of the `restricted_paths` asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ApprovalModeChoice {
+    /// Before a call that writes, runs a program or uses the network.
+    #[default]
+    Default,
+    /// Before every call.
+    PromptAll,
+    /// Never.
+    Yolo,
+}
+
+impl ApprovalModeChoice {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "default" => Some(Self::Default),
+            "prompt-all" | "prompt_all" => Some(Self::PromptAll),
+            "yolo" => Some(Self::Yolo),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::PromptAll => "prompt-all",
+            Self::Yolo => "yolo",
+        }
+    }
+
+    /// The mode in the approval policy of the runtime.
+    pub(crate) const fn policy_mode(self) -> ApprovalMode {
+        match self {
+            Self::Default => ApprovalMode::Default,
+            Self::PromptAll => ApprovalMode::PromptAll,
+            Self::Yolo => ApprovalMode::Yolo,
+        }
+    }
+}
+
 /// Whether the commands of the `shell` tool run in a sandbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -142,6 +186,14 @@ pub enum ShellSandboxChoice {
 }
 
 impl ShellSandboxChoice {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "workspace" => Some(Self::Workspace),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Workspace => "workspace",
@@ -160,7 +212,7 @@ pub enum ToolPackPreset {
     Standard,
     /// Read-only files + Beads/Board (zero shell execution).
     Safe,
-    /// All compiled tool modules enabled (`files`, `shell`, `board`, `lsp`, `dap`, `re-disasm`, `ssh`, `browser`, `desktop`).
+    /// All compiled tool modules enabled (`files`, `shell`, `board`, `lsp`, `dap`, `re-disasm`, `ssh`, `browser`, `desktop`, `mesh`).
     Full,
     /// Zero built-in tools (chat-only or store-loaded `--module` tools only).
     None,
@@ -188,6 +240,17 @@ impl ToolPackPreset {
                     Self::Custom(items)
                 }
             }
+        }
+    }
+
+    /// The text that [`Self::parse`] reads as this pack.
+    pub fn to_config_text(&self) -> String {
+        match self {
+            Self::Standard => "standard".to_owned(),
+            Self::Safe => "safe".to_owned(),
+            Self::Full => "full".to_owned(),
+            Self::None => "none".to_owned(),
+            Self::Custom(items) => items.join(","),
         }
     }
 }
@@ -229,6 +292,10 @@ pub struct OmsNextConfig {
     /// Initial execution mode (`normal`, `plan`, `explore`).
     #[serde(default)]
     pub mode: ExecutionModeChoice,
+    /// When the agent asks before it uses a tool (`default`, `prompt-all`, `yolo`). `--yolo` wins
+    /// over it for one run. `--auto-approve` has no key, so that a file cannot turn it on.
+    #[serde(default)]
+    pub approval_mode: ApprovalModeChoice,
     /// Names of tools that are refused in every mode, also with `--yolo` and `--auto-approve`.
     #[serde(default)]
     pub denied_tools: Vec<String>,
@@ -254,6 +321,17 @@ pub struct OmsNextConfig {
     /// Whether browser pages may load scripts, images and other files from any public address.
     #[serde(default)]
     pub browser_public_subresources: bool,
+    /// Address (`host:port`) where nodes on other machines can join the swarm of the terminal UI.
+    /// Without it no port is open.
+    #[serde(default)]
+    pub mesh_listen: Option<String>,
+    /// Address of the control plane of a mesh that the terminal UI joins. It wins over
+    /// `mesh_listen`. The invitation comes from `OMS_MESH_INVITE` and never belongs in this file.
+    #[serde(default)]
+    pub mesh_control_plane: Option<String>,
+    /// Name of this node in the mesh.
+    #[serde(default)]
+    pub mesh_node_name: Option<String>,
     /// Built-in TUI theme (`dark`, `light`, `alabaster`, `amethyst`).
     #[serde(default = "default_theme")]
     pub theme: String,
@@ -324,6 +402,7 @@ impl Default for OmsNextConfig {
             observer_ws_url: None,
             tools: default_tool_pack_str(),
             mode: ExecutionModeChoice::Normal,
+            approval_mode: ApprovalModeChoice::default(),
             denied_tools: Vec::new(),
             restricted_paths: Vec::new(),
             shell_sandbox: ShellSandboxChoice::default(),
@@ -331,6 +410,9 @@ impl Default for OmsNextConfig {
             ssh_hosts: Vec::new(),
             browser_origins: Vec::new(),
             browser_public_subresources: false,
+            mesh_listen: None,
+            mesh_control_plane: None,
+            mesh_node_name: None,
             theme: default_theme(),
             composer_shape: default_shape(),
             oms_agent_dir: None,
@@ -395,6 +477,29 @@ impl OmsNextConfig {
         ToolPackPreset::parse(&self.tools)
     }
 
+    /// Go back to the default approval mode if `yolo` comes from a file that the agent can write.
+    /// Otherwise one approved command could turn off all later questions. Returns what to tell the
+    /// user.
+    ///
+    /// `path` is the file that this config was loaded from, or `None` for the default path.
+    pub fn ignore_project_yolo(
+        &mut self,
+        path: Option<&Path>,
+        workspace: &Path,
+    ) -> Option<&'static str> {
+        if self.approval_mode != ApprovalModeChoice::Yolo {
+            return None;
+        }
+        let path = path.map_or_else(default_config_path, |path| Some(path.to_path_buf()))?;
+        if !is_in_workspace(&path, workspace) {
+            return None;
+        }
+        self.approval_mode = ApprovalModeChoice::default();
+        Some(
+            "`approval_mode = \"yolo\"` in the config is ignored, because the file is in the workspace, where the agent can change it. Move the file to another place, or use `--yolo` for one run.",
+        )
+    }
+
     /// Tells the user why every shell command is refused, if this system has no sandbox for them.
     pub fn missing_shell_sandbox_notice(&self) -> Option<&'static str> {
         (!SHELL_SANDBOX_AVAILABLE && self.shell_sandbox == ShellSandboxChoice::Workspace).then_some(
@@ -414,6 +519,22 @@ fn resolve_config_dir(path: &Path) -> PathBuf {
         }
     }
     path.to_path_buf()
+}
+
+/// Whether tools that work in `workspace` can write the file at `path`, or put another one there.
+fn is_in_workspace(path: &Path, workspace: &Path) -> bool {
+    let real = |path: &Path| canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let workspace = real(workspace);
+    // Tools never get the home directory, see `resolve_workspace_policy`.
+    if home_dir().is_some_and(|home| real(&home) == workspace) {
+        return false;
+    }
+    let path = path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    // The file can be a link that leads out of the workspace, or into it.
+    real(&path).starts_with(&workspace)
+        || path
+            .parent()
+            .is_some_and(|dir| real(dir).starts_with(&workspace))
 }
 
 /// Default config file path (`$XDG_CONFIG_HOME/oms-next/config.toml` or
@@ -551,6 +672,7 @@ mod tests {
         assert_eq!(config.restricted_paths, ["secrets"]);
         assert_eq!(config.shell_sandbox, ShellSandboxChoice::Off);
         assert_eq!(config.missing_shell_sandbox_notice(), None);
+        assert_eq!(config.approval_mode, ApprovalModeChoice::Default);
 
         config.save_to_path(&path).unwrap();
         assert_eq!(OmsNextConfig::load_from_path(&path).unwrap(), config);
@@ -563,8 +685,76 @@ mod tests {
             !SHELL_SANDBOX_AVAILABLE
         );
 
-        fs::write(&path, "shell_sandbox = \"none\"\n").unwrap();
-        assert!(OmsNextConfig::load_from_path(&path).is_err());
+        for unknown in ["shell_sandbox = \"none\"\n", "approval_mode = \"never\"\n"] {
+            fs::write(&path, unknown).unwrap();
+            assert!(OmsNextConfig::load_from_path(&path).is_err(), "{unknown}");
+        }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn yolo_from_a_file_in_the_workspace_is_ignored() {
+        let dir = temp_dir("project-yolo");
+        let workspace = dir.join("workspace");
+        fs::create_dir_all(workspace.join("dotfiles")).unwrap();
+        // What is left of the mode in the file, and whether the user is told.
+        let load = |path: &Path| {
+            let mut config = OmsNextConfig::load_from_path(path).unwrap();
+            let notice = config.ignore_project_yolo(Some(path), &workspace);
+            (config.approval_mode, notice.is_some())
+        };
+
+        let inside = workspace.join("dotfiles/config.toml");
+        let outside = dir.join("config.toml");
+        for path in [&inside, &outside] {
+            fs::write(path, "approval_mode = \"yolo\"\n").unwrap();
+        }
+        assert_eq!(load(&inside), (ApprovalModeChoice::Default, true));
+        assert_eq!(load(&outside), (ApprovalModeChoice::Yolo, false));
+
+        // Creating a symlink on Windows needs a privilege that a test runner can lack.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let linked_dir = dir.join("oms-next");
+            symlink(workspace.join("dotfiles"), &linked_dir).unwrap();
+            let linked_file = dir.join("linked.toml");
+            symlink(&inside, &linked_file).unwrap();
+            // The agent can replace this link.
+            let leads_out = workspace.join("out.toml");
+            symlink(&outside, &leads_out).unwrap();
+            for path in [linked_dir.join("config.toml"), linked_file, leads_out] {
+                let loaded = load(&path);
+                let expected = (ApprovalModeChoice::Default, true);
+                assert_eq!(loaded, expected, "{}", path.display());
+            }
+        }
+
+        fs::write(&inside, "approval_mode = \"prompt-all\"\n").unwrap();
+        assert_eq!(load(&inside), (ApprovalModeChoice::PromptAll, false));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn choices_are_saved_as_the_text_that_selects_them() {
+        for choice in [
+            ApprovalModeChoice::Default,
+            ApprovalModeChoice::PromptAll,
+            ApprovalModeChoice::Yolo,
+        ] {
+            assert_eq!(ApprovalModeChoice::parse(choice.as_str()), Some(choice));
+            let config = OmsNextConfig {
+                approval_mode: choice,
+                ..OmsNextConfig::default()
+            };
+            let text = toml::to_string(&config).unwrap();
+            let line = format!("approval_mode = \"{}\"\n", choice.as_str());
+            assert!(text.contains(&line), "{text}");
+            assert_eq!(toml::from_str::<OmsNextConfig>(&text), Ok(config));
+        }
+        for text in ["standard", "safe", "full", "none", "files,board"] {
+            assert_eq!(ToolPackPreset::parse(text).to_config_text(), text);
+        }
     }
 }

@@ -1,6 +1,6 @@
 //! Settings of the built-in tools that start programs or reach other machines.
 
-#[cfg(any(feature = "tool-dap", feature = "tool-lsp"))]
+#[cfg(any(feature = "frontend-tui", feature = "tool-dap", feature = "tool-lsp"))]
 mod program_lookup;
 
 #[cfg(any(feature = "tool-dap", feature = "tool-lsp", feature = "tool-ssh"))]
@@ -15,8 +15,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(any(feature = "tool-dap", feature = "tool-lsp"))]
-use self::program_lookup::find_configured_program;
+#[cfg(any(feature = "frontend-tui", feature = "tool-dap", feature = "tool-lsp"))]
+pub(crate) use self::program_lookup::find_configured_program;
 #[cfg(any(
     feature = "tool-browser",
     feature = "tool-dap",

@@ -21,7 +21,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc,
@@ -267,10 +267,16 @@ fn an_ollama_call_without_an_id_runs() {
     assert!(requests[1].contains(NOTE_TEXT), "{}", requests[1]);
 }
 
+/// The mode `yolo` in the config, and the option for one run.
+const YOLO: [(&str, &[&str]); 2] = [
+    ("approval_mode = \"yolo\"\n", &["--observer", "off"]),
+    ("", &["--observer", "off", "--yolo"]),
+];
+
 #[cfg(all(feature = "provider-openai", feature = "tool-files"))]
 #[test]
 fn rules_of_the_config_hold_with_yolo() {
-    for (config, may_read) in [
+    for (rules, may_read) in [
         ("", true),
         ("restricted_paths = [\"other\"]\n", true),
         ("denied_tools = [\"list_dir\"]\n", true),
@@ -278,16 +284,166 @@ fn rules_of_the_config_hold_with_yolo() {
         // `run` has nobody to ask, so a restricted path is refused.
         ("restricted_paths = [\"private\"]\n", false),
     ] {
-        let (url, server) = serve(EVENT_STREAM, openai_bodies());
-        let home = Home::new(config);
-        let output = home.run(
-            "openai",
-            &format!("{url}/v1/chat/completions"),
-            &["--observer", "off", "--yolo"],
-        );
-        assert_eq!(succeeded(&output)["final_text"], "done", "{config}");
-        let requests = server.join().unwrap();
-        assert_eq!(requests[1].contains(NOTE_TEXT), may_read, "{config}");
+        for (mode, options) in YOLO {
+            let config = format!("{mode}{rules}");
+            let (url, server) = serve(EVENT_STREAM, openai_bodies());
+            let home = Home::new(&config);
+            let output = home.run("openai", &format!("{url}/v1/chat/completions"), options);
+            assert_eq!(succeeded(&output)["final_text"], "done", "{config}");
+            let requests = server.join().unwrap();
+            assert_eq!(requests[1].contains(NOTE_TEXT), may_read, "{config}");
+        }
+    }
+}
+
+/// `run` has nobody to ask, so it refuses a call that needs an answer. The shell of the test has
+/// no sandbox, which not every computer has.
+#[cfg(all(
+    unix,
+    feature = "provider-openai",
+    feature = "tool-files",
+    feature = "tool-shell"
+))]
+#[test]
+fn the_config_and_the_options_choose_which_calls_of_a_run_are_refused() {
+    for (mode, option, may_read, may_write, has_note) in [
+        ("default", None, true, false, false),
+        ("default", Some("--yolo"), true, true, false),
+        ("prompt-all", None, false, false, false),
+        ("prompt-all", Some("--yolo"), true, true, false),
+        ("yolo", None, true, true, true),
+        ("yolo", Some("--auto-approve"), true, true, false),
+    ] {
+        let home = Home::new(&format!(
+            "approval_mode = \"{mode}\"\nshell_sandbox = \"off\"\n"
+        ));
+        let run = |tool: &str, arguments: &Value| {
+            let (url, server) = serve(EVENT_STREAM, openai_call_bodies(tool, arguments));
+            let mut options = vec!["--observer", "off"];
+            options.extend(option);
+            let output = home.run_with_tools(
+                "files,shell",
+                "openai",
+                &format!("{url}/v1/chat/completions"),
+                &options,
+            );
+            assert_eq!(
+                succeeded(&output)["final_text"],
+                "done",
+                "{mode} {option:?}"
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.contains("The config has `approval_mode = \"yolo\"`"),
+                has_note,
+                "{mode} {option:?}: {stderr}"
+            );
+            server.join().unwrap().remove(1)
+        };
+        let told = run("read_file", &read_note_arguments());
+        assert_eq!(told.contains(NOTE_TEXT), may_read, "{mode} {option:?}");
+        let told = run("shell", &json!({ "command": "echo x > written" }));
+        let was_written = home.0.join("workspace/written").exists();
+        assert_eq!(was_written, may_write, "{mode} {option:?}: {told}");
+    }
+}
+
+/// What the user is told if `yolo` in the config does not count.
+const YOLO_IS_IGNORED: &str = "`approval_mode = \"yolo\"` in the config is ignored";
+
+/// The agent can write files in the workspace, so a config there cannot turn the questions off.
+#[cfg(all(unix, feature = "provider-openai", feature = "tool-shell"))]
+#[test]
+fn yolo_from_a_config_in_the_workspace_is_ignored() {
+    let home = Home::new("");
+    let workspace = home.0.join("workspace");
+    let config = workspace.join("config.toml");
+    fs::write(
+        &config,
+        "approval_mode = \"yolo\"\nshell_sandbox = \"off\"\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_oms-next"));
+        let output = user_dirs::set_home(&mut command, &home.0)
+            .env("OPENAI_API_KEY", "sk-test-run-rules-0123456789")
+            .arg("--config")
+            .arg(&config)
+            .arg("--json")
+            .args(args)
+            .arg("--workspace")
+            .arg(&workspace)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(stderr.contains(YOLO_IS_IGNORED), "{args:?}: {stderr}");
+        assert!(!stderr.contains("run without a question"), "{stderr}");
+        succeeded(&output)
+    };
+
+    let report = run(&["doctor"]);
+    assert_eq!(report["tool_rules"]["approval_mode"], "default");
+
+    let call = json!({ "command": "echo x > written" });
+    let (url, server) = serve(EVENT_STREAM, openai_call_bodies("shell", &call));
+    let endpoint = format!("{url}/v1/chat/completions");
+    let mut args = vec!["run", "hello", "--provider", "openai"];
+    args.extend(["--model", "mock-model", "--endpoint", &endpoint]);
+    args.extend(["--tools", "shell", "--memory", "off", "--observer", "off"]);
+    assert_eq!(run(&args)["final_text"], "done");
+    let told = server.join().unwrap().remove(1);
+    assert!(!workspace.join("written").exists(), "{told}");
+}
+
+/// The client names the workspace of each session, so the same config can be in one of them only.
+#[cfg(all(feature = "provider-openai", feature = "frontend-acp"))]
+#[test]
+fn acp_ignores_yolo_only_in_the_workspace_that_has_the_config() {
+    let home = Home::new("");
+    let workspace = home.0.join("workspace");
+    let other = home.0.join("other");
+    fs::create_dir(&other).unwrap();
+    let config = workspace.join("config.toml");
+    fs::write(&config, "approval_mode = \"yolo\"\nobserver = \"off\"\n").unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_oms-next"));
+    let mut child = user_dirs::set_home(&mut command, &home.0)
+        .env("OPENAI_API_KEY", "sk-test-run-rules-0123456789")
+        .arg("--config")
+        .arg(&config)
+        .args(["acp", "--provider", "openai", "--model", "mock-model"])
+        .args(["--tools", "none", "--memory", "off", "--workspace"])
+        .arg(&workspace)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for (id, method, params) in [
+        (
+            1,
+            "initialize",
+            json!({ "protocolVersion": 1, "clientCapabilities": {} }),
+        ),
+        (2, "session/new", json!({})),
+        (3, "session/new", json!({ "cwd": other })),
+    ] {
+        let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        writeln!(stdin, "{request}").unwrap();
+    }
+    // The server answers everything before it ends.
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let opened = stdout
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|message| message["result"]["sessionId"].is_string());
+    assert_eq!(opened.count(), 2, "{stdout}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for notice in [YOLO_IS_IGNORED, "tools run without a question"] {
+        assert_eq!(stderr.matches(notice).count(), 1, "{notice}: {stderr}");
     }
 }
 
@@ -529,7 +685,8 @@ fn an_unconfined_server_or_adapter_does_not_start_if_nobody_is_asked() {
             "Skipped the debug adapter `mine`",
         ),
     ] {
-        for option in ["--auto-approve", "--yolo"] {
+        let auto_approve: (&str, &[&str]) = ("", &["--observer", "off", "--auto-approve"]);
+        for (mode, options) in YOLO.into_iter().chain([auto_approve]) {
             let home = Home::new("");
             let marker = home.0.join("workspace/started");
             let entry = format!(
@@ -539,7 +696,7 @@ fn an_unconfined_server_or_adapter_does_not_start_if_nobody_is_asked() {
             fs::write(
                 home.0.join("config.toml"),
                 format!(
-                    "[[language_servers]]\n{entry}[[debug_adapters]]\nname = \"mine\"\n{entry}"
+                    "{mode}[[language_servers]]\n{entry}[[debug_adapters]]\nname = \"mine\"\n{entry}"
                 ),
             )
             .unwrap();
@@ -549,11 +706,11 @@ fn an_unconfined_server_or_adapter_does_not_start_if_nobody_is_asked() {
                 tools,
                 "openai",
                 &format!("{url}/v1/chat/completions"),
-                &["--observer", "off", option],
+                options,
             );
             succeeded(&output);
             server.join().unwrap();
-            assert!(!marker.exists(), "{tool} {option}");
+            assert!(!marker.exists(), "{tool} {mode}{options:?}");
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(stderr.contains(notice), "{stderr}");
         }
@@ -576,36 +733,118 @@ fn ssh_reaches_only_listed_hosts_if_nobody_is_asked() {
     assert!(tried.contains("UnknownHostKey"), "{tried}");
 }
 
-/// Run the installer with a `cargo` that does nothing. Windows has `install.ps1` instead.
+#[cfg(unix)]
+const INSTALLER: &str = "install.sh";
+#[cfg(windows)]
+const INSTALLER: &str = "install.ps1";
+
+/// The installer in `folder` for the user of `home`, with a `cargo` that does nothing.
+#[cfg(unix)]
+fn installer(home: &Home, folder: &Path) -> Command {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let bin_dir = home.0.join("bin");
+    let cargo = bin_dir.join("cargo");
+    if !cargo.exists() {
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(&cargo, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut command = Command::new("bash");
+    command
+        .arg(folder.join(INSTALLER))
+        .env("HOME", &home.0)
+        // `oms-next` ignores a relative path too.
+        .env("XDG_CONFIG_HOME", "relative")
+        .env("PATH", format!("{}:{path}", bin_dir.display()))
+        .current_dir(&home.0);
+    command
+}
+
+/// The installer in `folder` for the user of `home`. Windows PowerShell is part of every Windows.
+#[cfg(windows)]
+fn installer(home: &Home, folder: &Path) -> Command {
+    let mut command = Command::new("powershell.exe");
+    user_dirs::set_home(&mut command, &home.0)
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(folder.join(INSTALLER))
+        // Without a home directory, Cargo is found through this.
+        .env("CARGO_HOME", std::env::home_dir().unwrap().join(".cargo"));
+    command
+}
+
+/// Wine has a `powershell.exe` that does nothing.
+fn can_run_installer() -> bool {
+    let is_wine = cfg!(windows) && Path::new(r"C:\windows\system32\winecfg.exe").exists();
+    if is_wine {
+        eprintln!("skipped: Wine has no PowerShell");
+    }
+    !is_wine
+}
+
+/// Cargo reads the manifests of all repos, so without one of them the build fails.
+#[test]
+fn the_installer_needs_all_repos_and_keeps_the_mesh_of_the_old_config() {
+    if !can_run_installer() {
+        return;
+    }
+    let home = Home::new("");
+    let repos = home.0.join("repos");
+    let folder = repos.join("oms-next");
+    fs::create_dir_all(&folder).unwrap();
+    for name in [INSTALLER, "Cargo.toml"] {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
+        fs::copy(source, folder.join(name)).unwrap();
+    }
+    fs::create_dir(repos.join("oms-contracts")).unwrap();
+    let config_path = user_dirs::config_path(&home.0);
+    fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+    let old = "theme = \"light\"\nmesh_listen = \"0.0.0.0:7700\"\nmesh_control_plane = \"desk.example.com:7700\"\nmesh_node_name = \"laptop\"\n";
+    fs::write(&config_path, old).unwrap();
+    let install = || {
+        let options = if cfg!(windows) {
+            ["-Minimal", "-NonInteractive"]
+        } else {
+            ["--minimal", "--yes"]
+        };
+        installer(&home, &folder).args(options).output().unwrap()
+    };
+
+    let output = install();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    let clone = |name: &str| format!("git clone https://github.com/Oh-My-Soup/{name} ");
+    assert!(stderr.contains(&clone("oms-mesh")), "{stderr}");
+    assert!(!stderr.contains(&clone("oms-contracts")), "{stderr}");
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), old);
+
+    // This manifest has no package, so the Cargo of Windows ends at once. The config is written
+    // before that.
+    let manifest = "oms-mesh = { path = \"../oms-mesh/crates/oms-mesh\", optional = true }\n";
+    fs::write(folder.join("Cargo.toml"), manifest).unwrap();
+    fs::create_dir(repos.join("oms-mesh")).unwrap();
+    let output = install();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let config = oms_next::config::OmsNextConfig::load_from_path(&config_path).unwrap();
+    assert_eq!(config.theme, "dark", "{stderr}");
+    assert_eq!(config.mesh_listen.as_deref(), Some("0.0.0.0:7700"));
+    assert_eq!(
+        config.mesh_control_plane.as_deref(),
+        Some("desk.example.com:7700")
+    );
+    assert_eq!(config.mesh_node_name.as_deref(), Some("laptop"));
+}
+
 #[cfg(unix)]
 #[test]
 fn the_installer_keeps_the_tool_rules_of_the_old_config() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let home = Home::new("");
-    let bin_dir = home.0.join("bin");
-    fs::create_dir_all(&bin_dir).unwrap();
-    let cargo = bin_dir.join("cargo");
-    fs::write(&cargo, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
-    let config_path = home.0.join(".config/oms-next/config.toml");
+    let config_path = user_dirs::config_path(&home.0);
     fs::create_dir_all(config_path.parent().unwrap()).unwrap();
     let install = || {
-        let output = Command::new("bash")
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/install.sh"))
+        let output = installer(&home, Path::new(env!("CARGO_MANIFEST_DIR")))
             .args(["--minimal", "--yes"])
-            .env("HOME", &home.0)
-            // `oms-next` ignores a relative path too.
-            .env("XDG_CONFIG_HOME", "relative")
-            .current_dir(&home.0)
-            .env(
-                "PATH",
-                format!(
-                    "{}:{}",
-                    bin_dir.display(),
-                    std::env::var("PATH").unwrap_or_default()
-                ),
-            )
             .output()
             .unwrap();
         assert!(
@@ -622,7 +861,7 @@ fn the_installer_keeps_the_tool_rules_of_the_old_config() {
         "denied_tools = [\"ssh\", \"browser\"] # both\n",
     ] {
         let old = format!(
-            "{rules}theme = \"light\"\nrestricted_paths = [\"a]b\",\n\"c\\\"[\"]\nssh_hosts = [\"h\"]\nsource_dir = \"/old\"\n\
+            "{rules}theme = \"light\"\nrestricted_paths = [\"a]b\",\n\"c\\\"[\"]\nssh_hosts = [\"h\"]\nsource_dir = \"/old\"\napproval_mode = \"prompt-all\"\n\
              [[language_servers]]\ncommand = \"a\"\nconfined = false\n[other]\nx = 1\n\
              [[language_servers]]\ncommand = \"b\"\n[[debug_adapters]]\nname = \"d\"\ncommand = \"c\"\nargs = [\n\"[x]\"]\n"
         );
@@ -633,6 +872,7 @@ fn the_installer_keeps_the_tool_rules_of_the_old_config() {
             assert_eq!(config.restricted_paths, ["a]b", "c\"["], "{old}");
             assert_eq!(config.theme, "dark", "{old}");
             assert_eq!(config.ssh_hosts, ["h"], "{old}");
+            assert_eq!(config.approval_mode.as_str(), "prompt-all", "{old}");
             let commands: Vec<_> = config
                 .language_servers
                 .iter()
@@ -644,23 +884,16 @@ fn the_installer_keeps_the_tool_rules_of_the_old_config() {
     }
 }
 
-/// Run the installer up to the build. Windows PowerShell is part of every Windows.
+/// Run the installer up to the build.
 #[cfg(windows)]
 #[test]
 fn the_windows_installer_runs_in_windows_powershell() {
-    // Wine has a `powershell.exe` that does nothing.
-    if Path::new(r"C:\windows\system32\winecfg.exe").exists() {
-        eprintln!("skipped: Wine has no PowerShell");
+    if !can_run_installer() {
         return;
     }
     let home = Home::new("");
-    let mut command = Command::new("powershell.exe");
-    let output = user_dirs::set_home(&mut command, &home.0)
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-        .arg(concat!(env!("CARGO_MANIFEST_DIR"), r"\install.ps1"))
+    let output = installer(&home, Path::new(env!("CARGO_MANIFEST_DIR")))
         .args(["-Preset", "anthropic", "-NonInteractive", "-DryRun"])
-        // Without a home directory, Cargo is found through this.
-        .env("CARGO_HOME", std::env::home_dir().unwrap().join(".cargo"))
         .output()
         .expect("run Windows PowerShell");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -722,4 +955,108 @@ fn esc_cancels_the_running_turn_in_the_terminal_ui() {
     ui.send(b"\x03");
     assert!(ui.finish().0.success());
     drop(connection);
+}
+
+/// The mode `yolo` still asks for a restricted path, and the prompt takes the keys away from the
+/// settings that are open (R16).
+#[cfg(all(
+    unix,
+    feature = "provider-openai",
+    feature = "frontend-tui",
+    feature = "tool-files"
+))]
+#[test]
+fn an_approval_comes_before_the_open_settings_also_with_yolo() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let (asked_tx, asked_rx) = mpsc::channel();
+    let (answer_tx, answer_rx) = mpsc::channel::<String>();
+    // The model answers when the test says so.
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let request = read_request(&stream);
+            if asked_tx.send(request).is_err() {
+                return;
+            }
+            let Ok(body) = answer_rx.recv() else {
+                return;
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {EVENT_STREAM}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let asked = || {
+        asked_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the request arrives")
+    };
+
+    let home = Home::new("approval_mode = \"yolo\"\nrestricted_paths = [\"private\"]\n");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_oms-next"));
+    user_dirs::set_home(&mut command, &home.0)
+        .env("OPENAI_API_KEY", "sk-test-r16-0123456789")
+        .arg("--config")
+        .arg(home.0.join("config.toml"))
+        .arg("--workspace")
+        .arg(home.0.join("workspace"))
+        .args(["--provider", "openai", "--model", "mock-model"])
+        .args(["--endpoint", &endpoint, "--tools", "files"])
+        .args(["--memory", "off", "--observer", "off"]);
+    let mut ui = terminal::TerminalProgram::start(command);
+    ui.wait_for("the mode is shown", |output| {
+        terminal::contains(output, "YOLO")
+    });
+    ui.send(b"Read the note\r");
+    asked();
+    ui.send(b"/settings\r");
+    ui.wait_for("the settings are open", |output| {
+        terminal::contains(output, "Filter:")
+    });
+
+    let mut bodies = openai_bodies().into_iter();
+    answer_tx.send(bodies.next().unwrap()).unwrap();
+    ui.wait_for("the approval is shown", |output| {
+        terminal::contains(output, "private/note.txt")
+    });
+    // The keys of the settings. The first one that counts for the prompt is `y`, half a second
+    // after the others.
+    ui.send(b"\x1b[C\x1b[C");
+    thread::sleep(Duration::from_millis(1_000));
+    ui.send(b"y");
+    let second = asked();
+    assert!(second.contains(NOTE_TEXT), "{second}");
+    answer_tx.send(bodies.next().unwrap()).unwrap();
+    ui.send(b"\x03");
+    assert!(ui.finish().0.success());
+    // None of the keys went through to the settings behind the prompt.
+    let config = fs::read_to_string(home.0.join("config.toml")).unwrap();
+    assert!(config.starts_with("approval_mode = \"yolo\"\n"), "{config}");
+}
+
+fn read_request(stream: &TcpStream) -> String {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut content_length = 0;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap();
+            }
+        }
+    }
+    let mut request = vec![0; content_length];
+    reader.read_exact(&mut request).unwrap();
+    String::from_utf8(request).unwrap()
 }

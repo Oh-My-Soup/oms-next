@@ -3,15 +3,23 @@
 use oms_kernel::NativeCorrelationPolicy;
 use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "frontend-tui")]
+#[cfg(any(feature = "frontend-tui", feature = "mesh"))]
 use super::ResolvedProviderSpec;
 
 /// Name that selects the catalog in `~/.oms/agent`. It runs on the `OpenAI` module, but its
 /// providers have servers and keys of their own.
-#[cfg(any(feature = "frontend-tui", feature = "provider-openai"))]
+#[cfg(any(
+    feature = "frontend-tui",
+    feature = "mesh",
+    feature = "provider-openai"
+))]
 const OMS_CATALOG: &str = "oms-catalog";
 
-#[cfg(any(feature = "frontend-tui", feature = "provider-openai"))]
+#[cfg(any(
+    feature = "frontend-tui",
+    feature = "mesh",
+    feature = "provider-openai"
+))]
 pub(super) fn is_oms_catalog(name: &str) -> bool {
     name.trim().eq_ignore_ascii_case(OMS_CATALOG)
 }
@@ -195,7 +203,7 @@ impl ProviderKind {
 
 /// The name that selects the provider in `target`, which is a provider or `provider/model` and was
 /// parsed as `kind`.
-#[cfg(feature = "frontend-tui")]
+#[cfg(any(feature = "frontend-tui", feature = "mesh"))]
 pub(crate) fn provider_name(kind: ProviderKind, target: &str) -> &'static str {
     let provider = target.split_once('/').map_or(target, |(prefix, _)| prefix);
     if kind == ProviderKind::OpenAi && is_oms_catalog(provider) {
@@ -205,7 +213,7 @@ pub(crate) fn provider_name(kind: ProviderKind, target: &str) -> &'static str {
     }
 }
 
-#[cfg(feature = "frontend-tui")]
+#[cfg(any(feature = "frontend-tui", feature = "mesh"))]
 impl ResolvedProviderSpec {
     /// The name that selects this provider.
     pub(crate) fn provider_name(&self) -> &'static str {

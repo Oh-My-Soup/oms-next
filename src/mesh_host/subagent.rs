@@ -1,0 +1,283 @@
+//! The life of a subagent: a session of its own, and a turn for everything that it is asked.
+
+use std::sync::{Arc, Weak};
+
+use oms_mesh::{
+    address::MemberId,
+    channels::{MemberEvent, MemberHandle, TurnOutcome},
+    roster::MemberRecord,
+};
+use oms_runtime::RuntimeError;
+use oms_sdk::CancelSignal;
+
+use super::{
+    agent::Agent,
+    briefing::Duties,
+    inbox::Inbox,
+    link::SwarmLink,
+    relayed_turns::{MAX_RELAYED_TURNS, Permit},
+    swarm::Swarm,
+    turn::{is_overdue, outcome, run_turn},
+};
+use crate::{
+    config::OmsResult,
+    runtime_stack::{
+        ActiveRuntimeStack, ShutdownReport, StackRole, SubagentSession, build_runtime_stack,
+    },
+    session_resume::SUBAGENT_TITLE,
+    tools::has_tool_pack,
+};
+
+const AFTER_TURN: &str =
+    "Your answer goes back at the end of your turn, so `wait` for the results that it needs.";
+
+/// Run a subagent until somebody ends it.
+pub(super) async fn run(
+    swarm: &Weak<Swarm>,
+    member: MemberHandle,
+    agent: &Agent,
+    record: &MemberRecord,
+    inbox: &Arc<Inbox>,
+) {
+    let Some(task) = next_task(swarm, &member, inbox).await else {
+        return;
+    };
+    let opened = tokio::select! {
+        biased;
+        _ = member.killed() => Err("somebody ended it before it began".to_owned()),
+        opened = open_session(swarm, &member, agent, record, inbox, &task) => opened,
+    };
+    match opened {
+        Ok(stack) => work(swarm, &member, inbox, stack).await,
+        Err(problem) => {
+            let outcome = TurnOutcome::Failed(format!("the subagent did not start: {problem}"));
+            member.finish_turn(outcome).await;
+        }
+    }
+}
+
+/// Wait for the next turn, and return the text that starts it. `None` once somebody has ended the
+/// member.
+///
+/// A turn that subagents may no longer start fails at once. What it brings waits in the inbox.
+async fn next_task(swarm: &Weak<Swarm>, member: &MemberHandle, inbox: &Inbox) -> Option<String> {
+    loop {
+        let event = member.next_event().await?;
+        let (permit, task) = (inbox.permit(&event), task_text(&event));
+        inbox.take_in(event);
+        if permit == Permit::Granted {
+            return Some(task);
+        }
+        if permit == Permit::JustUsedUp {
+            let problem = format!(
+                "The subagents have started {MAX_RELAYED_TURNS} turns for each other, so they get no more until you or the main agent write to one of them. `{}` was the first one that had to stop.",
+                member.id()
+            );
+            report(swarm, [problem]);
+        }
+        let reason = "subagents have started too many turns for each other, and wait for a message of `main` or `operator`";
+        member
+            .finish_turn(TurnOutcome::Failed(reason.to_owned()))
+            .await;
+    }
+}
+
+/// Tell the user about problems. Without a swarm nobody is there to read them.
+fn report(swarm: &Weak<Swarm>, problems: impl IntoIterator<Item = String>) {
+    if let Some(swarm) = swarm.upgrade() {
+        for problem in problems {
+            swarm.report_problem(problem);
+        }
+    }
+}
+
+/// End the session of the subagent `name`, and tell the user what went wrong.
+async fn end_session(swarm: &Weak<Swarm>, name: &MemberId, mut stack: ActiveRuntimeStack) {
+    let mut ending = ShutdownReport::default();
+    stack.shut_down(&mut ending).await;
+    let notices = ending.notices().into_iter();
+    report(
+        swarm,
+        notices.map(|text| format!("Subagent {name}: {text}")),
+    );
+}
+
+/// What a subagent has to do, to find out what agents already know about it.
+fn task_text(event: &MemberEvent) -> String {
+    match event {
+        MemberEvent::Wake(turn) => turn
+            .messages
+            .last()
+            .map_or_default(|message| message.body.as_str().to_owned()),
+        MemberEvent::Steer(note) => note.note.as_str().to_owned(),
+    }
+}
+
+/// Give the subagent a session of its own in the same database, with the model and the tools of
+/// `agent`.
+async fn open_session(
+    swarm: &Weak<Swarm>,
+    member: &MemberHandle,
+    agent: &Agent,
+    record: &MemberRecord,
+    inbox: &Arc<Inbox>,
+    task: &str,
+) -> OmsResult<ActiveRuntimeStack> {
+    let running = swarm.upgrade().ok_or("the swarm has ended")?;
+    let (bus, name) = (member.bus(), member.id());
+    let pack = agent.tool_pack();
+    let duties = Duties {
+        name: name.to_string(),
+        role: record.role.to_string(),
+        starter: record.spawned_by.as_ref().map_or_else(
+            || MemberId::main().to_string(),
+            |starter| bus.display(starter),
+        ),
+        can_talk: has_tool_pack(&pack, "mesh"),
+        can_start_subagents: agent.can_start_subagents(record),
+        has_board: agent.has_board(),
+        mail_code: inbox.code(),
+    };
+    let session = SubagentSession {
+        authority: agent.authority,
+        instructions: with_memory(&running, agent, name, task, duties.instructions()).await,
+        link: SwarmLink::new(
+            &running,
+            inbox,
+            name,
+            AFTER_TURN,
+            agent.opts.approves_unseen(&agent.cfg),
+        ),
+        #[cfg(feature = "tool-board")]
+        board_identity: board_identity(agent, name)?,
+    };
+
+    let _opening = running.host().opening.lock().await;
+    let mut stack = Box::pin(build_runtime_stack(
+        &agent.cfg,
+        &agent.opts,
+        Arc::new(agent.named_approvals(bus, name)),
+        None,
+        None,
+        StackRole::Subagent(&session),
+    ))
+    .await?;
+    let role = if record.role.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", record.role)
+    };
+    // The lists of sessions leave out what has such a title.
+    let title = format!("{SUBAGENT_TITLE}{name}{role}");
+    if let Err(error) = stack.coordinator.set_title(&title).await {
+        end_session(swarm, name, stack).await;
+        return Err(format!("its session did not get a title: {error}"));
+    }
+    let news = stack
+        .skipped_notices
+        .iter()
+        .filter(|notice| !agent.known_notices.contains(notice))
+        .map(|notice| format!("Subagent {name}: {notice}"));
+    report(swarm, news);
+    Ok(stack)
+}
+
+/// `instructions` with what the board knows about the task. A guest does not get to see it.
+#[cfg(feature = "tool-board")]
+async fn with_memory(
+    swarm: &Swarm,
+    agent: &Agent,
+    name: &MemberId,
+    task: &str,
+    mut instructions: String,
+) -> String {
+    use super::shared_memory::recall;
+    use crate::config::resolve_workspace_policy;
+
+    if agent.guest_of.is_some() || !agent.has_board() {
+        return instructions;
+    }
+    let opts = &agent.opts;
+    let recalled = async {
+        let (_, is_exposed) =
+            resolve_workspace_policy(&opts.workspace, &opts.data_dir, opts.explicit_data_dir)?;
+        let workspace = is_exposed.then(|| opts.workspace.clone());
+        recall(&opts.data_dir, workspace, task).await
+    };
+    match recalled.await {
+        Ok(memory) if memory.is_empty() => {}
+        Ok(memory) => {
+            instructions.push_str("\n\n");
+            instructions.push_str(&memory);
+        }
+        Err(problem) => {
+            swarm.report_problem(format!(
+                "{name} starts without the shared memory: {problem}"
+            ));
+        }
+    }
+    instructions
+}
+
+#[cfg(not(feature = "tool-board"))]
+#[expect(
+    clippy::unused_async,
+    reason = "without a board there is nothing to wait for"
+)]
+async fn with_memory(_: &Swarm, _: &Agent, _: &MemberId, _: &str, instructions: String) -> String {
+    instructions
+}
+
+/// Who the subagent is on the board. Another subagent, or one with the same name in another
+/// session, is somebody else, so they can vote on the posts of each other.
+#[cfg(feature = "tool-board")]
+fn board_identity(
+    agent: &Agent,
+    name: &MemberId,
+) -> OmsResult<Option<crate::tools::BoardIdentity>> {
+    if !has_tool_pack(&agent.tool_pack(), "board") {
+        return Ok(None);
+    }
+    let node = agent.guest_of.map_or_default(|node| node.to_hex());
+    crate::tools::BoardIdentity::derive(
+        &agent.opts.data_dir,
+        name.as_str(),
+        &[
+            "oms-next subagent",
+            &agent.opts.workspace.to_string_lossy(),
+            &agent.main_session.to_string(),
+            &node,
+            name.as_str(),
+        ],
+    )
+    .map(Some)
+    .map_err(|error| format!("it has no name on the board: {error}"))
+}
+
+/// Take turns until somebody ends the member.
+async fn work(
+    swarm: &Weak<Swarm>,
+    member: &MemberHandle,
+    inbox: &Inbox,
+    mut stack: ActiveRuntimeStack,
+) {
+    loop {
+        let result = tokio::select! {
+            biased;
+            result = run_turn(
+                member,
+                inbox,
+                &mut stack.coordinator,
+                String::new(),
+                CancelSignal::never(),
+            ) => result,
+            () = is_overdue(member) => Err(RuntimeError::Cancelled),
+        };
+        let outcome = outcome(&result, &stack.redactor, inbox);
+        member.finish_turn(outcome).await;
+        if next_task(swarm, member, inbox).await.is_none() {
+            break;
+        }
+    }
+    end_session(swarm, member.id(), stack).await;
+}

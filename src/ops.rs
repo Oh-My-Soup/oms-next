@@ -42,8 +42,8 @@ use crate::{
     config::{OmsNextConfig, OmsResult},
     providers::ThinkingDeltaHook,
     runtime_stack::{
-        RuntimeLaunchOptions, SESSION_SAVE_LIMIT, ShutdownReport, build_runtime_stack,
-        scrub_with_redactor,
+        Client, MeshKeeper, RuntimeLaunchOptions, SESSION_SAVE_LIMIT, ShutdownReport, StackRole,
+        build_runtime_stack, scrub_with_redactor,
     },
     termination::{CANCELLED_TURN_LIMIT, interrupted},
 };
@@ -108,10 +108,19 @@ pub async fn run_single_turn(
     };
 
     let mut signal = pin!(interrupted());
+    let keeper = MeshKeeper::default();
+    let building = build_runtime_stack(
+        cfg,
+        &opts,
+        approval_channel,
+        None,
+        Some(thinking_hook),
+        StackRole::Main(&keeper, Client::SingleTurn),
+    );
     let built = tokio::select! {
         biased;
         message = &mut signal => return Err(message),
-        built = build_runtime_stack(cfg, &opts, approval_channel, None, Some(thinking_hook)) => built,
+        built = building => built,
     };
     let mut stack = built.map_err(|error| clean_terminal_text(&String::from(error)))?;
     print_notices(&stack.skipped_notices);
@@ -133,11 +142,7 @@ pub async fn run_single_turn(
     let (cancel_tx, cancel_signal) = CancelSignal::channel();
     let turn_end;
     {
-        let mut turn = pin!(
-            stack
-                .coordinator
-                .run_turn_cancellable(prompt, cancel_signal)
-        );
+        let mut turn = pin!(stack.run_turn(prompt, cancel_signal));
         turn_end = tokio::select! {
             biased;
             message = &mut signal => {

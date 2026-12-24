@@ -25,6 +25,7 @@ jobs:
       siblings: >-
         oms-contracts oms-engine oms-platform oms-store-dev
         oms-frontend-acp oms-frontend-tui
+        oms-mesh
         oms-memory-mnemopi oms-middleware-core oms-observer-observational
         oms-provider-anthropic oms-provider-azure oms-provider-bedrock oms-provider-google
         oms-provider-ollama oms-provider-openai oms-provider-openrouter oms-provider-vertex

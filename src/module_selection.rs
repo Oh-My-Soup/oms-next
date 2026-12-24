@@ -93,7 +93,7 @@ fn any_tool_module<'a>(features: impl IntoIterator<Item = &'a str>) -> bool {
         .any(|feature| tool_features.contains(feature))
 }
 
-/// Display all 25 opt-in modules with compiled vs configured status (`oms-next module list`).
+/// Display all 26 opt-in modules with compiled vs configured status (`oms-next module list`).
 pub fn run_module_list(cfg: &OmsNextConfig, json_out: bool) -> OmsResult<()> {
     let configured_vec = normalize_feature_list(&cfg.enabled_modules);
     let configured_set: BTreeSet<&str> = configured_vec.iter().map(String::as_str).collect();

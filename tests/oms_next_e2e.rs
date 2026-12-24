@@ -53,12 +53,12 @@ fn oms_next_bin() -> PathBuf {
 }
 
 #[test]
-fn module_catalog_covers_all_25_opt_in_repos_and_resolves_aliases() {
+fn module_catalog_covers_all_26_opt_in_repos_and_resolves_aliases() {
     let entries = all_module_entries();
     assert_eq!(
         entries.len(),
-        25,
-        "expected 9 providers + 11 tools + 5 other modules"
+        26,
+        "expected 9 providers + 12 tools + 5 other modules"
     );
 
     assert_eq!(
@@ -95,7 +95,7 @@ fn module_catalog_covers_all_25_opt_in_repos_and_resolves_aliases() {
         vec!["frontend-acp"]
     );
     assert_eq!(resolve_module_features("all-providers").unwrap().len(), 9);
-    assert_eq!(resolve_module_features("all-tools").unwrap().len(), 11);
+    assert_eq!(resolve_module_features("all-tools").unwrap().len(), 12);
     assert!(resolve_module_features("nonexistent-widget").is_err());
 
     let normalized = normalize_feature_list(&[
@@ -327,14 +327,14 @@ fn cli_doctor_init_module_toggle_providers_tools_and_memory_json_roundtrip() {
         String::from_utf8_lossy(&doc_out.stderr)
     );
     let doc_json: Value = serde_json::from_slice(&doc_out.stdout).expect("doctor json");
-    assert_eq!(doc_json["verus"]["total_proofs"], 1329);
+    assert_eq!(doc_json["verus"]["total_proofs"], 1522);
     assert_eq!(
         doc_json["paths"]["config_path"].as_str(),
         cfg_path.to_str(),
         "doctor must report the --config file"
     );
     assert_eq!(doc_json["paths"]["config_exists"], true);
-    assert_eq!(doc_json["verus"]["kernels"].as_array().unwrap().len(), 8);
+    assert_eq!(doc_json["verus"]["kernels"].as_array().unwrap().len(), 9);
     assert!(
         doc_json["verus"]["integrated_in_runtime_path"]
             .as_u64()
@@ -342,7 +342,7 @@ fn cli_doctor_init_module_toggle_providers_tools_and_memory_json_roundtrip() {
             >= 5
     );
     assert_eq!(doc_json["providers"].as_array().unwrap().len(), 9);
-    assert_eq!(doc_json["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(doc_json["tools"].as_array().unwrap().len(), 12);
     assert_eq!(
         doc_json["modules"]["compiled_features"]
             .as_array()
@@ -618,6 +618,44 @@ mod terminal_ui {
             "{status}: {}",
             String::from_utf8_lossy(&output)
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Whether these words come one after the other. The program jumps over the spaces.
+    #[cfg(not(any(feature = "mesh", feature = "tool-board")))]
+    fn contains_words(output: &[u8], text: &str) -> bool {
+        let output = String::from_utf8_lossy(output);
+        let mut rest = &*output;
+        text.split_whitespace().all(|word| {
+            rest.split_once(word)
+                .inspect(|(_, behind)| rest = behind)
+                .is_some()
+        })
+    }
+
+    /// Commands of modules that are not in this build tell how to get them. They are no prompts.
+    #[cfg(not(any(feature = "mesh", feature = "tool-board")))]
+    #[test]
+    fn commands_of_missing_modules_say_how_to_enable_them() {
+        let dir = temp_dir("tui-lean");
+        for (command, feature) in [
+            ("/swarm add Scout look around", "mesh"),
+            ("/mesh", "mesh"),
+            ("/irc #main hello", "mesh"),
+            ("/forum hot", "tool-board"),
+        ] {
+            let mut ui = start_offline(&dir, &dir.join("config.toml"));
+            let start = cursor_column(&ui.output()).unwrap();
+            let end = start + u16::try_from(command.len()).unwrap();
+            ui.send(command.as_bytes());
+            ui.wait_for(command, |output| cursor_column(output) == Some(end));
+            ui.send(b"\r");
+            let hint = format!("oms-next module enable {feature} && oms-next module apply");
+            ui.wait_for(&hint, |output| contains_words(output, &hint));
+            ui.send(b"\x03");
+            let (status, _) = ui.finish();
+            assert!(status.success(), "{command}: {status}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -2,35 +2,144 @@
 
 Run `oms-next` or `oms-next tui`. Startup options are listed in the [command line reference](cli.md#agent).
 
+```bash
+oms-next         # start a new session
+oms-next -c      # go on with the last one
+oms-next -r      # choose one from a list
+oms-next -r 12   # go on with session 12
+```
+
 ## Slash commands
 
-Type `/` to open the command list.
+Type `/` to open the command list. `/help` shows all commands in groups.
+
+### Sessions
+
+Every session is saved while you work. Its number is what `-r`, `/resume` and `oms-next session list` use.
+
+| Command | Action |
+| --- | --- |
+| `/resume` | Choose a saved session from a list |
+| `/resume <number>`, `/resume last` | Go on with this session, or with the last one besides the open one |
+| `/new`, `/fresh` | Start a new session |
+| `/rename <title>` | Name the session |
+| `/branch` | List the branches of the session |
+| `/branch new` | Copy the conversation into a new branch, and go on there |
+| `/branch <number>` | Go on with another branch |
+| `/fork [title]` | Copy the conversation into a new session, and go on there |
+| `/tree` | Show what the session was forked from, its forks and its branches |
+| `/session` | Show the number, title, branch and age of the session |
+| `/export [path]` | Write the session into a new file of the workspace |
+
+An opened session shows its stored messages, up to the last 1000 of them or 2 MiB of text. The model still gets all of them. If the session was last used in another workspace, a warning says so. It belongs to the current workspace from then on. If a session or branch does not open, the prompts and commands that you have already sent for it are not run, and a notice shows them.
+
+`/export` writes `oms-session-<number>.md` unless you give a path. A name that ends with `.jsonl` gives the whole session in the format of [`session export-v4`](cli.md#sessions). It never replaces a file, and refuses a path outside of the workspace or through a symlink.
+
+### Model and agent
 
 | Command | Action |
 | --- | --- |
 | `/model [target]` | Show the active model, or switch. The target is a model ID, `provider/model[:effort]`, or an effort level |
 | `/provider [name]` | List providers, or switch to one with its default model |
+| `/effort [level]`, `/think [level]` | Show or set the reasoning effort. `/effort <level> save` also writes it into the config |
 | `/mode [name]` | Show or set the mode: `normal`, `plan` or `explore`. Plan and explore restrict the agent to read-only access |
 | `/plan` | Switch between plan and normal mode |
 | `/goal [text]` | Show or set the session goal. `/goal clear` removes it |
 | `/btw <question>` | Ask a side question without adding it to the session |
+
+Effort levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`.
+
+### Context and workspace
+
+| Command | Action |
+| --- | --- |
+| `/context` | Show how full the context window is, and what is in it |
 | `/compact` | Shorten the context sent to the model |
-| `/tools` | List active and available tools |
+| `/usage`, `/stats` | Show turns, tool calls, tokens and speed |
 | `/memory [query]` | Show memory status, or search memory |
+| `/tools` | List active and available tools |
 | `/beads` | Show a task summary and the next ready tasks. Requires the `board` module |
 | `/board` | Show the status of the shared board. Requires the `board` module |
-| `/doctor` | Show modules, provider, tools and session details |
-| `/status`, `/session` | Show the session, model, mode, memory, observer and goal |
-| `/theme [name]` | Change the theme |
-| `/shape [name]` | Change the composer shape |
-| `/expand` | Show or hide full tool output and reasoning |
-| `/clear` | Clear the screen. The saved session is not changed |
-| `/help` | List commands |
-| `/quit`, `/exit` | Exit |
 
 `/beads` and `/board` only show information. Use [`oms-next beads`](cli.md#tasks) to change tasks.
 
-Effort levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`.
+### Other agents
+
+These commands also work while the agent works. `/swarm` and `/irc` require the `mesh` module, and `/forum` the `board` module.
+
+| Command | Action |
+| --- | --- |
+| `/swarm` | Show all members of the [swarm](cli.md#subagents) and its channels. `/mesh` is the same command, also with everything below |
+| `/swarm add <name> <task>` | Start a subagent. In front of the task you can give a `--model`, a `--role` and a `--channel` |
+| `/swarm steer <name> <text>` | Interrupt a subagent with an instruction |
+| `/swarm kill <name>` | End a subagent |
+| `/swarm wait [name]` | Say so when the next message to you arrives |
+| `/swarm peers`, `/swarm policy`, `/swarm token` | Show the [other machines](cli.md#other-machines), what they may do, and the credential of this one |
+| `/swarm help` | Show all commands, also those for channels, rules, invitations and services |
+| `/irc` | Show the channels, and the latest messages in `#main` |
+| `/irc #channel <text>`, `/irc @name <text>` | Write to a channel, or to one member. `@main` is the agent that you talk to |
+| `/irc read [#channel]` | Read a channel |
+| `/irc who` | Show who is there, and what they do |
+| `/irc join`, `part`, `create` | Show the messages of a channel here, hide them, or open a new channel |
+| `/forum [order] [sub-board]` | List what agents have written to the shared board: `hot` (default), `best`, `top`, `new`, `controversial` or `pitfalls` |
+| `/forum subboards` | List the sub-boards |
+| `/forum thread <number>` | Show a thread with its replies |
+| `/forum recall <words>` | Search for what has worked and for mistakes to avoid |
+| `/forum upvote <post>`, `/forum downvote <post>` | Vote on a post |
+| `/forum karma [name]` | Show how others have voted on what an agent wrote, or who has the most karma |
+
+The transcript shows in short lines who starts and ends, their results, and what they write. After 60 such lines in a minute it only counts them. Results of your own subagents on this machine are always shown. Messages to you have a limit of their own, 20 in a minute, and `/swarm read` shows the latest ones. From its second line on, every line of such a message begins with `│`. A subagent with the name `you` is shown as `` agent `you` ``.
+
+A command that needs another machine does not keep you waiting. Its answer appears when it arrives. At most 8 such commands can wait, and they end when the runtime ends, for example when you change the model.
+
+When a subagent is done while the agent has nothing to do, the agent goes on by itself with the result. After `Esc`, and after ten such turns in a row, it waits for your next prompt.
+
+`Esc` does not stop subagents. They end with `/swarm kill` or with the session, and also when you change the model, the mode or a setting that the agent depends on.
+
+### Program
+
+| Command | Action |
+| --- | --- |
+| `/settings` | Open the [settings](#settings) |
+| `/security`, `/permissions` | Show when you are asked, the [tool rules](cli.md#tool-rules), how far the [swarm](cli.md#subagents) reaches, and the sandbox of the system |
+| `/status` | Show the model, mode, memory, observer, approvals and session |
+| `/doctor` | Show modules, provider, tools and session details |
+| `/reload` | Read the config file again. The session, its goal, the options of the command line and what you chose with `/provider`, `/model` and `/mode` stay. The effort comes from the config again. The answer names the model, effort and mode in use |
+| `/theme [name]` | Change the theme |
+| `/shape [name]` | Change the composer shape |
+| `/copy` | Copy the last answer |
+| `/expand` | Show or hide full tool output and reasoning |
+| `/clear` | Clear the screen. The saved session is not changed |
+| `/hotkeys` | List keyboard shortcuts |
+| `/help` | List commands |
+| `/quit`, `/exit` | Exit |
+
+`/copy` uses `wl-copy`, `xclip` or `xsel` on Linux, `pbcopy` on macOS and `clip.exe` on Windows. Without one of them, or over SSH, it asks your terminal to copy (OSC 52), which not every terminal allows.
+
+## Settings
+
+`/settings` opens a list. A change takes effect at once, or when the active turn ends, and is saved in the active config file. The session stays open.
+
+| Name | Values |
+| --- | --- |
+| `approval` | [`default`, `prompt-all` or `yolo`](cli.md#tool-rules) |
+| `sandbox` | `workspace` or `off`, for shell commands |
+| `browser-subresources` | `true` or `false`, see [browser origins](cli.md#ssh-hosts-and-browser-origins) |
+| `effort` | An effort level |
+| `mode` | `normal`, `plan` or `explore` |
+| `tools` | `standard`, `safe`, `full` or `none`. By name also a list, such as `files,board` |
+| `memory` | `mnemopi`, `local` or `off` |
+| `observer` | `observational` or `off` |
+| `theme`, `shape` | See [below](#themes) |
+| `expanded` | `on` or `off`. Not saved |
+
+The list also shows the default provider and model, the path of the config file, the denied tools and restricted paths, and the addresses for [other machines](cli.md#other-machines). Change those in the file, then run `/reload`.
+
+`/settings <name> <value>` changes a setting without the list, `/settings <name>` explains it, and `/settings list` prints all of them.
+
+A value from the command line, for example from `--yolo`, holds only for one run. The settings then say what the config has. `--auto-approve` cannot be saved.
+
+The status bar shows `ASK-ALL`, `YOLO` or `AUTO-APPROVE` while you are asked more or less often than by default.
 
 ## Keyboard shortcuts
 
@@ -73,6 +182,21 @@ Pasting text with several lines inserts it without sending. The Windows console 
 | `Enter` | Run the selected command |
 | `Esc` | Close the list |
 
+### Session list and settings
+
+| Key | Action |
+| --- | --- |
+| `Up`, `Down`, `Ctrl+P`, `Ctrl+N` | Move the selection |
+| `Page Up`, `Page Down`, `Home`, `End` | Move further |
+| Any text | Filter the list |
+| `Backspace`, `Ctrl+W`, `Ctrl+U` | Delete a character, a word or the whole filter |
+| `Enter` | Resume the session, or go to the next value |
+| `Left`, `Right` | Previous or next value |
+| `Space` | Next value, when the filter is empty |
+| `Esc` | Close the list. At the start this begins a new session |
+
+An approval prompt hides an open list until you have answered it.
+
 ### Approval prompts
 
 | Key | Action |
@@ -84,9 +208,9 @@ Pasting text with several lines inserts it without sending. The Windows console 
 | `Page Up`, `Page Down` | Scroll the request text when it does not fit |
 | `Enter` | Confirm the selection |
 
-Pasted text never answers a prompt. Neither does a key that arrives within half a second after the prompt appeared or after another key, so you cannot approve a request by typing on.
+Pasted text and held keys never answer a prompt. Neither does a key that arrives within 0.7 seconds after the prompt appeared, or after a paste or a key that the prompt does not use. While there is text in the input, `Y`, `S`, `J` and `K` do nothing. So you cannot approve a request by typing on.
 
-The prompt shows the tool name, permissions and arguments, with known secrets redacted. Long arguments are cut to 4 KiB in total, with a note after each cut one. At most 64 arguments are shown. A request that is not answered within five minutes is denied.
+The prompt shows the tool name, permissions and arguments, with known secrets redacted. If a subagent asks, its name stands in front. Long arguments are cut to 4 KiB in total, with a note after each cut one. At most 64 arguments are shown. A request that is not answered within five minutes is denied.
 
 ## Themes
 
@@ -105,4 +229,4 @@ The prompt shows the tool name, permissions and arguments, with known secrets re
 | `field` | Filled field with accent end caps |
 | `rail` | Filled field with one accent rail |
 
-Using `/theme` or `/shape` saves the current theme and shape to the active config file. The `--theme` and `--shape` options alone do not change it.
+Using `/theme`, `/shape` or the settings saves the new theme or shape to the active config file. The `--theme` and `--shape` options alone do not change it.

@@ -1,30 +1,31 @@
 //! Turns `denied_tools` and `restricted_paths` of the user config into the approval policy.
 
-use std::path::{Component, Path, PathBuf, is_separator};
+use std::{
+    iter,
+    path::{Component, Path, PathBuf, is_separator},
+};
 
-use oms_kernel::ApprovalMode;
 use oms_platform_user::{canonicalize, home_dir};
 use oms_runtime::ApprovalPolicyConfig;
 
-use crate::{config::OmsNextConfig, tools::BUILT_IN_TOOL_IDS};
+use crate::{
+    config::{ApprovalModeChoice, OmsNextConfig},
+    tools::BUILT_IN_TOOL_IDS,
+};
 
 /// The approval policy of a session in `workspace`.
 ///
-/// The runtime refuses a denied tool in every mode. For a restricted path it always asks, also
-/// with `--yolo`.
+/// The runtime refuses a denied tool in every mode. For a restricted path it always asks, also in
+/// the mode `yolo`.
 pub(super) fn approval_policy(
     cfg: &OmsNextConfig,
     workspace: &Path,
-    yolo: bool,
+    mode: ApprovalModeChoice,
 ) -> ApprovalPolicyConfig {
     let home = home_dir();
     ApprovalPolicyConfig {
-        mode: if yolo {
-            ApprovalMode::Yolo
-        } else {
-            ApprovalMode::Default
-        },
-        user_denied_tools: denied_tools(cfg).map(str::to_owned).collect(),
+        mode: mode.policy_mode(),
+        user_denied_tools: all_denied_names(cfg).map(str::to_owned).collect(),
         restricted_paths: cfg
             .restricted_paths
             .iter()
@@ -42,6 +43,27 @@ fn denied_tools(cfg: &OmsNextConfig) -> impl Iterator<Item = &str> {
         .iter()
         .map(|name| name.trim())
         .filter(|name| !name.is_empty())
+}
+
+/// `name`, and the other name of the same tool if it has two. Whoever denies one means the tool.
+fn all_names(name: &str) -> impl Iterator<Item = &str> {
+    let other = match name {
+        "mesh" => Some("swarm"),
+        "swarm" => Some("mesh"),
+        _ => None,
+    };
+    iter::once(name).chain(other)
+}
+
+/// Every name that the config denies, as the runtime compares it.
+fn all_denied_names(cfg: &OmsNextConfig) -> impl Iterator<Item = &str> {
+    denied_tools(cfg).flat_map(all_names)
+}
+
+/// Whether the config denies the tool `name`.
+#[cfg(feature = "mesh")]
+pub(crate) fn is_denied_tool(cfg: &OmsNextConfig, name: &str) -> bool {
+    all_denied_names(cfg).any(|denied| denied == name)
 }
 
 /// A notice for every denied name that no tool has, because such a rule protects nothing.
@@ -120,6 +142,8 @@ fn push_form(forms: &mut Vec<String>, path: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use oms_kernel::ApprovalMode;
+
     use super::*;
 
     fn config(denied_tools: &[&str], restricted_paths: &[&str]) -> OmsNextConfig {
@@ -143,16 +167,32 @@ mod tests {
     }
 
     #[test]
-    fn denied_tools_reach_the_policy_in_every_mode() {
-        let cfg = config(&[" shell ", ""], &[]);
-        for yolo in [false, true] {
-            let policy = approval_policy(&cfg, Path::new(&absolute("/no/such/workspace")), yolo);
+    fn the_rules_reach_the_policy_in_every_mode() {
+        let cfg = config(&[" shell ", ""], &["secrets"]);
+        for (choice, mode) in [
+            (ApprovalModeChoice::Default, ApprovalMode::Default),
+            (ApprovalModeChoice::PromptAll, ApprovalMode::PromptAll),
+            (ApprovalModeChoice::Yolo, ApprovalMode::Yolo),
+        ] {
+            let policy = approval_policy(&cfg, Path::new(&absolute("/no/such/workspace")), choice);
             assert_eq!(
                 policy.user_denied_tools.into_iter().collect::<Vec<_>>(),
                 ["shell"]
             );
-            assert_eq!(policy.mode == ApprovalMode::Yolo, yolo);
-            assert_eq!(policy.restricted_paths, [] as [String; 0]);
+            assert_eq!(policy.mode, mode);
+            assert!(policy.restricted_paths.contains(&"secrets".to_owned()));
+        }
+    }
+
+    #[cfg(feature = "mesh")]
+    #[test]
+    fn a_tool_is_denied_exactly_when_the_policy_denies_it() {
+        let cfg = config(&[" swarm ", "Shell"], &[]);
+        let workspace = absolute("/no/such/workspace");
+        let policy = approval_policy(&cfg, Path::new(&workspace), ApprovalModeChoice::Default);
+        for (name, is_denied) in [("swarm", true), ("mesh", true), ("shell", false)] {
+            assert_eq!(is_denied_tool(&cfg, name), is_denied, "{name}");
+            assert_eq!(policy.user_denied_tools.contains(name), is_denied, "{name}");
         }
     }
 

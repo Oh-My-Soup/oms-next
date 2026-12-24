@@ -15,12 +15,16 @@ pub mod doctor;
 pub mod init_wizard;
 mod inspection;
 pub mod memory_command;
+#[cfg(feature = "mesh")]
+mod mesh_host;
+pub mod mesh_options;
 pub mod module_selection;
 pub mod modules;
 pub mod ops;
 pub mod provider_listing;
 pub mod providers;
 pub mod runtime_stack;
+pub mod session_resume;
 mod termination;
 mod tool_config;
 pub mod tool_listing;
