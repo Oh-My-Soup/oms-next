@@ -26,6 +26,8 @@ pub(crate) struct SubagentSession {
     /// Goes behind the other system instructions.
     pub(crate) instructions: String,
     pub(crate) link: SwarmLink,
+    /// Whether this subagent was started by a remote mesh node (confined to built-in tools only).
+    pub(crate) is_guest: bool,
     /// Who it is on the board, if it has one.
     #[cfg(feature = "tool-board")]
     pub(crate) board_identity: Option<BoardIdentity>,

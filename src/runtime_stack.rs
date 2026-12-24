@@ -483,13 +483,6 @@ pub(crate) async fn build_runtime_stack(
     }
 }
 
-#[cfg_attr(
-    not(any(feature = "mesh", feature = "tool-board")),
-    expect(
-        unused_variables,
-        reason = "only a swarm and the board depend on the role"
-    )
-)]
 async fn try_build_runtime_stack(
     cfg: &OmsNextConfig,
     opts: &RuntimeLaunchOptions,
@@ -652,6 +645,7 @@ async fn try_build_runtime_stack(
         &auth_domain,
         Arc::clone(&fs_broker),
         &opts.explicit_store_modules,
+        role.allow_store_modules(),
         #[cfg(feature = "mesh")]
         &connection.tools(),
         cfg,

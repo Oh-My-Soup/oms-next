@@ -181,6 +181,7 @@ pub(crate) async fn assemble_tools(
     auth_domain: &AuthorizationDomain,
     fs_broker: Arc<ConfinedFsCapBroker>,
     explicit_store_modules: &[String],
+    allow_store_modules: bool,
     #[cfg(feature = "mesh")] swarm_tools: &[Arc<dyn Tool>],
     cfg: &OmsNextConfig,
     automatic_approval: bool,
@@ -366,56 +367,19 @@ pub(crate) async fn assemble_tools(
         }
     }
 
-    // Load explicit dynamic confined store modules (supports both ConfinedNative RPC and
-    // ConfinedComponent Wasm modules; works even with ZERO static tools compiled).
-    let mut loaded_store_ids = BTreeSet::new();
-    for module_id in explicit_store_modules {
-        let trimmed = module_id.trim();
-        if trimmed.is_empty() || !loaded_store_ids.insert(trimmed.to_owned()) {
-            continue;
-        }
-        if let Err(err) = host
-            .load_active_from_store_any(
-                store_mgr,
-                trimmed,
-                context_scope,
-                policy_epoch,
-                auth_domain,
-                Arc::clone(&fs_broker),
-                WasmComponentConfig::default(),
-                &mut registry,
-            )
-            .await
-        {
-            let shutdown_err = host.shutdown_all().await.err();
-            let mut msg =
-                format!("failed to load verified confined store module `{trimmed}`: {err}");
-            if let Some(se) = shutdown_err {
-                msg.push_str(" (cleanup error: ");
-                msg.push_str(&se.to_string());
-                msg.push(')');
+    if allow_store_modules {
+        // Load explicit dynamic confined store modules (supports both ConfinedNative RPC and
+        // ConfinedComponent Wasm modules; works even with ZERO static tools compiled).
+        let mut loaded_store_ids = BTreeSet::new();
+        for module_id in explicit_store_modules {
+            let trimmed = module_id.trim();
+            if trimmed.is_empty() || !loaded_store_ids.insert(trimmed.to_owned()) {
+                continue;
             }
-            return Err(msg);
-        }
-    }
-
-    // Auto-load any authorized active modules installed in the local store for `context_scope`.
-    let active_modules = match store_mgr.show_profile(context_scope) {
-        Ok(profile) => profile.active_modules,
-        Err(error) => {
-            skipped_notices.push(format!(
-                "Skipped every active store module: the installed profile cannot be read: {error}"
-            ));
-            Vec::new()
-        }
-    };
-    for active in active_modules {
-        let mid = active.identity.module_id.as_str().to_owned();
-        if active.grant_check.is_authorized() && loaded_store_ids.insert(mid.clone()) {
             if let Err(err) = host
                 .load_active_from_store_any(
                     store_mgr,
-                    &mid,
+                    trimmed,
                     context_scope,
                     policy_epoch,
                     auth_domain,
@@ -425,9 +389,48 @@ pub(crate) async fn assemble_tools(
                 )
                 .await
             {
+                let shutdown_err = host.shutdown_all().await.err();
+                let mut msg =
+                    format!("failed to load verified confined store module `{trimmed}`: {err}");
+                if let Some(se) = shutdown_err {
+                    msg.push_str(" (cleanup error: ");
+                    msg.push_str(&se.to_string());
+                    msg.push(')');
+                }
+                return Err(msg);
+            }
+        }
+
+        // Auto-load any authorized active modules installed in the local store for `context_scope`.
+        let active_modules = match store_mgr.show_profile(context_scope) {
+            Ok(profile) => profile.active_modules,
+            Err(error) => {
                 skipped_notices.push(format!(
-                    "Skipped auto-loading active store module `{mid}`: {err}"
+                    "Skipped every active store module: the installed profile cannot be read: {error}"
                 ));
+                Vec::new()
+            }
+        };
+        for active in active_modules {
+            let mid = active.identity.module_id.as_str().to_owned();
+            if active.grant_check.is_authorized() && loaded_store_ids.insert(mid.clone()) {
+                if let Err(err) = host
+                    .load_active_from_store_any(
+                        store_mgr,
+                        &mid,
+                        context_scope,
+                        policy_epoch,
+                        auth_domain,
+                        Arc::clone(&fs_broker),
+                        WasmComponentConfig::default(),
+                        &mut registry,
+                    )
+                    .await
+                {
+                    skipped_notices.push(format!(
+                        "Skipped auto-loading active store module `{mid}`: {err}"
+                    ));
+                }
             }
         }
     }
@@ -514,6 +517,7 @@ mod tests {
                 &AuthorizationDomain::new("test").unwrap(),
                 Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
                 &modules,
+                true,
                 &swarm_tools,
                 &OmsNextConfig::default(),
                 false,
@@ -552,6 +556,7 @@ mod tests {
                 &AuthorizationDomain::new("test").unwrap(),
                 Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
                 &[],
+                true,
                 #[cfg(feature = "mesh")]
                 &[],
                 &OmsNextConfig::default(),
@@ -570,6 +575,75 @@ mod tests {
         let notices = notices().await;
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].contains("cannot be read"), "{notices:?}");
+        drop(store);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn disabled_store_loading_skips_explicit_and_active_store_modules() {
+        let dir =
+            std::env::temp_dir().join(format!("oms-next-store-disabled-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = StoreManager::new(
+            dir.clone(),
+            HostGrantStore::open_for_data_dir(&dir).unwrap(),
+        );
+        let scope = ExecutionContextScope::UserGlobal;
+        let pointer = store.active_pointer_path("oms/tool-files", &scope);
+        fs::create_dir_all(pointer.parent().unwrap()).unwrap();
+        fs::write(pointer, "not json").unwrap();
+
+        let explicit = vec!["test/missing".to_owned()];
+        // Positive control: when store loading is enabled, explicit missing module fails.
+        assert!(
+            assemble_tools(
+                &ToolPackPreset::None,
+                &dir,
+                false,
+                &dir,
+                &store,
+                &scope,
+                PolicyEpoch::initial(),
+                &AuthorizationDomain::new("test").unwrap(),
+                Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
+                &explicit,
+                true,
+                #[cfg(feature = "mesh")]
+                &[],
+                &OmsNextConfig::default(),
+                false,
+                &std::convert::identity,
+            )
+            .await
+            .is_err()
+        );
+
+        // When store loading is disabled (e.g. remote guest subagents), neither explicit nor
+        // profile active modules are touched.
+        let assembled = assemble_tools(
+            &ToolPackPreset::None,
+            &dir,
+            false,
+            &dir,
+            &store,
+            &scope,
+            PolicyEpoch::initial(),
+            &AuthorizationDomain::new("test").unwrap(),
+            Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
+            &explicit,
+            false,
+            #[cfg(feature = "mesh")]
+            &[],
+            &OmsNextConfig::default(),
+            false,
+            &std::convert::identity,
+        )
+        .await
+        .unwrap();
+        assert!(assembled.active_tool_ids.is_empty());
+        assert!(assembled.skipped_notices.is_empty());
+
         drop(store);
         fs::remove_dir_all(&dir).unwrap();
     }

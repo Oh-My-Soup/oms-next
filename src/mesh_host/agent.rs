@@ -81,7 +81,8 @@ impl Agent {
             .spawned_by
             .as_ref()
             .map(|starter| starter.node)
-            .filter(|node| *node != record.node_id);
+            .filter(|node| *node != record.node_id)
+            .or(self.guest_of);
         let model = record.model.as_ref().filter(|model| !model.is_empty());
         if guest_of.is_some() && model.is_some() {
             return Err(invalid(
