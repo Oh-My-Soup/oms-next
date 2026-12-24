@@ -126,7 +126,9 @@ fn wait_for_text(ui: &TerminalProgram, text: &str) {
 }
 
 fn quit(mut ui: TerminalProgram) {
-    ui.send(b"\x03");
+    // Ctrl+Q quits unconditionally even if the TUI has not yet drained TurnCompleted after SQLite
+    // committed (whereas a single Ctrl+C cancels an active turn first).
+    ui.send(b"\x11");
     let (status, output) = ui.finish();
     assert!(
         status.success(),
