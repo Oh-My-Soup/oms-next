@@ -234,6 +234,9 @@ async fn export(
                     .map(|live| live.stack.provider_spec.display_name.clone()),
             };
             let text = state.redact(&render(&head, &messages));
+            // Whoever reads the file could write messages that look real.
+            #[cfg(feature = "mesh")]
+            let text = crate::mesh_host::without_mail_codes(&text);
             let what = counted(messages.len() as u64, "message");
             Ok(Some((text, what)))
         }
@@ -246,6 +249,13 @@ async fn export(
             if state.redact(&text) != text {
                 return Err(
                     "the session contains a secret that is in use now. Export it as `.md`, which leaves the secret out"
+                        .to_owned(),
+                );
+            }
+            #[cfg(feature = "mesh")]
+            if state.mesh.has_code_in(&text).await {
+                return Err(
+                    "the session contains the code that marks the messages of its agents, which is in use until this program ends. Export it as `.md`, which leaves the code out"
                         .to_owned(),
                 );
             }
@@ -322,6 +332,36 @@ mod tests {
         assert!(problem.contains("exists already"), "{problem}");
         assert_eq!(fs::read(dir.join("oms-session-7.md")).unwrap(), b"one");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(all(feature = "mesh", feature = "provider-ollama"))]
+    #[tokio::test]
+    async fn an_export_leaves_out_the_code_of_messages() {
+        use oms_frontend_tui::NoticeLevel;
+
+        use crate::tui::test_worker::TestWorker;
+
+        let mut worker = TestWorker::new("export-code");
+        worker.start().await;
+        worker.run("/swarm post main look at the parser").await;
+        worker.prompt("go on").await;
+        worker.answer("/export", NoticeLevel::Success).await;
+        let workspace = worker.dir.join("workspace");
+        let document = fs::read_to_string(workspace.join("oms-session-1.md")).unwrap();
+        assert!(document.contains("look at the parser"), "{document}");
+        assert!(
+            document.contains("Messages from the swarm [[removed]]:"),
+            "{document}"
+        );
+        assert!(!worker.state.mesh.has_code_in(&document).await);
+
+        // Nothing can be taken out of this format.
+        let problem = worker
+            .answer("/export whole.jsonl", NoticeLevel::Error)
+            .await;
+        assert!(problem.contains("Export it as `.md`"), "{problem}");
+        assert!(!workspace.join("whole.jsonl").exists());
+        worker.close().await;
     }
 
     /// Creating a symlink on Windows needs a privilege that a test runner can lack.

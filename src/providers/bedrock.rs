@@ -66,6 +66,30 @@ fn bedrock_account(
     build_account_affinity(&format!("oms-next-bedrock-{tag}"))
 }
 
+/// The region and the base URL that `endpoint` stands for, without `/model/...`. A regional host of
+/// AWS gives only the region.
+///
+/// The endpoint is the one that was chosen, which already includes the one in the environment.
+fn region_and_base_url(endpoint: &str) -> (Option<String>, Option<String>) {
+    let endpoint = endpoint.trim();
+    if endpoint.is_empty() {
+        return (None, None);
+    }
+    let region = extract_aws_regional_bedrock_host_region(endpoint);
+    if region.is_some() {
+        return (region, None);
+    }
+    // A gateway can need the query.
+    let (address, query) = endpoint
+        .split_once('?')
+        .map_or((endpoint, None), |(address, query)| (address, Some(query)));
+    let base = address
+        .rsplit_once("/model/")
+        .map_or(address, |(base, _)| base);
+    let base_url = query.map_or_else(|| base.to_owned(), |query| format!("{base}?{query}"));
+    (None, Some(base_url))
+}
+
 pub(super) fn build_bedrock_provider(
     spec: &ResolvedProviderSpec,
     epochs: LiveEpochFence,
@@ -89,36 +113,7 @@ pub(super) fn build_bedrock_provider(
         guardrail
     });
 
-    // Preserve any AWS regional hostname region BEFORE normalizing `/model/...` away so an
-    // explicit `--endpoint https://bedrock-runtime.eu-west-1.amazonaws.com/model/...` is
-    // never silently downgraded to `us-east-1`.
-    let raw_spec_endpoint = spec.endpoint_url.trim();
-    let explicit_endpoint_region = non_empty_env("AWS_BEDROCK_ENDPOINT")
-        .or_else(|| non_empty_env("BEDROCK_BASE_URL"))
-        .as_deref()
-        .and_then(extract_aws_regional_bedrock_host_region)
-        .or_else(|| extract_aws_regional_bedrock_host_region(raw_spec_endpoint));
-
-    // Derive optional custom base URL if caller overrode endpoint (strip `/model/.../converse-stream`).
-    let custom_base = non_empty_env("AWS_BEDROCK_ENDPOINT")
-        .or_else(|| non_empty_env("BEDROCK_BASE_URL"))
-        .or_else(|| {
-            if raw_spec_endpoint.is_empty() {
-                return None;
-            }
-            if let Some((prefix, _)) = raw_spec_endpoint.split_once("/model/") {
-                if extract_aws_regional_bedrock_host_region(prefix).is_some() {
-                    None
-                } else {
-                    Some(prefix.to_owned())
-                }
-            } else if extract_aws_regional_bedrock_host_region(raw_spec_endpoint).is_some() {
-                None
-            } else {
-                Some(raw_spec_endpoint.to_owned())
-            }
-        });
-
+    let (explicit_endpoint_region, custom_base) = region_and_base_url(&spec.endpoint_url);
     let region = resolve_bedrock_region(
         &spec.model_id,
         explicit_endpoint_region.as_deref(),
@@ -315,6 +310,34 @@ pub(super) fn build_bedrock_provider(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_chosen_endpoint_gives_the_region_or_the_server() {
+        let aws = "https://bedrock-runtime.eu-west-1.amazonaws.com";
+        for (endpoint, region, base_url) in [
+            ("", None, None),
+            (aws, Some("eu-west-1"), None),
+            (
+                "https://bedrock-runtime.eu-west-1.amazonaws.com/model/a/converse-stream",
+                Some("eu-west-1"),
+                None,
+            ),
+            (
+                "https://new.example/x/model/a/converse-stream",
+                None,
+                Some("https://new.example/x"),
+            ),
+            (
+                "https://new.example/x/model/a/converse-stream?tenant=one",
+                None,
+                Some("https://new.example/x?tenant=one"),
+            ),
+            ("https://new.example", None, Some("https://new.example")),
+        ] {
+            let expected = (region.map(str::to_owned), base_url.map(str::to_owned));
+            assert_eq!(region_and_base_url(endpoint), expected, "{endpoint}");
+        }
+    }
 
     #[test]
     fn the_account_name_depends_on_the_profile_and_the_credential_in_the_environment() {

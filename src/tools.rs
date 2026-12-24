@@ -13,25 +13,21 @@
 
 mod assembly;
 mod authority;
-#[cfg(all(
-    feature = "tool-board",
-    any(feature = "frontend-tui", feature = "mesh")
-))]
+#[cfg(feature = "tool-board")]
 mod board_identity;
+#[cfg(feature = "tool-board")]
+mod signed_board;
 
 #[cfg(feature = "tool-board")]
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-#[cfg(feature = "mesh")]
+#[cfg(any(feature = "mesh", feature = "tool-board"))]
 pub(crate) use self::assembly::has_tool_pack;
-#[cfg(all(
-    feature = "tool-board",
-    any(feature = "frontend-tui", feature = "mesh")
-))]
-pub(crate) use self::board_identity::BoardIdentity;
 pub(crate) use self::{assembly::assemble_tools, authority::build_authority_layers};
+#[cfg(feature = "tool-board")]
+pub(crate) use self::{board_identity::BoardIdentity, signed_board::sign_board};
 
 /// Names of the tools that the packs below can register.
 pub(crate) const BUILT_IN_TOOL_IDS: [&str; 15] = [

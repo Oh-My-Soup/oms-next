@@ -53,7 +53,7 @@ use self::{
     live_stack::LiveStackHandle,
     own_turns::OwnTurns,
     session_commands::{announce_session, send_session_list},
-    settings::send_settings,
+    settings::{SettingValue, send_settings},
     stack_switch::SessionTarget,
     startup::{Opening, open_first_session, open_without_runtime},
     ui::Ui,
@@ -164,6 +164,8 @@ struct TuiWorkerState {
     applied_change: u64,
     /// Why it did not work.
     setting_problem: Option<String>,
+    /// Settings in effect that are not in the config file, because it could not be written.
+    unsaved: Vec<SettingValue>,
     sent_settings: Option<SettingsSnapshot>,
 }
 
@@ -340,6 +342,7 @@ pub async fn run_interactive_tui(
         seen_notices: Vec::new(),
         applied_change: 0,
         setting_problem: None,
+        unsaved: Vec::new(),
         sent_settings: None,
     };
     state.current_effort = state.configured_effort();

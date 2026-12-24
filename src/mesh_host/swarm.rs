@@ -182,6 +182,14 @@ impl MeshKeeper {
         }
     }
 
+    /// Whether `text` has the code in it that marks the messages of the open session.
+    #[cfg(feature = "frontend-tui")]
+    pub(crate) async fn has_code_in(&self, text: &str) -> bool {
+        let kept = self.kept.lock().await;
+        kept.as_ref()
+            .is_some_and(|kept| text.contains(&kept.swarm.inbox.code()))
+    }
+
     /// The swarm for a session: the one that runs, or else a new one. If other machines cannot be
     /// reached, it stays in this process. `notices` gets what the user should know.
     pub(crate) async fn swarm_for(

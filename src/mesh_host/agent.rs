@@ -14,7 +14,7 @@ use super::{approvals::NamedApprovals, authority};
 use crate::{
     config::{ApprovalModeChoice, MemoryBackendChoice, OmsNextConfig, ToolPackPreset},
     mesh_options::MeshOptions,
-    providers::{choose_model, resolve_active_provider_spec_with_effort},
+    providers::{choose_model, resolve_target},
     runtime_stack::{RuntimeLaunchOptions, is_denied_tool, workspace_handle},
     tools::has_tool_pack,
 };
@@ -26,10 +26,8 @@ const MAX_DEPTH: usize = 3;
 #[derive(Clone)]
 pub(crate) struct Agent {
     pub(crate) cfg: OmsNextConfig,
-    /// The options that its session was started with.
+    /// The options for its session. What it runs on is pinned in them.
     pub(crate) opts: RuntimeLaunchOptions,
-    /// The provider in use, by the name that selects it.
-    pub(crate) provider: &'static str,
     pub(crate) authority: AuthorityLayers,
     /// Where the main agent asks.
     pub(crate) approvals: Arc<dyn TrustedApprovalChannel>,
@@ -156,29 +154,20 @@ impl Agent {
     }
 
     /// Whether a subagent with this model would use another provider, and so another credential.
-    /// Also true if that cannot be found out.
+    /// Each provider in the catalog has its own. Also true if that cannot be found out.
     pub(super) fn needs_other_provider(&self, model: &str) -> bool {
         let mut subagent = self.clone();
-        subagent.use_model(Some(model)).is_err() || subagent.provider != self.provider
+        subagent.use_model(Some(model)).is_err()
+            || subagent.opts.routing.provider() != self.opts.routing.provider()
     }
 
     /// Use the model that is asked for, or else the one of whoever starts the subagent.
     fn use_model(&mut self, model: Option<&str>) -> Result<(), MeshError> {
-        if let Some(model) = model {
-            choose_model(&mut self.cfg, &mut self.opts, model, Some(self.provider))
-                .map_err(|problem| invalid("model", problem))?;
-        }
-        let spec = resolve_active_provider_spec_with_effort(
-            &self.cfg,
-            self.opts.provider_override.as_deref(),
-            self.opts.model_override.as_deref(),
-            self.opts.endpoint_override.as_deref(),
-            self.opts.thinking_effort_override.as_deref(),
-            self.opts.agent_dir(&self.cfg),
-        )
-        .map_err(|problem| invalid("model", problem))?;
-        self.provider = spec.provider_name();
-        Ok(())
+        let chosen = match model {
+            Some(model) => choose_model(&self.cfg, &mut self.opts, model).map(drop),
+            None => resolve_target(&self.cfg, &self.opts, None).map(drop),
+        };
+        chosen.map_err(|problem| invalid("model", problem))
     }
 
     /// Where this agent asks before it uses a tool, if it is the subagent `name`.
@@ -214,7 +203,7 @@ mod tests {
     use oms_mesh::{address::MemberAddress, identity::MeshIdentity, roster::MemberState};
 
     use super::*;
-    use crate::tools::build_authority_layers;
+    use crate::{providers::Routing, tools::build_authority_layers};
 
     #[test]
     fn denied_or_read_only_agents_do_not_receive_board_memory() {
@@ -252,6 +241,7 @@ mod tests {
                 model_override: Some("first".to_owned()),
                 endpoint_override: None,
                 thinking_effort_override: None,
+                routing: Routing::default(),
                 tools_override: Some(pack),
                 memory_override: None,
                 observer_override: None,
@@ -263,7 +253,6 @@ mod tests {
                 oms_agent_dir: None,
                 mesh: MeshOptions::default(),
             },
-            provider: "ollama",
             authority,
             approvals: Arc::new(DenyAllApprovalChannel::default()),
             #[cfg(feature = "tool-board")]

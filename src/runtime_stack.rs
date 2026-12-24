@@ -33,7 +33,7 @@ use oms_runtime::{
     SessionCoordinatorBuilder, SessionCoordinatorConfig, ToolHost, TurnSummary,
     readonly_workspace_authority_layers,
 };
-use oms_sdk::{CancelSignal, SessionStore, TrustedApprovalChannel};
+use oms_sdk::{CancelSignal, SessionStore, Tool, TrustedApprovalChannel};
 use oms_security_runtime::{
     BrokeredRoot, ConfinedFsCapBroker, DEFAULT_MAX_WRITE_BYTES, LiveEpochFence, LiveEpochs,
     StreamingLiteralRedactor,
@@ -61,7 +61,7 @@ use crate::mesh_host::{Agent, MainMember};
 use crate::{
     config::{self, ExecutionModeChoice, OmsNextConfig, OmsResult},
     mesh_options::MeshSettings,
-    providers::{self, ResolvedProviderSpec, ThinkingDeltaHook},
+    providers::{self, ResolvedProviderSpec, Routing, ThinkingDeltaHook},
     tool_processes::ToolProcesses,
     tools,
 };
@@ -142,6 +142,12 @@ pub(crate) struct ActiveRuntimeStack {
     tool_processes: ToolProcesses,
     observer: ObserverConnection,
     pub provider_spec: ResolvedProviderSpec,
+    /// For the options of the next runtime of this session, so that it runs on the same target.
+    #[cfg_attr(
+        not(any(feature = "frontend-acp", feature = "frontend-tui")),
+        expect(dead_code, reason = "only these start another runtime for a session")
+    )]
+    pub routing: Routing,
     pub redactor: StreamingLiteralRedactor,
     pub active_tool_ids: Vec<String>,
     pub skipped_notices: Vec<String>,
@@ -478,8 +484,11 @@ pub(crate) async fn build_runtime_stack(
 }
 
 #[cfg_attr(
-    not(feature = "mesh"),
-    expect(unused_variables, reason = "only a swarm depends on the role")
+    not(any(feature = "mesh", feature = "tool-board")),
+    expect(
+        unused_variables,
+        reason = "only a swarm and the board depend on the role"
+    )
 )]
 async fn try_build_runtime_stack(
     cfg: &OmsNextConfig,
@@ -566,16 +575,9 @@ async fn try_build_runtime_stack(
     let (session_id, branch_id, should_recover) = choose_session(&session_store, opts).await?;
 
     // 5. Resolve & construct active Slot 1 provider behind scoped credential broker.
-    let effective_agent_dir = opts.agent_dir(cfg);
-
-    let provider_spec = providers::resolve_active_provider_spec_with_effort(
-        cfg,
-        opts.provider_override.as_deref(),
-        opts.model_override.as_deref(),
-        opts.endpoint_override.as_deref(),
-        opts.thinking_effort_override.as_deref(),
-        effective_agent_dir,
-    )?;
+    let resolved = providers::resolve_target(cfg, opts, Some(&epochs))?;
+    let mut routing = opts.routing.clone();
+    routing.pin(resolved.target.clone());
 
     // 6. Find the swarm of the session. The instructions name the code of its messages.
     let mut mesh_notices = Vec::new();
@@ -606,31 +608,30 @@ async fn try_build_runtime_stack(
     let system_instructions = connection.instructions(system_instructions);
 
     let built_provider = providers::build_provider(
-        &provider_spec,
+        resolved,
         epochs.clone(),
         session_store.clone(),
         session_id,
         Some(system_instructions.clone()),
         thinking_hook,
-        effective_agent_dir,
     )?;
 
     // 7. Assemble Slot 3 static + dynamic store tools.
     #[cfg(feature = "mesh")]
     connection.protect_secrets(&built_provider.redactor)?;
-    #[cfg(all(feature = "mesh", feature = "tool-board"))]
+    #[cfg(feature = "tool-board")]
     let board_identity =
         role.board_identity(&opts.data_dir, &opts.workspace, session_id, &preset)?;
-    #[cfg(feature = "mesh")]
-    let adapt = |tool| {
-        connection.adapt(
-            tool,
-            #[cfg(feature = "tool-board")]
-            board_identity.as_ref(),
-        )
+    let adapt = |tool: Arc<dyn Tool>| {
+        #[cfg(feature = "tool-board")]
+        let tool = match &board_identity {
+            Some(identity) => tools::sign_board(tool, identity),
+            None => tool,
+        };
+        #[cfg(feature = "mesh")]
+        let tool = connection.adapt(tool);
+        tool
     };
-    #[cfg(not(feature = "mesh"))]
-    let adapt = std::convert::identity;
 
     let auth_domain = AuthorizationDomain::new(format!(
         "oms-next:session:{}:branch:{}",
@@ -745,6 +746,12 @@ async fn try_build_runtime_stack(
         ));
     }
 
+    #[cfg(feature = "mesh")]
+    let builder = match connection.code_filter() {
+        Some(filter) => builder.with_middleware(filter),
+        None => builder,
+    };
+
     // 12. Create or recover durable SessionCoordinator.
     let started = start_session(
         builder,
@@ -775,8 +782,10 @@ async fn try_build_runtime_stack(
     let swarm = connection.join(
         || Agent {
             cfg: cfg.clone(),
-            opts: opts.clone(),
-            provider: built_provider.spec.provider_name(),
+            opts: RuntimeLaunchOptions {
+                routing: routing.clone(),
+                ..opts.clone()
+            },
             authority: authority_layers,
             approvals: main_approvals,
             #[cfg(feature = "tool-board")]
@@ -794,6 +803,7 @@ async fn try_build_runtime_stack(
         tool_processes: assembled.processes,
         observer: observer.connection,
         provider_spec: built_provider.spec,
+        routing,
         redactor: built_provider.redactor,
         active_tool_ids: assembled.active_tool_ids,
         skipped_notices: assembled.skipped_notices,
@@ -854,6 +864,7 @@ mod tests {
             model_override: Some("test-model".to_owned()),
             endpoint_override: Some("http://127.0.0.1:1".to_owned()),
             thinking_effort_override: None,
+            routing: Routing::default(),
             tools_override: Some(ToolPackPreset::None),
             memory_override: Some(MemoryBackendChoice::Off),
             observer_override: Some(ObserverChoice::Observational),

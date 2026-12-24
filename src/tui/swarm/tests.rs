@@ -338,7 +338,7 @@ async fn the_user_starts_a_subagent_and_sees_what_it_does() {
                 (None, _) => Reply::text(ANSWER),
             },
         );
-    let mut program = Program::start(worker("swarm-user", &model, "mesh")).await;
+    let mut program = Box::pin(Program::start(worker("swarm-user", &model, "mesh"))).await;
     program
         .command("/swarm add Scout --role \"code reader\" find the parser")
         .await;
@@ -346,12 +346,12 @@ async fn the_user_starts_a_subagent_and_sees_what_it_does() {
     let post = program.notice("#main Scout: ").await;
     assert_eq!(post.level, NoticeLevel::Info);
     assert_eq!(post.message, "#main Scout: Looking");
-    let result = program.notice("Scout has finished: ").await;
+    let result = program.notice("Scout has finished:").await;
     assert_eq!(result.level, NoticeLevel::Success);
-    // The second line has a mark, so it does not look like one of the program.
-    assert!(
-        result.message.ends_with("parser.rs.\n│ Line 7."),
-        "{result:?}"
+    // Its lines have a mark, so they do not look like those of the program.
+    assert_eq!(
+        result.message,
+        "Scout has finished:\n│ It is in src/parser.rs.\n│ Line 7."
     );
 
     program.prompt("What did Scout find?").await;
@@ -388,7 +388,7 @@ async fn a_result_starts_a_turn_and_commands_work_beside_it() {
             (None, _) => Reply::text(ANSWER),
         }
     });
-    let mut program = Program::start(worker("swarm-turns", &model, "mesh")).await;
+    let mut program = Box::pin(Program::start(worker("swarm-turns", &model, "mesh"))).await;
     program.prompt("start").await;
     program.turn().await;
     let result = program.notice("Scout has finished: ").await;
@@ -589,9 +589,9 @@ async fn a_subagent_asks_at_the_same_place_with_its_name() {
         } else {
             Arc::new(DenyAllApprovalChannel::default())
         };
-        let mut program = Program::start(worker).await;
+        let mut program = Box::pin(Program::start(worker)).await;
         program.command("/swarm add Scout open a thread").await;
-        let result = program.notice("Scout has finished: ").await;
+        let result = program.notice("Scout has finished:").await;
         let part = if is_allowed {
             "Created thread"
         } else {

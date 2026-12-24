@@ -59,8 +59,16 @@ pub(super) fn has_oms_catalog(agent_dir: &Path) -> bool {
 /// Discover compile-time feature presence and runtime credential/catalog configuration
 /// for all 9 `ProviderKind`s without ever exposing secret values.
 pub fn discover_provider_statuses(oms_agent_dir: Option<&Path>) -> Vec<ProviderStatus> {
-    let resolved_agent_dir = resolve_oms_agent_dir(oms_agent_dir);
-    let catalog_exists = resolved_agent_dir.as_deref().is_some_and(has_oms_catalog);
+    provider_statuses(resolve_oms_agent_dir(oms_agent_dir).as_deref())
+}
+
+/// The same without a look at the catalog.
+pub(super) fn environment_statuses() -> Vec<ProviderStatus> {
+    provider_statuses(None)
+}
+
+fn provider_statuses(agent_dir: Option<&Path>) -> Vec<ProviderStatus> {
+    let catalog_exists = agent_dir.is_some_and(has_oms_catalog);
 
     ProviderKind::ALL
         .into_iter()
@@ -71,26 +79,25 @@ pub fn discover_provider_statuses(oms_agent_dir: Option<&Path>) -> Vec<ProviderS
                     if catalog_exists {
                         #[cfg(feature = "provider-openai")]
                         {
-                            if let Some(dir) = resolved_agent_dir.as_deref() {
-                                match oms_model_catalog::load_live_model_from_agent_dir(
-                                    dir, None, None,
-                                ) {
-                                    Ok(loaded) => (
-                                        true,
-                                        format!(
-                                            "~/.oms/agent/models.yml ({}/{})",
-                                            loaded.profile.provider_id, loaded.profile.model_id
-                                        ),
-                                        loaded.profile.model_id,
+                            let loaded = agent_dir
+                                .and_then(|dir| {
+                                    oms_model_catalog::ModelCatalog::read(dir).ok().flatten()
+                                })
+                                .and_then(|catalog| catalog.load(None, None).ok());
+                            match loaded {
+                                Some(loaded) => (
+                                    true,
+                                    format!(
+                                        "~/.oms/agent/models.yml ({}/{})",
+                                        loaded.profile.provider_id, loaded.profile.model_id
                                     ),
-                                    Err(_) => (
-                                        true,
-                                        "~/.oms/agent/models.yml (cannot be used)".to_owned(),
-                                        base_model,
-                                    ),
-                                }
-                            } else {
-                                (false, "not configured".to_owned(), base_model)
+                                    loaded.profile.model_id,
+                                ),
+                                None => (
+                                    true,
+                                    "~/.oms/agent/models.yml (cannot be used)".to_owned(),
+                                    base_model,
+                                ),
                             }
                         }
                         #[cfg(not(feature = "provider-openai"))]

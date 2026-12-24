@@ -7,6 +7,7 @@ mod value;
 
 use std::{
     collections::{BTreeMap, VecDeque},
+    mem::discriminant,
     path::PathBuf,
 };
 
@@ -16,7 +17,7 @@ use oms_frontend_tui::{
 };
 use tokio::sync::{mpsc, watch};
 
-use self::value::SettingValue;
+pub(super) use self::value::SettingValue;
 use super::{
     TuiWorkerState,
     model_commands::model_name,
@@ -190,6 +191,10 @@ pub(super) async fn save_setting_changes(state: &mut TuiWorkerState, changes: Se
 /// Write settings that are in effect into the config file, and tell the user.
 async fn save_values(state: &mut TuiWorkerState, values: &[SettingValue]) {
     let saved = write_config(state, values);
+    state.unsaved.retain(|old| {
+        let mut new = values.iter();
+        !new.any(|value| discriminant(value) == discriminant(old))
+    });
     let mut what: Vec<String> = values
         .iter()
         .filter_map(SettingValue::confirmation)
@@ -229,6 +234,7 @@ async fn save_values(state: &mut TuiWorkerState, values: &[SettingValue]) {
             let lines: Vec<String> = what.into_iter().chain([text.clone()]).collect();
             state.ui.warning(CODE, lines.join("\n")).await;
             state.setting_problem = Some(text);
+            state.unsaved.extend_from_slice(values);
         }
     }
 }
@@ -253,33 +259,9 @@ pub(super) fn config_path(state: &TuiWorkerState) -> Option<PathBuf> {
     state.config_path.clone().or_else(default_config_path)
 }
 
-/// Keep what `/provider`, `/model` and `/mode` have chosen for this run. The conversation must not
-/// go to another server, and the agent must not get rights back, only because of another setting.
-fn keep_choices(state: &TuiWorkerState, cfg: &mut OmsNextConfig, opts: &mut RuntimeLaunchOptions) {
-    let used = &state.opts;
-    opts.mode_override = used.mode_override;
-    let is_from_launch = used.provider_override == opts.provider_override
-        && used.model_override == opts.model_override
-        && used.endpoint_override == opts.endpoint_override;
-    if is_from_launch {
-        return;
-    }
-    // A model that was chosen without a provider belongs to the one that runs now.
-    opts.provider_override = match &state.active {
-        Some(live) => Some(live.stack.provider_spec.provider_name().to_owned()),
-        None => used.provider_override.clone(),
-    };
-    opts.model_override.clone_from(&used.model_override);
-    opts.endpoint_override.clone_from(&used.endpoint_override);
-    // The endpoint of a config only counts for the provider of the same config.
-    cfg.default_provider.clone_from(&state.cfg.default_provider);
-    cfg.default_model.clone_from(&state.cfg.default_model);
-    cfg.endpoint_override
-        .clone_from(&state.cfg.endpoint_override);
-}
-
-/// Read the config file again. The options of the command line, the choices for this run, the goal
-/// and the session stay. Returns whether the program is ending.
+/// Read the config file again. The options of the command line, the model and the mode in use,
+/// changes that could not be saved, the goal and the session stay. Returns whether the program is
+/// ending.
 pub(super) async fn handle_reload_command(
     state: &mut TuiWorkerState,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -305,7 +287,14 @@ pub(super) async fn handle_reload_command(
     let ignored_yolo = cfg.ignore_project_yolo(Some(&path), &state.opts.workspace);
 
     let mut opts = state.launch.opts.clone();
-    keep_choices(state, &mut cfg, &mut opts);
+    for value in &state.unsaved {
+        value.write_to(&mut cfg);
+        value.clear_override(&mut opts);
+    }
+    // The conversation must not go to another server, and the agent must not get rights back, only
+    // because of another setting.
+    opts.routing = state.opts.routing.clone();
+    opts.mode_override = state.opts.mode_override;
     opts.goal_override.clone_from(&state.opts.goal_override);
     opts.session_id = state.opts.session_id;
     opts.branch_id = state.opts.branch_id;
@@ -337,21 +326,15 @@ pub(super) async fn handle_reload_command(
     let mode = state.mode().as_str();
     let in_use = match &state.active {
         Some(live) => format!(
-            "The model is {} with effort {}, and the mode is {mode}.",
+            "Its settings are in effect, except for the provider, the model and the endpoint: this session stays with {}. `/provider <name>` uses those of the config. The effort is {}, and the mode is {mode}.",
             model_name(&live.stack.provider_spec),
             state.current_effort.as_str()
         ),
-        None => format!("The mode is {mode}."),
+        None => format!("Its settings are in effect. The mode is {mode}."),
     };
     state
         .ui
-        .success(
-            CODE,
-            format!(
-                "Read `{}`. Its settings are in effect. {in_use}",
-                path.display()
-            ),
-        )
+        .success(CODE, format!("Read `{}`. {in_use}", path.display()))
         .await;
     if let Some(notice) = ignored_yolo {
         state.ui.warning("APPROVAL", notice).await;

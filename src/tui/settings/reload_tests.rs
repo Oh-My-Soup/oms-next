@@ -1,6 +1,8 @@
 //! What `/reload` takes from the config file, and what it leaves alone.
 
-use oms_frontend_tui::NoticeLevel;
+use std::fs;
+
+use oms_frontend_tui::{NoticeLevel, SettingKey};
 
 use crate::{
     config::{ApprovalModeChoice, ExecutionModeChoice, OmsNextConfig},
@@ -38,7 +40,8 @@ async fn a_reload_keeps_the_model_and_the_mode_of_this_run_and_names_them() {
     for _ in 0..2 {
         let text = worker.answer("/reload", NoticeLevel::Success).await;
         assert!(text.contains("ollama/second"), "{text}");
-        assert!(text.contains("effort high"), "{text}");
+        assert!(text.contains("effort is high"), "{text}");
+        assert!(text.contains("except for the provider"), "{text}");
         assert!(text.contains("mode is plan"), "{text}");
         let spec = &worker.stack().provider_spec;
         assert_eq!(spec.provider_id, "ollama");
@@ -47,6 +50,58 @@ async fn a_reload_keeps_the_model_and_the_mode_of_this_run_and_names_them() {
         assert_eq!(worker.state.mode(), ExecutionModeChoice::Plan);
         assert_eq!(worker.state.cfg.denied_tools, ["ssh"]);
     }
+    // The config no longer names this server, but the next model of the provider stays on it.
+    worker.answer("/model first", NoticeLevel::Success).await;
+    let spec = &worker.stack().provider_spec;
+    assert_eq!(spec.model_id, "first");
+    assert_eq!(spec.endpoint_url, endpoint);
+    worker.close().await;
+}
+
+/// The user was told that these hold for now, so another reason to read the file does not end them.
+#[tokio::test]
+async fn a_reload_keeps_changes_that_could_not_be_saved() {
+    let mut worker = TestWorker::new("reload-unsaved");
+    // Both come from the command line.
+    for opts in [&mut worker.state.opts, &mut worker.state.launch.opts] {
+        opts.mode_override = Some(ExecutionModeChoice::Normal);
+        opts.approval_mode_override = Some(ApprovalModeChoice::Yolo);
+    }
+    worker.start().await;
+    let path = worker.dir.join("config.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    // Nothing can be written to a folder.
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    for (key, value) in [
+        (SettingKey::ExecutionMode, "plan"),
+        (SettingKey::ApprovalMode, "prompt-all"),
+    ] {
+        let notices = worker.change(key, value).await;
+        let last = notices.last().unwrap();
+        assert!(last.message.contains("only for now"), "{notices:?}");
+    }
+    fs::remove_dir(&path).unwrap();
+    fs::write(&path, text).unwrap();
+
+    let in_use = |worker: &TestWorker| {
+        let state = &worker.state;
+        (state.mode(), state.opts.approval_mode(&state.cfg))
+    };
+    worker.answer("/reload", NoticeLevel::Success).await;
+    let kept = (ExecutionModeChoice::Plan, ApprovalModeChoice::PromptAll);
+    assert_eq!(in_use(&worker), kept);
+
+    // Once a value is saved, the file counts again.
+    worker.change(SettingKey::ExecutionMode, "explore").await;
+    let config = OmsNextConfig {
+        mode: ExecutionModeChoice::Normal,
+        ..worker.saved_config()
+    };
+    config.save_to_path(&path).unwrap();
+    worker.answer("/reload", NoticeLevel::Success).await;
+    let kept = (ExecutionModeChoice::Normal, ApprovalModeChoice::PromptAll);
+    assert_eq!(in_use(&worker), kept);
     worker.close().await;
 }
 

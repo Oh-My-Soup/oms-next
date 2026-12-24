@@ -33,14 +33,14 @@ Every session is saved while you work. Its number is what `-r`, `/resume` and `o
 
 An opened session shows its stored messages, up to the last 1000 of them or 2 MiB of text. The model still gets all of them. If the session was last used in another workspace, a warning says so. It belongs to the current workspace from then on. If a session or branch does not open, the prompts and commands that you have already sent for it are not run, and a notice shows them.
 
-`/export` writes `oms-session-<number>.md` unless you give a path. A name that ends with `.jsonl` gives the whole session in the format of [`session export-v4`](cli.md#sessions). It never replaces a file, and refuses a path outside of the workspace or through a symlink.
+`/export` writes `oms-session-<number>.md` unless you give a path. A name that ends with `.jsonl` gives the whole session in the format of [`session export-v4`](cli.md#sessions). If other agents have written to this one, that waits until the program has ended, because the file would have the code in it that marks their messages. The other format leaves the code out. An export never replaces a file, and refuses a path outside of the workspace or through a symlink.
 
 ### Model and agent
 
 | Command | Action |
 | --- | --- |
 | `/model [target]` | Show the active model, or switch. The target is a model ID, `provider/model[:effort]`, or an effort level |
-| `/provider [name]` | List providers, or switch to one with its default model |
+| `/provider [name]` | List providers, or switch to one, with its model in the config or else its default one |
 | `/effort [level]`, `/think [level]` | Show or set the reasoning effort. `/effort <level> save` also writes it into the config |
 | `/mode [name]` | Show or set the mode: `normal`, `plan` or `explore`. Plan and explore restrict the agent to read-only access |
 | `/plan` | Switch between plan and normal mode |
@@ -88,7 +88,7 @@ These commands also work while the agent works. `/swarm` and `/irc` require the 
 | `/forum upvote <post>`, `/forum downvote <post>` | Vote on a post |
 | `/forum karma [name]` | Show how others have voted on what an agent wrote, or who has the most karma |
 
-The transcript shows in short lines who starts and ends, their results, and what they write. After 60 such lines in a minute it only counts them. Results of your own subagents on this machine are always shown. Messages to you have a limit of their own, 20 in a minute, and `/swarm read` shows the latest ones. From its second line on, every line of such a message begins with `│`. A subagent with the name `you` is shown as `` agent `you` ``.
+The transcript shows in short lines who starts and ends, their results, and what they write. After 60 such lines in a minute it only counts them. What your own subagents on this machine answer to you or your agent is always shown. Messages to you have a limit of their own, 20 in a minute, and `/swarm read` shows the latest ones. Every line of such a message begins with `│`. A subagent with the name `you` is shown as `` agent `you` ``.
 
 A command that needs another machine does not keep you waiting. Its answer appears when it arrives. At most 8 such commands can wait, and they end when the runtime ends, for example when you change the model.
 
@@ -104,7 +104,7 @@ When a subagent is done while the agent has nothing to do, the agent goes on by 
 | `/security`, `/permissions` | Show when you are asked, the [tool rules](cli.md#tool-rules), how far the [swarm](cli.md#subagents) reaches, and the sandbox of the system |
 | `/status` | Show the model, mode, memory, observer, approvals and session |
 | `/doctor` | Show modules, provider, tools and session details |
-| `/reload` | Read the config file again. The session, its goal, the options of the command line and what you chose with `/provider`, `/model` and `/mode` stay. The effort comes from the config again. The answer names the model, effort and mode in use |
+| `/reload` | Read the config file again. The session, its goal, the options of the command line, the mode from `/mode`, and the provider, model and server in use stay. To use another provider or endpoint from the config, choose it with `/provider <name>`. The effort comes from the config again, unless the model was chosen with one. Changes from `/settings` that could not be saved stay too. The answer names the model, effort and mode in use |
 | `/theme [name]` | Change the theme |
 | `/shape [name]` | Change the composer shape |
 | `/copy` | Copy the last answer |

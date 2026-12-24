@@ -151,16 +151,11 @@ mod tests {
                 XaiRegion::Default
             );
             assert_eq!(
-                resolve_endpoint_for_spec(
-                    ProviderKind::Xai,
-                    "grok-4",
-                    Some("https://api.x.ai/v1"),
-                    None
-                ),
+                resolve_endpoint_for_spec(ProviderKind::Xai, "grok-4", Some("https://api.x.ai/v1")),
                 "https://api.x.ai/v1/chat/completions"
             );
             assert_eq!(
-                resolve_endpoint_for_spec(ProviderKind::Xai, "grok-4", None, None),
+                resolve_endpoint_for_spec(ProviderKind::Xai, "grok-4", None),
                 "https://eu-west-1.api.x.ai/v1/chat/completions"
             );
             assert_eq!(

@@ -106,10 +106,15 @@ impl SwarmTool {
     }
 
     async fn run(&self, command: MeshCommand) -> ToolOutput {
-        let is_for_user = matches!(Reach::of(&command), Reach::Credential | Reach::OtherMachine);
-        if self.approves_unseen && is_for_user {
+        let is_for_user = || {
+            matches!(
+                self.reach(&command),
+                Reach::OtherProvider | Reach::Credential | Reach::OtherMachine
+            )
+        };
+        if self.approves_unseen && is_for_user() {
             return failure(
-                "Calls run here without a question, so only the user can use the credential of this node, change the rules of the mesh or start something on another machine. Ask them to do it with `/swarm` in the terminal UI.",
+                "Calls run here without a question, so only the user can use another provider or the credential of this node, change the rules of the mesh or start something on another machine. Ask them to do it with `/swarm` in the terminal UI.",
             );
         }
         let shows_messages = matches!(command, MeshCommand::Read { .. } | MeshCommand::Wait { .. });
@@ -138,6 +143,12 @@ impl SwarmTool {
         };
         match swarm.node().execute(&self.member, command).await {
             Ok(output) => {
+                // The message that ends a wait does not come through the inbox.
+                let sender = output.data.pointer("/message/from");
+                let sender = sender.and_then(Value::as_str);
+                if let Some(Ok(sender)) = sender.map(str::parse) {
+                    self.inbox.heard_from(&sender);
+                }
                 let text = shortened(output.text, MAX_OUTPUT_BYTES);
                 ToolOutput::text(if shows_messages {
                     self.inbox.as_mail(&text)
@@ -295,9 +306,20 @@ impl Tool for SwarmTool {
 
 #[cfg(test)]
 mod tests {
-    use oms_mesh::one::{MeshOne, MeshOneConfig};
+    use std::path::Path;
+
+    use oms_contracts::SessionId;
+    use oms_mesh::{
+        channels::{MemberSpec, OutgoingMessage},
+        one::{MeshOne, MeshOneConfig},
+        text::Label,
+    };
 
     use super::*;
+    use crate::{
+        mesh_host::{relayed_turns::Permit, swarm::MeshKeeper},
+        mesh_options::{MeshReach, MeshSettings},
+    };
 
     fn reach(arguments: &Value) -> Reach {
         Reach::of(&parse(arguments).unwrap_or_else(|error| panic!("{arguments}: {error}")))
@@ -384,6 +406,11 @@ mod tests {
                         json!({"op": "post", "to": "laptop/main", "text": "hi"}),
                         false,
                     ),
+                    // Nobody knows which provider that is.
+                    (
+                        json!({"op": "add", "member": "Scout", "model": "a/b", "task": "look"}),
+                        true,
+                    ),
                 ] {
                     let output = tool.run(parse(&arguments).unwrap()).await;
                     let text = format!("{:?}", output.content_blocks);
@@ -396,6 +423,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The user follows the notice about the limit and writes to a subagent that waits for them.
+    #[tokio::test]
+    async fn a_message_that_ends_a_wait_lets_the_subagents_go_on() {
+        let settings = MeshSettings {
+            reach: MeshReach::Process,
+            node_name: None,
+        };
+        let (session, dir) = (SessionId::new(1), Path::new("unused"));
+        let keeper = MeshKeeper::default();
+        let swarm = keeper
+            .swarm_for(session, settings, dir, &mut Vec::new())
+            .await
+            .unwrap();
+        let bus = swarm.bus();
+        let name: MemberId = "Scout".parse().unwrap();
+        let _scout = bus
+            .register(MemberSpec::worker(name.clone(), Label::default()))
+            .unwrap();
+        let operator = bus.register(MemberSpec::operator()).unwrap();
+        // Nobody waits while no other member works.
+        let main = bus.register(MemberSpec::main()).unwrap();
+        main.begin_turn().unwrap();
+        let relayed = swarm.host().relayed();
+        while relayed.request() == Permit::Granted {}
+        let inbox = Inbox::new(bus.clone(), name.clone(), Arc::clone(&relayed)).unwrap();
+        let weak = Arc::downgrade(&swarm);
+        let [tool, _] = SwarmTool::under_both_names(&weak, &Arc::new(inbox), &name, "", false);
+
+        let wait = parse(&json!({"op": "wait", "seconds": 20})).unwrap();
+        let text = "go on".parse().unwrap();
+        let message = OutgoingMessage::new("Scout".parse().unwrap(), text);
+        let (output, sent) = tokio::join!(tool.run(wait), operator.send(message));
+        sent.unwrap();
+        let text = format!("{:?}", output.content_blocks);
+        assert!(text.contains("go on"), "{text}");
+        assert_eq!(relayed.request(), Permit::Granted);
     }
 
     #[tokio::test]

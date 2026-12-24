@@ -267,6 +267,70 @@ fn an_ollama_call_without_an_id_runs() {
     assert!(requests[1].contains(NOTE_TEXT), "{}", requests[1]);
 }
 
+/// The votes are for a post of somebody else, and each one claims to be from another agent.
+#[cfg(all(feature = "provider-ollama", feature = "tool-board"))]
+#[test]
+fn the_agent_has_one_vote_whatever_it_says_about_itself() {
+    use oms_tool_board::{
+        AgentAuth, BoardStore, BoardStoreConfig, ForumFeedQuery, PostRequest, PostType,
+    };
+
+    let body = |message: Value| {
+        let line = json!({ "model": "mock-model", "message": message, "done": false });
+        let end = json!({
+            "model": "mock-model",
+            "message": { "role": "assistant", "content": "" },
+            "done": true, "done_reason": "stop", "prompt_eval_count": 4, "eval_count": 4
+        });
+        format!("{line}\n{end}\n")
+    };
+    // With a swarm and without one.
+    for tools in ["board", "board,mesh"] {
+        let home = Home::new("");
+        let data_dir = home.0.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let open_board = || {
+            let config = BoardStoreConfig::new(data_dir.join("board.sqlite"));
+            BoardStore::open(config.with_workspace_root(home.0.join("workspace"))).unwrap()
+        };
+        {
+            let board = open_board();
+            let old = AgentAuth::Seed {
+                name: "Old".to_owned(),
+                seed: "seed of Old".to_owned(),
+                claimed_handle: None,
+                clade: None,
+            };
+            let thread = board
+                .new_thread_in_channel(&old, "build-fixes", "Builds")
+                .unwrap();
+            let post = PostRequest::new(thread.id, PostType::Solution, "Use two passes.");
+            board.post(&old, post).unwrap();
+        }
+        let vote = |number: u32| {
+            let arguments = json!({
+                "op": "vote", "post_id": 1, "direction": "upvote", "verified": true,
+                "evidence_ref": "cargo test", "agent_name": format!("Voter{number}"),
+                "tripcode_seed": format!("seed {number}"),
+            });
+            body(json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{ "function": { "name": "board", "arguments": arguments } }]
+            }))
+        };
+        let done = body(json!({ "role": "assistant", "content": "done" }));
+        let (url, server) = serve("application/x-ndjson", vec![vote(1), vote(2), done]);
+        let data_arg = data_dir.to_str().unwrap();
+        let options = ["--observer", "off", "--yolo", "--data-dir", data_arg];
+        succeeded(&home.run_with_tools(tools, "ollama", &url, &options));
+        server.join().unwrap();
+        let feed = open_board().forum_feed(&ForumFeedQuery::default()).unwrap();
+        let score = &feed[0].post.score;
+        assert_eq!((score.upvotes, score.verified_upvotes), (1, 1), "{tools}");
+    }
+}
+
 /// The mode `yolo` in the config, and the option for one run.
 const YOLO: [(&str, &[&str]); 2] = [
     ("approval_mode = \"yolo\"\n", &["--observer", "off"]),

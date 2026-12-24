@@ -1,9 +1,20 @@
 //! Whose session a runtime is for: the agent that the user talks to, or one of its subagents.
 
+#[cfg(feature = "tool-board")]
+use std::path::Path;
+
+#[cfg(feature = "tool-board")]
+use oms_contracts::SessionId;
+
 #[cfg(feature = "mesh")]
 use super::swarm_connection::SubagentSession;
 #[cfg(feature = "mesh")]
 pub(crate) use crate::mesh_host::MeshKeeper;
+#[cfg(feature = "tool-board")]
+use crate::{
+    config::{OmsResult, ToolPackPreset},
+    tools::{BoardIdentity, has_tool_pack},
+};
 
 /// Without the module `mesh` there is no swarm that somebody has to keep.
 #[cfg(not(feature = "mesh"))]
@@ -40,4 +51,34 @@ pub(crate) enum StackRole<'a> {
     /// An agent that another one has started.
     #[cfg(feature = "mesh")]
     Subagent(&'a SubagentSession),
+}
+
+#[cfg(feature = "tool-board")]
+impl StackRole<'_> {
+    /// Who the agent is on the board, if its pack has one. It cannot choose that, so it has one
+    /// vote on each post.
+    pub(super) fn board_identity(
+        self,
+        data_dir: &Path,
+        workspace: &Path,
+        session_id: SessionId,
+        preset: &ToolPackPreset,
+    ) -> OmsResult<Option<BoardIdentity>> {
+        match self {
+            Self::Main(..) if has_tool_pack(preset, "board") => BoardIdentity::derive(
+                data_dir,
+                "main",
+                &[
+                    "oms-next main agent",
+                    &workspace.to_string_lossy(),
+                    &session_id.as_u64().to_string(),
+                ],
+            )
+            .map(Some)
+            .map_err(|error| format!("the agent has no name on the board: {error}")),
+            Self::Main(..) => Ok(None),
+            #[cfg(feature = "mesh")]
+            Self::Subagent(session) => Ok(session.board_identity.clone()),
+        }
+    }
 }

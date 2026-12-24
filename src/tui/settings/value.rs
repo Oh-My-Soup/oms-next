@@ -14,7 +14,7 @@ use crate::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum SettingValue {
+pub(in crate::tui) enum SettingValue {
     ApprovalMode(ApprovalModeChoice),
     ShellSandbox(ShellSandboxChoice),
     BrowserPublicSubresources(bool),
