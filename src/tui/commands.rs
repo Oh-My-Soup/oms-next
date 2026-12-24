@@ -4,6 +4,7 @@ use tokio::sync::watch;
 
 use super::{
     TuiWorkerState,
+    actions::{send_rewind_entries, send_tree_nodes},
     export::handle_export_command,
     live_stack::LiveStackHandle,
     model_commands::{handle_effort_command, handle_model_command, handle_provider_command},
@@ -71,7 +72,11 @@ pub(super) async fn handle_runtime_command(
         "/fork" => return Box::pin(handle_fork_command(state, arg, shutdown_rx)).await,
         "/reload" => return Box::pin(handle_reload_command(state, shutdown_rx)).await,
         "/rename" => handle_rename_command(state, arg).await,
-        "/tree" => handle_tree_command(state).await,
+        "/tree" => {
+            handle_tree_command(state).await;
+            send_tree_nodes(state).await;
+        }
+        "/rewind" => send_rewind_entries(state).await,
         "/session" => handle_session_command(state).await,
         "/export" => handle_export_command(state, arg).await,
         "/context" => handle_context_command(state).await,

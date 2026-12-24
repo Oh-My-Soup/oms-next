@@ -66,7 +66,9 @@ impl SettingChanges {
         while let Some(request) = waiting.pop_front().or_else(|| requests.try_recv().ok()) {
             match request {
                 WorkerRequest::ChangeSetting { key, change } => self.add(key, change),
-                other @ (WorkerRequest::Prompt(_) | WorkerRequest::Command(_)) => {
+                other @ (WorkerRequest::Prompt(_)
+                | WorkerRequest::Command(_)
+                | WorkerRequest::Action(_)) => {
                     waiting.push_front(other);
                     return;
                 }
@@ -284,7 +286,16 @@ pub(super) async fn handle_reload_command(
         }
     };
     state.launch.apply_look(&mut cfg);
-    let ignored_yolo = cfg.ignore_project_yolo(Some(&path), &state.opts.workspace);
+    let mut security_notices = cfg.sanitize_workspace_config(Some(&path), &state.opts.workspace);
+    match cfg.apply_project_config(&state.opts.workspace) {
+        Ok(report) => security_notices.extend(report.notices()),
+        Err(problem) => {
+            let text =
+                format!("The project config was not read, so nothing has changed: {problem}");
+            state.ui.error(CODE, text).await;
+            return false;
+        }
+    }
 
     let mut opts = state.launch.opts.clone();
     for value in &state.unsaved {
@@ -336,7 +347,7 @@ pub(super) async fn handle_reload_command(
         .ui
         .success(CODE, format!("Read `{}`. {in_use}", path.display()))
         .await;
-    if let Some(notice) = ignored_yolo {
+    for notice in security_notices {
         state.ui.warning("APPROVAL", notice).await;
     }
     false

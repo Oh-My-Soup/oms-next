@@ -6,12 +6,14 @@
 
 #![forbid(unsafe_code)]
 
+mod actions;
 mod clipboard;
 mod commands;
 mod export;
 #[cfg(feature = "tool-board")]
 mod forum;
 mod history;
+mod host_ui;
 mod live_stack;
 mod model_commands;
 mod own_turns;
@@ -36,20 +38,28 @@ mod ui;
 mod usage;
 mod worker;
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use oms_contracts::{BranchId, RunId, SessionHeader, SessionId};
 use oms_frontend_tui::{
     ComposerShapeId, InteractiveRuntimeUpdate, InteractiveTuiSession, OmsTheme, SettingsSnapshot,
-    ThinkingEffort, TrustedTuiApprovalChannel, UiChromeConfig, WorkerRequest,
+    ThinkingEffort, TrustedTuiApprovalChannel, UiChromeConfig, UntrustedFrontendUiHandle,
+    WorkerRequest,
 };
 use oms_platform_user::home_dir;
 use oms_runtime::AutoApproveTrustedChannel;
 use oms_sdk::TrustedApprovalChannel;
 use tokio::sync::{mpsc, watch};
 
+pub use self::host_ui::{HostUiBroker, MAX_PENDING_HOST_UI_REQUESTS};
 use self::{
     clipboard::run_clipboard,
+    host_ui::run_host_ui_router,
     live_stack::LiveStackHandle,
     own_turns::OwnTurns,
     session_commands::{announce_session, send_session_list},
@@ -167,6 +177,12 @@ struct TuiWorkerState {
     /// Settings in effect that are not in the config file, because it could not be written.
     unsaved: Vec<SettingValue>,
     sent_settings: Option<SettingsSnapshot>,
+    /// Last non-empty user prompt submitted in this session (backing `RetryLastTurn`).
+    last_user_prompt: Option<String>,
+    /// Operator-attached labels on conversation tree entry IDs (`/tree`).
+    tree_labels: BTreeMap<u64, String>,
+    /// Operator-pinned session IDs in the `/resume` picker.
+    pinned_sessions: BTreeSet<SessionId>,
 }
 
 impl TuiWorkerState {
@@ -299,15 +315,21 @@ pub async fn run_interactive_tui(
         shape,
     };
     flags.apply_look(&mut cfg);
-    let ignored_yolo = cfg.ignore_project_yolo(config_path.as_deref(), &opts.workspace);
+    let mut security_notices =
+        cfg.sanitize_workspace_config(config_path.as_deref(), &opts.workspace);
+    let project_report = cfg.apply_project_config(&opts.workspace)?;
+    security_notices.extend(project_report.notices());
     // This fails before the terminal changes.
     let origin = match session {
         FirstSession::Open(request) => Some(choose_session(request, &mut opts)?),
         FirstSession::Choose => None,
     };
 
-    let (approval_channel, approval_driver, _untrusted_ui_handle) =
+    let (approval_channel, approval_driver, _unused_untrusted_handle) =
         TrustedTuiApprovalChannel::new_isolated(32, APPROVAL_LIMIT);
+    // R16: physically separated non-security HostUiRequest/HostUiResponse channel.
+    let (untrusted_ui_handle, host_ui_rx) = UntrustedFrontendUiHandle::new_channel(32);
+    let host_ui_broker = HostUiBroker::new();
     let approval_impl: Arc<dyn TrustedApprovalChannel> = if opts.auto_approve {
         Arc::new(AutoApproveTrustedChannel)
     } else {
@@ -344,6 +366,9 @@ pub async fn run_interactive_tui(
         setting_problem: None,
         unsaved: Vec::new(),
         sent_settings: None,
+        last_user_prompt: None,
+        tree_labels: BTreeMap::new(),
+        pinned_sessions: BTreeSet::new(),
     };
     state.current_effort = state.configured_effort();
     let (git_branch, git_dirty) = detect_git_status(&state.opts.workspace).await;
@@ -362,15 +387,22 @@ pub async fn run_interactive_tui(
     };
     // The interface shows what this sends in its first frame.
     let must_choose = !start(&mut state, origin, &mut shutdown_rx).await;
-    if let Some(notice) = ignored_yolo {
-        state.ui.warning("APPROVAL", notice).await;
+    for notice in security_notices {
+        state.ui.warning("SECURITY", notice).await;
     }
     send_settings(&mut state).await;
 
+    let host_ui_shutdown_rx = shutdown_rx.clone();
     let worker_handle = tokio::spawn(run_worker(state, request_rx, shutdown_rx));
     let clipboard_handle = tokio::spawn(run_clipboard(clipboard_rx, ui));
+    let host_ui_handle = tokio::spawn(run_host_ui_router(
+        host_ui_rx,
+        host_ui_broker,
+        host_ui_shutdown_rx,
+    ));
     let mut tui_session =
         InteractiveTuiSession::new(chrome, approval_driver, update_rx, unused_prompt_tx)
+            .with_untrusted_ui_handle(untrusted_ui_handle)
             .with_worker_request_tx(request_tx)
             .with_turn_cancel_tx(turn_cancel_tx)
             .with_clipboard_tx(clipboard_tx);
@@ -392,6 +424,7 @@ pub async fn run_interactive_tui(
     drop(tui_session);
     shutdown_tx.send_replace(true);
     clipboard_handle.abort();
+    host_ui_handle.abort();
     let abort_handle = worker_handle.abort_handle();
     match tokio::time::timeout(CANCELLED_TURN_LIMIT + SESSION_SAVE_LIMIT, worker_handle).await {
         Ok(Ok(notice)) => print_notices(notice.as_slice()),

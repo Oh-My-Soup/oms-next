@@ -5,7 +5,12 @@ mod ollama;
 #[path = "../../tests/support/ollama_server.rs"]
 pub(super) mod ollama_server;
 
-use std::{fs, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::PathBuf,
+    sync::Arc,
+};
 
 use oms_frontend_tui::{
     InteractiveRuntimeUpdate, NoticeLevel, SettingChange, SettingKey, SettingsSnapshot,
@@ -120,6 +125,9 @@ impl TestWorker {
             setting_problem: None,
             unsaved: Vec::new(),
             sent_settings: None,
+            last_user_prompt: None,
+            tree_labels: BTreeMap::new(),
+            pinned_sessions: BTreeSet::new(),
         };
         Self {
             dir,
