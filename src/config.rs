@@ -30,9 +30,7 @@ use oms_platform_user::{canonicalize, config_home, home_dir};
 use oms_store::project_context_scope;
 use serde::{Deserialize, Serialize};
 
-pub use self::project::{
-    MAX_PROJECT_CONFIG_BYTES, PROJECT_CONFIG_REL_PATH, ProjectConfigRejection, ProjectConfigReport,
-};
+pub use self::project::{ProjectConfigRejection, ProjectConfigReport};
 use crate::tool_config::{DebugAdapterConfig, LanguageServerConfig};
 
 /// Whether shell commands can run in a sandbox on this system.

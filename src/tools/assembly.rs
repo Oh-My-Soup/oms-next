@@ -463,14 +463,13 @@ fn register(
             feature = "tool-browser",
             feature = "tool-dap",
             feature = "tool-lsp",
-            feature = "tool-mcp-bridge",
             feature = "tool-shell",
             feature = "tool-ssh"
         )
     )),
     expect(
         unused_variables,
-        reason = "only specific tool packs use data_dir, epochs, redactor, or config"
+        reason = "only specific tool packs use data_dir, epochs, redactor, config, or automatic_approval"
     )
 )]
 pub(crate) async fn assemble_tools(

@@ -23,7 +23,7 @@ use super::wait_for_shutdown;
 use crate::config::OmsResult;
 
 /// Maximum concurrent in-flight non-security `HostUiRequest` dialogs (`CS-37`).
-pub const MAX_PENDING_HOST_UI_REQUESTS: usize = 64;
+const MAX_PENDING_HOST_UI_REQUESTS: usize = 64;
 
 /// Bounded R16-isolated broker matching `HostUiRequest` prompts with `HostUiResponse` replies
 /// arriving from [`oms_frontend_tui::UntrustedFrontendUiHandle`].
@@ -147,24 +147,28 @@ impl Drop for PendingRequestGuard<'_> {
 /// commands and non-security dialogs can dispatch [`HostUiRequest`] prompts isolated from `R16`
 /// approvals.
 #[derive(Debug, Clone)]
-pub struct HostUiPort {
+pub(super) struct HostUiPort {
     broker: Arc<HostUiBroker>,
     updates: mpsc::Sender<InteractiveRuntimeUpdate>,
 }
 
 impl HostUiPort {
     /// Bind `broker` to `updates` for dispatching non-security [`HostUiRequest`] dialogs.
-    pub fn new(broker: Arc<HostUiBroker>, updates: mpsc::Sender<InteractiveRuntimeUpdate>) -> Self {
+    pub(super) fn new(
+        broker: Arc<HostUiBroker>,
+        updates: mpsc::Sender<InteractiveRuntimeUpdate>,
+    ) -> Self {
         Self { broker, updates }
     }
 
     /// Borrow the underlying [`HostUiBroker`].
-    pub const fn broker(&self) -> &Arc<HostUiBroker> {
+    #[cfg(all(test, feature = "provider-ollama"))]
+    pub(super) const fn broker(&self) -> &Arc<HostUiBroker> {
         &self.broker
     }
 
     /// Dispatch a non-security [`HostUiRequest`] to the TUI and await its [`HostUiResponse`].
-    pub async fn request(
+    pub(super) async fn request(
         &self,
         request: HostUiRequest,
         timeout: Duration,
@@ -175,7 +179,7 @@ impl HostUiPort {
     }
 
     /// Dismiss all pending non-security dialogs on worker shutdown.
-    pub fn dismiss_all(&self) {
+    pub(super) fn dismiss_all(&self) {
         self.broker.dismiss_all();
     }
 }

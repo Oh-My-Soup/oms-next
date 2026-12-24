@@ -39,10 +39,10 @@ use super::{
 use crate::tool_config::{DebugAdapterConfig, LanguageServerConfig};
 
 /// Relative path of the optional project-local configuration file inside a workspace.
-pub const PROJECT_CONFIG_REL_PATH: &str = ".oms/config.toml";
+const PROJECT_CONFIG_REL_PATH: &str = ".oms/config.toml";
 
 /// Hard upper bound on `.oms/config.toml` file size (`CS-37`, 256 KiB).
-pub const MAX_PROJECT_CONFIG_BYTES: u64 = 256 * 1024;
+const MAX_PROJECT_CONFIG_BYTES: u64 = 256 * 1024;
 
 /// Built-in themes accepted from project config.
 const ALLOWED_THEMES: &[&str] = &["dark", "light", "alabaster", "amethyst"];

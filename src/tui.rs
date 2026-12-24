@@ -56,10 +56,10 @@ use oms_runtime::AutoApproveTrustedChannel;
 use oms_sdk::TrustedApprovalChannel;
 use tokio::sync::{mpsc, watch};
 
-pub use self::host_ui::{HostUiBroker, HostUiPort, MAX_PENDING_HOST_UI_REQUESTS};
+pub use self::host_ui::HostUiBroker;
 use self::{
     clipboard::run_clipboard,
-    host_ui::run_host_ui_router,
+    host_ui::{HostUiPort, run_host_ui_router},
     live_stack::LiveStackHandle,
     own_turns::OwnTurns,
     session_commands::{announce_session, send_session_list},

@@ -673,8 +673,9 @@ mod tests {
     use super::*;
     use crate::tui::test_worker::{TestWorker, notices};
 
+    // Verifies R13 inline-shell policy boundaries and R16 host-UI channel isolation.
     #[tokio::test]
-    async fn inline_shell_and_worker_host_ui_actions_enforce_r13_and_r16_boundaries() {
+    async fn inline_shell_and_worker_host_ui_actions_enforce_policy_and_channel_isolation() {
         let mut worker = TestWorker::new("tui-actions");
         let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
 

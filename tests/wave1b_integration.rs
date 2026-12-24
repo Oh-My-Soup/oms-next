@@ -174,8 +174,9 @@ fn allow_home_still_fails_closed_when_data_dir_resides_inside_workspace() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+// Verifies Wave 1A sibling module registration (auth, context-discovery, provider-copilot, tool-web).
 #[test]
-fn wave1a_sibling_modules_are_registered_in_module_provider_and_tool_catalogs() {
+fn optional_sibling_modules_are_registered_in_module_provider_and_tool_catalogs() {
     let modules = all_module_entries();
     assert_eq!(modules.len(), 30);
     for feature in ["auth", "context-discovery", "provider-copilot", "tool-web"] {

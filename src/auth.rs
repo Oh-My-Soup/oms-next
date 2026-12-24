@@ -91,38 +91,40 @@ use crate::modules::format_enable_hint;
 use crate::providers::ProviderKind;
 
 /// File name of the encrypted SQLite credential database inside `data_dir`.
-pub const AUTH_DB_FILENAME: &str = "agent.db";
+const AUTH_DB_FILENAME: &str = "agent.db";
 
 /// Subdirectory inside `data_dir` storing the private vault key when OS keychain is unused.
-pub const AUTH_VAULT_DIRNAME: &str = "vault";
+#[cfg(feature = "auth")]
+const AUTH_VAULT_DIRNAME: &str = "vault";
 
 /// Default path of the encrypted credential database inside `data_dir`.
-pub fn default_auth_db_path(data_dir: &Path) -> PathBuf {
+fn default_auth_db_path(data_dir: &Path) -> PathBuf {
     data_dir.join(AUTH_DB_FILENAME)
 }
 
 /// Default path of the private vault key directory inside `data_dir`.
-pub fn default_vault_dir(data_dir: &Path) -> PathBuf {
+#[cfg(feature = "auth")]
+fn default_vault_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(AUTH_VAULT_DIRNAME)
 }
 
 /// Non-secret summary of the encrypted credential store for `oms-next doctor` and `oms-next auth`.
 #[derive(Debug, Clone, Serialize)]
-pub struct AuthStoreSummary {
-    pub compiled: bool,
-    pub db_path: PathBuf,
-    pub initialized: bool,
-    pub credential_count: usize,
-    pub providers: Vec<String>,
+pub(crate) struct AuthStoreSummary {
+    pub(crate) compiled: bool,
+    pub(crate) db_path: PathBuf,
+    pub(crate) initialized: bool,
+    pub(crate) credential_count: usize,
+    pub(crate) providers: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub key_fingerprint: Option<String>,
+    pub(crate) key_fingerprint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+    pub(crate) error: Option<String>,
 }
 
 /// Map an `oms-next` [`ProviderKind`] to its canonical `oms-auth` [`ProviderId`], if supported.
 #[cfg(feature = "auth")]
-pub fn provider_id_for_kind(kind: ProviderKind) -> Option<ProviderId> {
+fn provider_id_for_kind(kind: ProviderKind) -> Option<ProviderId> {
     match kind {
         ProviderKind::OpenAi => ProviderId::new("openai").ok(),
         ProviderKind::Anthropic => Some(ProviderId::anthropic()),
@@ -164,7 +166,7 @@ pub fn open_credential_store(
 
 /// Open an existing `agent.db` read/write without creating a new database if none exists yet.
 #[cfg(feature = "auth")]
-pub fn open_existing_credential_store(
+pub(crate) fn open_existing_credential_store(
     data_dir: &Path,
     workspace: Option<&Path>,
 ) -> OmsResult<Option<CredentialStore>> {
@@ -177,7 +179,7 @@ pub fn open_existing_credential_store(
 
 /// Inspect non-secret metadata for all active credentials in `data_dir/agent.db`.
 #[cfg(feature = "auth")]
-pub fn list_stored_credentials(
+fn list_stored_credentials(
     data_dir: &Path,
     provider_filter: Option<&ProviderId>,
 ) -> OmsResult<Vec<StoredCredentialMeta>> {
@@ -293,7 +295,7 @@ pub(crate) fn select_and_register_provider_credential(
 }
 
 /// Produce a secret-free [`AuthStoreSummary`] for diagnostics (`oms-next doctor`, `oms-next auth`).
-pub fn inspect_auth_store(data_dir: &Path) -> AuthStoreSummary {
+pub(crate) fn inspect_auth_store(data_dir: &Path) -> AuthStoreSummary {
     let db_path = default_auth_db_path(data_dir);
     #[cfg(feature = "auth")]
     {
