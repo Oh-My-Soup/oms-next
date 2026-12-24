@@ -13,6 +13,8 @@
 
 #![forbid(unsafe_code)]
 
+mod project;
+
 use std::{
     fs,
     io::ErrorKind,
@@ -26,6 +28,9 @@ use oms_platform_user::{canonicalize, config_home, home_dir};
 use oms_store::project_context_scope;
 use serde::{Deserialize, Serialize};
 
+pub use self::project::{
+    MAX_PROJECT_CONFIG_BYTES, PROJECT_CONFIG_REL_PATH, ProjectConfigRejection, ProjectConfigReport,
+};
 use crate::tool_config::{DebugAdapterConfig, LanguageServerConfig};
 
 /// Whether shell commands can run in a sandbox on this system.
@@ -255,6 +260,26 @@ impl ToolPackPreset {
     }
 }
 
+/// User-level MCP discovery consent and allowlist settings (`[mcp]` in `config.toml`).
+///
+/// `enable_project_config` defaults to `false` (fail closed, `R13`) and can NEVER be escalated by
+/// `.oms/config.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpUserConfig {
+    /// Explicit user opt-in to load workspace-local `.mcp.json` / `.oms/mcp.json` files (`R13`).
+    #[serde(default)]
+    pub enable_project_config: bool,
+    /// Optional explicit MCP server allowlist.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub only_mcp: Vec<String>,
+}
+
+impl McpUserConfig {
+    fn is_default(&self) -> bool {
+        !self.enable_project_config && self.only_mcp.is_empty()
+    }
+}
+
 /// Persistent user configuration saved at `~/.config/oms-next/config.toml` (secret-free).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OmsNextConfig {
@@ -345,6 +370,18 @@ pub struct OmsNextConfig {
     /// a tailored lean binary containing only `enabled_modules`.
     #[serde(default)]
     pub source_dir: Option<String>,
+    /// User-level explicit opt-in permitting `$HOME` as a workspace root ONLY when `data_dir`
+    /// still resides strictly outside `$HOME`. Defaults to `false` (`R13`) and can NEVER be
+    /// escalated by `.oms/config.toml`.
+    #[serde(default)]
+    pub allow_home: bool,
+    /// Optional user-level OMS host data directory override. Can NEVER be set or redirected by
+    /// `.oms/config.toml` (`R13`/`R19`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_dir: Option<String>,
+    /// User-level MCP bridge discovery settings (`R13`). TOML tables must come after all plain values.
+    #[serde(default, skip_serializing_if = "McpUserConfig::is_default")]
+    pub mcp: McpUserConfig,
     /// Language servers for the `lsp` tool. TOML tables must come after all plain values.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub language_servers: Vec<LanguageServerConfig>,
@@ -417,6 +454,9 @@ impl Default for OmsNextConfig {
             composer_shape: default_shape(),
             oms_agent_dir: None,
             source_dir: None,
+            allow_home: false,
+            data_dir: None,
+            mcp: McpUserConfig::default(),
             language_servers: Vec::new(),
             debug_adapters: Vec::new(),
         }
@@ -651,6 +691,13 @@ fn is_in_workspace(path: &Path, workspace: &Path) -> bool {
     path_is_inside_workspace(path, &workspace)
 }
 
+/// Crate-internal helper enforcing that host-private stores (such as `agent.db` or vault keys)
+/// never reside inside a project workspace (`R13`, `R19`).
+#[cfg(feature = "auth")]
+pub(crate) fn path_inside_workspace(path: &Path, workspace: &Path) -> bool {
+    is_in_workspace(path, workspace)
+}
+
 /// Default config file path (`$XDG_CONFIG_HOME/oms-next/config.toml` or
 /// `~/.config/oms-next/config.toml`, on Windows `%APPDATA%\oms-next\config.toml`).
 pub(crate) fn default_config_path() -> Option<PathBuf> {
@@ -677,6 +724,19 @@ pub fn resolve_workspace_policy(
     workspace: &Path,
     data_dir: &Path,
     explicit_data_dir: bool,
+) -> OmsResult<(ExecutionContextScope, bool)> {
+    resolve_workspace_policy_with_allow_home(workspace, data_dir, explicit_data_dir, false)
+}
+
+/// Like [`resolve_workspace_policy`], with an explicit user-level `allow_home` opt-in (`R13`).
+///
+/// Even when `allow_home` is `true`, a `data_dir` residing inside `$HOME` (or inside `workspace`)
+/// ALWAYS fails closed so tools can never touch `grants.sqlite`, `sessions.sqlite`, or `agent.db`.
+pub fn resolve_workspace_policy_with_allow_home(
+    workspace: &Path,
+    data_dir: &Path,
+    explicit_data_dir: bool,
+    allow_home: bool,
 ) -> OmsResult<(ExecutionContextScope, bool)> {
     let canonical_ws = resolve_for_containment(workspace).ok_or_else(|| {
         format!(
@@ -711,6 +771,9 @@ pub fn resolve_workspace_policy(
         ));
     }
     if home.as_ref() == Some(&canonical_ws) {
+        if allow_home && !data_inside_ws {
+            return Ok((ExecutionContextScope::UserGlobal, true));
+        }
         return Ok((ExecutionContextScope::UserGlobal, false));
     }
     if data_inside_ws {
