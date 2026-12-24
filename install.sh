@@ -30,6 +30,7 @@ ALL_PROVIDER_FEATURES=(
   provider-vertex
   provider-openrouter
   provider-xai
+  provider-copilot
 )
 
 ALL_TOOL_FEATURES=(
@@ -44,12 +45,15 @@ ALL_TOOL_FEATURES=(
   tool-ssh
   tool-browser
   tool-desktop
+  tool-web
   mesh
 )
 
 ALL_FEATURES=(
   "${ALL_PROVIDER_FEATURES[@]}"
   "${ALL_TOOL_FEATURES[@]}"
+  auth
+  context-discovery
   memory-mnemopi
   observer-observational
   middleware-core
@@ -73,7 +77,7 @@ Options:
                                   anthropic  (tui, provider-anthropic, tool-files, tool-shell)
                                   google     (tui, provider-google, tool-files)
                                   local      (tui, provider-ollama, tool-files, tool-board, memory-mnemopi)
-                                  full       (all 26 optional modules)
+                                  full       (all 30 optional modules)
   --release                     Build optimized release binary (default: fast debug build)
   --prefix <dir>                Install prefix (default: $HOME/.local)
   --non-interactive, -y, --yes  Skip interactive prompts
@@ -107,6 +111,7 @@ resolve_module_token() {
     vertex|provider-vertex|oms-provider-vertex) printf '%s\n' "provider-vertex" ;;
     openrouter|provider-openrouter|oms-provider-openrouter) printf '%s\n' "provider-openrouter" ;;
     xai|grok|provider-xai|oms-provider-xai) printf '%s\n' "provider-xai" ;;
+    copilot|github-copilot|provider-copilot|oms-provider-copilot) printf '%s\n' "provider-copilot" ;;
 
     files|tool-files|oms-tool-files|oms/tool-files) printf '%s\n' "tool-files" ;;
     edit|hashline|tool-edit|oms-tool-edit|oms/tool-edit) printf '%s\n' "tool-edit" ;;
@@ -119,8 +124,11 @@ resolve_module_token() {
     ssh|tool-ssh|oms-tool-ssh|oms/tool-ssh) printf '%s\n' "tool-ssh" ;;
     browser|tool-browser|oms-tool-browser|oms/tool-browser) printf '%s\n' "tool-browser" ;;
     desktop|tool-desktop|oms-tool-desktop|oms/tool-desktop) printf '%s\n' "tool-desktop" ;;
+    web|web-search|fetch|tool-web|oms-tool-web|oms/tool-web) printf '%s\n' "tool-web" ;;
     mesh|swarm|oms-mesh) printf '%s\n' "mesh" ;;
 
+    auth|oms-auth) printf '%s\n' "auth" ;;
+    context|context-discovery|oms-context-discovery) printf '%s\n' "context-discovery" ;;
     mnemopi|memory-mnemopi|oms-memory-mnemopi) printf '%s\n' "memory-mnemopi" ;;
     observational|observer-observational|oms-observer-observational) printf '%s\n' "observer-observational" ;;
     middleware|middleware-core|oms-middleware-core) printf '%s\n' "middleware-core" ;;
@@ -285,7 +293,7 @@ BANNER
   picked=()
 
   printf '1) Providers (comma-separated, `none`, or `all-providers`):\n' >&2
-  printf '   openai, anthropic, google, bedrock, ollama, azure, vertex, openrouter, xai\n' >&2
+  printf '   openai, anthropic, google, bedrock, ollama, azure, vertex, openrouter, xai, copilot\n' >&2
   prov_choice="$(prompt_line '   Select providers' 'none')"
   if [ "$prov_choice" != "none" ]; then
     picked+=("$prov_choice")
@@ -308,14 +316,22 @@ BANNER
   fi
 
   printf '\n5) Static Tools (comma-separated, `none`, or `all-tools`):\n' >&2
-  printf '   files, edit, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, desktop, mesh\n' >&2
+  printf '   files, edit, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, desktop, web, mesh\n' >&2
   printf '   (Tip: all but mcp and mesh can also be installed dynamically from signed stores without compiling them in.)\n' >&2
   tool_choice="$(prompt_line '   Select static tools' 'none')"
   if [ "$tool_choice" != "none" ]; then
     picked+=("$tool_choice")
   fi
 
-  printf '\n6) Frontends:\n' >&2
+  printf '\n6) Auth & Context Discovery:\n' >&2
+  if prompt_yn '   Enable encrypted `oms-auth` credential store (`auth`)?' 'n'; then
+    picked+=("auth")
+  fi
+  if prompt_yn '   Enable VCS-bounded `oms-context-discovery` (`AGENTS.md`, skills, rules)?' 'n'; then
+    picked+=("context-discovery")
+  fi
+
+  printf '\n7) Frontends:\n' >&2
   if prompt_yn '   Enable 1:1 `oh-my-soup` graphical TUI (`frontend-tui`)?' 'y'; then
     picked+=("frontend-tui")
   fi
@@ -324,7 +340,7 @@ BANNER
   fi
 
   if [ "$RELEASE" -eq 0 ]; then
-    printf '\n7) Build Profile:\n' >&2
+    printf '\n8) Build Profile:\n' >&2
     if prompt_yn '   Compile optimized `--release` binary? (N = fast local debug build)' 'n'; then
       RELEASE=1
     fi
@@ -522,7 +538,7 @@ cat <<EOF
 Next steps:
   oms-next              # Launch the 1:1 interactive TUI (or CLI summary if headless)
   oms-next doctor       # Inspect Verus kernels, confinement, providers, tools & modules
-  oms-next module list  # View all 26 opt-in modules and add/remove anytime
+  oms-next module list  # View all 30 opt-in modules and add/remove anytime
   oms-next init         # Re-run the interactive module & provider picker
 EOF
 

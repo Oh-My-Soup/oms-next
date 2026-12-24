@@ -27,14 +27,16 @@ trap {
 
 $ProviderFeatures = @(
     'provider-openai', 'provider-anthropic', 'provider-google', 'provider-bedrock',
-    'provider-ollama', 'provider-azure', 'provider-vertex', 'provider-openrouter', 'provider-xai'
+    'provider-ollama', 'provider-azure', 'provider-vertex', 'provider-openrouter', 'provider-xai',
+    'provider-copilot'
 )
 $ToolFeatures = @(
     'tool-files', 'tool-edit', 'tool-shell', 'tool-board', 'tool-mcp-bridge', 'tool-lsp',
-    'tool-dap', 'tool-re-disasm', 'tool-ssh', 'tool-browser', 'tool-desktop', 'mesh'
+    'tool-dap', 'tool-re-disasm', 'tool-ssh', 'tool-browser', 'tool-desktop', 'tool-web', 'mesh'
 )
 $OtherFeatures = @(
-    'memory-mnemopi', 'observer-observational', 'middleware-core', 'frontend-tui', 'frontend-acp'
+    'auth', 'context-discovery', 'memory-mnemopi', 'observer-observational', 'middleware-core',
+    'frontend-tui', 'frontend-acp'
 )
 $AllFeatures = $ProviderFeatures + $ToolFeatures + $OtherFeatures
 
@@ -48,18 +50,22 @@ $Presets = @{
 
 # Other names for a module, besides `<feature>` and `oms-<feature>`.
 $Aliases = @{
-    'claude'        = 'provider-anthropic'
-    'gemini'        = 'provider-google'
-    'grok'          = 'provider-xai'
-    'beads'         = 'tool-board'
-    'hashline'      = 'tool-edit'
-    'swarm'         = 'mesh'
-    'mcp'           = 'tool-mcp-bridge'
-    'mnemopi'       = 'memory-mnemopi'
-    'observational' = 'observer-observational'
-    'middleware'    = 'middleware-core'
-    'tui'           = 'frontend-tui'
-    'acp'           = 'frontend-acp'
+    'claude'         = 'provider-anthropic'
+    'gemini'         = 'provider-google'
+    'grok'           = 'provider-xai'
+    'github-copilot' = 'provider-copilot'
+    'beads'          = 'tool-board'
+    'hashline'       = 'tool-edit'
+    'swarm'          = 'mesh'
+    'mcp'            = 'tool-mcp-bridge'
+    'web-search'     = 'tool-web'
+    'fetch'          = 'tool-web'
+    'context'        = 'context-discovery'
+    'mnemopi'        = 'memory-mnemopi'
+    'observational'  = 'observer-observational'
+    'middleware'     = 'middleware-core'
+    'tui'            = 'frontend-tui'
+    'acp'            = 'frontend-acp'
 }
 foreach ($feature in $ProviderFeatures) {
     $Aliases[$feature.Substring('provider-'.Length)] = $feature
@@ -89,7 +95,7 @@ Options:
                              anthropic  (tui, provider-anthropic, tool-files, tool-shell)
                              google     (tui, provider-google, tool-files)
                              local      (tui, provider-ollama, tool-files, tool-board, memory-mnemopi)
-                             full       (all 26 optional modules)
+                             full       (all 30 optional modules)
   -Release                 Build an optimized binary (default: fast debug build)
   -Prefix <dir>            Install prefix (default: %LOCALAPPDATA%\Programs\oms-next)
   -NonInteractive, -y      Do not ask questions
@@ -146,7 +152,7 @@ function Read-Selection {
     Write-Host 'oms-next installer. The core engine is always built. Pick the modules you want.'
     Write-Host ''
     Write-Host '1) Providers (comma-separated, `none`, or `all-providers`):'
-    Write-Host '   openai, anthropic, google, bedrock, ollama, azure, vertex, openrouter, xai'
+    Write-Host '   openai, anthropic, google, bedrock, ollama, azure, vertex, openrouter, xai, copilot'
     $picked += Read-Line '   Select providers' 'none'
 
     Write-Host ''
@@ -169,11 +175,20 @@ function Read-Selection {
 
     Write-Host ''
     Write-Host '5) Tools (comma-separated, `none`, or `all-tools`):'
-    Write-Host '   files, edit, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, desktop, mesh'
+    Write-Host '   files, edit, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, desktop, web, mesh'
     $picked += Read-Line '   Select tools' 'none'
 
     Write-Host ''
-    Write-Host '6) Frontends:'
+    Write-Host '6) Auth and context discovery:'
+    if (Read-YesNo '   Enable encrypted `oms-auth` credential store (`auth`)?' $false) {
+        $picked += 'auth'
+    }
+    if (Read-YesNo '   Enable VCS-bounded `oms-context-discovery` (`AGENTS.md`, skills, rules)?' $false) {
+        $picked += 'context-discovery'
+    }
+
+    Write-Host ''
+    Write-Host '7) Frontends:'
     if (Read-YesNo '   Enable the terminal UI (`frontend-tui`)?' $true) {
         $picked += 'frontend-tui'
     }
@@ -183,7 +198,7 @@ function Read-Selection {
 
     if (-not $script:Release) {
         Write-Host ''
-        Write-Host '7) Build profile:'
+        Write-Host '8) Build profile:'
         if (Read-YesNo '   Compile an optimized binary? (N = fast debug build)' $false) {
             $script:Release = $true
         }

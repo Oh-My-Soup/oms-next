@@ -22,8 +22,9 @@ Requires Rust 1.100.1. On Windows you also need the C++ build tools of Visual St
 
 ```bash
 for repo in oms-next oms-contracts oms-engine oms-platform \
-  oms-provider-{openai,anthropic,google,bedrock,ollama,azure,vertex,openrouter,xai} \
-  oms-tool-{files,edit,shell,board,mcp-bridge,lsp,dap,re-disasm,ssh,browser,desktop} oms-mesh \
+  oms-auth oms-context-discovery \
+  oms-provider-{openai,anthropic,google,bedrock,ollama,azure,vertex,openrouter,xai,copilot} \
+  oms-tool-{files,edit,shell,board,mcp-bridge,lsp,dap,re-disasm,ssh,browser,desktop,web} oms-mesh \
   oms-memory-mnemopi oms-observer-observational oms-middleware-core \
   oms-frontend-{tui,acp}; do
   git clone "https://github.com/Oh-My-Soup/$repo"
@@ -94,6 +95,7 @@ Use the alias with `oms-next module enable` or the `--modules` option of the ins
 | `vertex` | [oms-provider-vertex](https://github.com/Oh-My-Soup/oms-provider-vertex) | Gemini on Google Cloud Vertex AI |
 | `openrouter` | [oms-provider-openrouter](https://github.com/Oh-My-Soup/oms-provider-openrouter) | OpenRouter |
 | `xai` | [oms-provider-xai](https://github.com/Oh-My-Soup/oms-provider-xai) | xAI Grok |
+| `copilot` | [oms-provider-copilot](https://github.com/Oh-My-Soup/oms-provider-copilot) | GitHub Copilot (public & Enterprise) |
 | `files` | [oms-tool-files](https://github.com/Oh-My-Soup/oms-tool-files) | Read files and list directories |
 | `edit` | [oms-tool-edit](https://github.com/Oh-My-Soup/oms-tool-edit) | Edit files, after a check that the agent knows their current content |
 | `shell` | [oms-tool-shell](https://github.com/Oh-My-Soup/oms-tool-shell) | Run shell commands in the workspace |
@@ -105,7 +107,10 @@ Use the alias with `oms-next module enable` or the `--modules` option of the ins
 | `ssh` | [oms-tool-ssh](https://github.com/Oh-My-Soup/oms-tool-ssh) | Remote commands over SSH, on hosts in your `known_hosts` |
 | `browser` | [oms-tool-browser](https://github.com/Oh-My-Soup/oms-tool-browser) | Browser automation, needs `OMS_BROWSER_CDP_URL` |
 | `desktop` | [oms-tool-desktop](https://github.com/Oh-My-Soup/oms-tool-desktop) | Desktop control against an in-memory simulator |
+| `web` | [oms-tool-web](https://github.com/Oh-My-Soup/oms-tool-web) | SSRF-safe URL fetch and brokered multi-provider web search |
 | `mesh` | [oms-mesh](https://github.com/Oh-My-Soup/oms-mesh) | [Subagents](docs/cli.md#subagents) that work beside the agent and talk to each other, also on [other machines](docs/cli.md#other-machines) |
+| `auth` | [oms-auth](https://github.com/Oh-My-Soup/oms-auth) | Encrypted credential store (`agent.db`) and multi-account OAuth/API-key pool |
+| `context` | [oms-context-discovery](https://github.com/Oh-My-Soup/oms-context-discovery) | VCS-bounded `AGENTS.md`, skills, rules, and cache-split system prompts |
 | `mnemopi` | [oms-memory-mnemopi](https://github.com/Oh-My-Soup/oms-memory-mnemopi) | Local memory with ranked recall |
 | `observational` | [oms-observer-observational](https://github.com/Oh-My-Soup/oms-observer-observational) | Session events over WebSocket, set `OMS_OBSERVER_WS_URL` to a `ws://` address |
 | `middleware` | [oms-middleware-core](https://github.com/Oh-My-Soup/oms-middleware-core) | Tool gating in plan and explore modes |
