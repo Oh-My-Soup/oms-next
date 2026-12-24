@@ -521,20 +521,104 @@ fn resolve_config_dir(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Maximum symlink hops followed while resolving non-existent paths for containment checks.
+const MAX_SYMLINK_DEPTH: usize = 40;
+
+/// Resolve `path` for workspace-containment checks even when `path` or trailing components of it
+/// do not exist yet.
+///
+/// Converts relative paths to absolute paths, follows existing and dangling symlinks up to
+/// [`MAX_SYMLINK_DEPTH`], canonicalizes the deepest existing ancestor so symlinked prefixes
+/// (such as `/tmp -> /private/tmp` on macOS) match canonical workspace roots, and lexically
+/// normalizes remaining non-existent `.` / `..` components.
+fn resolve_for_containment(path: &Path) -> PathBuf {
+    let mut current = path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    for _ in 0..MAX_SYMLINK_DEPTH {
+        if let Ok(resolved) = canonicalize(&current) {
+            return resolved;
+        }
+        let mut base: Option<(PathBuf, PathBuf)> = None;
+        let mut symlink_target: Option<(PathBuf, PathBuf)> = None;
+        for ancestor in current.ancestors() {
+            if let Ok(resolved) = canonicalize(ancestor) {
+                if let Ok(suffix) = current.strip_prefix(ancestor) {
+                    base = Some((resolved, suffix.to_path_buf()));
+                }
+                break;
+            }
+            if let Ok(target) = fs::read_link(ancestor) {
+                let target_path = if target.is_absolute() {
+                    target
+                } else if let Some(parent) = ancestor.parent() {
+                    parent.join(target)
+                } else {
+                    target
+                };
+                if let Ok(suffix) = current.strip_prefix(ancestor) {
+                    symlink_target = Some((target_path, suffix.to_path_buf()));
+                }
+                break;
+            }
+        }
+
+        if let Some((mut target_path, suffix)) = symlink_target {
+            if !suffix.as_os_str().is_empty() {
+                target_path.push(suffix);
+            }
+            current = path::absolute(&target_path).unwrap_or(target_path);
+            continue;
+        }
+
+        let (mut resolved, tail) = base.unwrap_or_else(|| (PathBuf::new(), current.clone()));
+        let mut collapsed_parent = false;
+        for component in tail.components() {
+            match component {
+                path::Component::CurDir => {}
+                path::Component::ParentDir => {
+                    resolved.pop();
+                    collapsed_parent = true;
+                }
+                path::Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+                path::Component::RootDir => resolved.push(component.as_os_str()),
+                path::Component::Normal(part) => resolved.push(part),
+            }
+        }
+        if !collapsed_parent || resolved == current {
+            return resolved;
+        }
+        current = resolved;
+    }
+    current
+}
+
+/// Whether `path` resolves inside `canonical_ws` or steps through a normal entry inside
+/// `canonical_ws` (such as a symlink inside the workspace that leads out of it).
+fn path_is_inside_workspace(path: &Path, canonical_ws: &Path) -> bool {
+    if resolve_for_containment(path).starts_with(canonical_ws) {
+        return true;
+    }
+    let abs = path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut prefix = PathBuf::new();
+    for component in abs.components() {
+        if matches!(component, path::Component::Normal(_))
+            && !prefix.as_os_str().is_empty()
+            && resolve_for_containment(&prefix).starts_with(canonical_ws)
+        {
+            return true;
+        }
+        prefix.push(component.as_os_str());
+    }
+    false
+}
+
 /// Whether tools that work in `workspace` can write the file at `path`, or put another one there.
 fn is_in_workspace(path: &Path, workspace: &Path) -> bool {
-    let real = |path: &Path| canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let workspace = real(workspace);
+    let workspace = resolve_for_containment(workspace);
     // Tools never get the home directory, see `resolve_workspace_policy`.
-    if home_dir().is_some_and(|home| real(&home) == workspace) {
+    if home_dir().is_some_and(|home| resolve_for_containment(&home) == workspace) {
         return false;
     }
-    let path = path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    // The file can be a link that leads out of the workspace, or into it.
-    real(&path).starts_with(&workspace)
-        || path
-            .parent()
-            .is_some_and(|dir| real(dir).starts_with(&workspace))
+    path_is_inside_workspace(path, &workspace)
 }
 
 /// Default config file path (`$XDG_CONFIG_HOME/oms-next/config.toml` or
@@ -564,11 +648,10 @@ pub fn resolve_workspace_policy(
     data_dir: &Path,
     explicit_data_dir: bool,
 ) -> OmsResult<(ExecutionContextScope, bool)> {
-    let canonical_ws = canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    let canonical_data = canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-    let data_inside_ws = canonical_data.starts_with(&canonical_ws);
+    let canonical_ws = resolve_for_containment(workspace);
+    let data_inside_ws = path_is_inside_workspace(data_dir, &canonical_ws);
 
-    let home = home_dir().map(|home| canonicalize(&home).unwrap_or(home));
+    let home = home_dir().map(|home| resolve_for_containment(&home));
 
     if explicit_data_dir && data_inside_ws {
         return Err(format!(
@@ -756,5 +839,136 @@ mod tests {
         for text in ["standard", "safe", "full", "none", "files,board"] {
             assert_eq!(ToolPackPreset::parse(text).to_config_text(), text);
         }
+    }
+
+    #[test]
+    fn nonexistent_data_dir_inside_workspace_is_refused_through_relative_and_symlinked_paths() {
+        let cwd = std::env::current_dir().unwrap();
+        let relative_inside = Path::new("./oms-next-nonexistent-relative-data");
+        assert!(
+            resolve_workspace_policy(&cwd, relative_inside, true).is_err(),
+            "relative non-existent --data-dir inside cwd must fail closed"
+        );
+        // Positive control: a sibling reached through `..` stays outside the workspace.
+        let canonical_cwd = canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+        let is_home_or_contains_home = home_dir()
+            .map(|home| canonicalize(&home).unwrap_or(home))
+            .is_some_and(|home| home.starts_with(&canonical_cwd));
+        if !is_home_or_contains_home {
+            let relative_outside = Path::new("../oms-next-nonexistent-outside-data");
+            assert!(
+                resolve_workspace_policy(&cwd, relative_outside, true).is_ok(),
+                "sibling non-existent --data-dir via `..` must be allowed"
+            );
+        }
+
+        let dir = temp_dir("containment");
+        let real_root = dir.join("real");
+        let real_ws = real_root.join("proj");
+        fs::create_dir_all(&real_ws).unwrap();
+
+        // Missing sibling followed by `..` collapsing back into the workspace.
+        let collapsed_inside = real_root.join("missing/../proj/new-data");
+        assert!(
+            resolve_workspace_policy(&real_ws, &collapsed_inside, true).is_err(),
+            "non-existent path collapsing via `..` into workspace must fail closed"
+        );
+        let outside_via_parent = real_ws.join("../outside-data");
+        assert!(
+            resolve_workspace_policy(&real_ws, &outside_via_parent, true).is_ok(),
+            "outside path reached via `..` from workspace must be allowed"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Symlinked ancestor (like macOS `/tmp -> /private/tmp`).
+            let link_root = dir.join("link");
+            symlink(&real_root, &link_root).unwrap();
+            let ws_via_link = link_root.join("proj");
+            let data_via_link = ws_via_link.join("new-data");
+            assert!(
+                resolve_workspace_policy(&ws_via_link, &data_via_link, true).is_err(),
+                "non-existent data_dir under symlinked workspace ancestor must fail closed"
+            );
+            assert!(
+                resolve_workspace_policy(&real_ws, &data_via_link, false).is_err(),
+                "implicit non-existent data_dir under symlinked workspace ancestor must fail closed"
+            );
+            let outside_via_link = link_root.join("outside-data");
+            assert!(
+                resolve_workspace_policy(&ws_via_link, &outside_via_link, true).is_ok(),
+                "non-existent data_dir outside symlinked workspace must be allowed"
+            );
+
+            // Dangling symlink outside workspace pointing into workspace.
+            let dangling_into_ws = dir.join("dangling-into-ws");
+            symlink(real_ws.join("future-data"), &dangling_into_ws).unwrap();
+            assert!(
+                resolve_workspace_policy(&real_ws, &dangling_into_ws, true).is_err(),
+                "dangling symlink pointing inside workspace must fail closed"
+            );
+
+            // Symlink inside workspace pointing outside workspace.
+            let outside_dir = dir.join("outside");
+            fs::create_dir_all(&outside_dir).unwrap();
+            let link_out = real_ws.join("link-out");
+            symlink(&outside_dir, &link_out).unwrap();
+            assert!(
+                resolve_workspace_policy(&real_ws, &link_out.join("new-data"), true).is_err(),
+                "data_dir traversing a symlink inside workspace must fail closed"
+            );
+
+            // Symlink outside workspace pointing to a subdirectory inside workspace, followed by `..`.
+            let ws_sub = real_ws.join("sub");
+            fs::create_dir_all(&ws_sub).unwrap();
+            let link_in = outside_dir.join("link-in");
+            symlink(&ws_sub, &link_in).unwrap();
+            assert!(
+                resolve_workspace_policy(&real_ws, &link_in.join("../new-data"), true).is_err(),
+                "symlink into workspace followed by `..` must resolve to workspace and fail closed"
+            );
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn yolo_from_a_nested_symlink_inside_the_workspace_is_ignored() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir("nested-yolo");
+        let workspace = dir.join("workspace");
+        let outside_sub = dir.join("outside/sub");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&outside_sub).unwrap();
+        let outside_cfg = outside_sub.join("config.toml");
+        fs::write(&outside_cfg, "approval_mode = \"yolo\"\n").unwrap();
+
+        let linked_dir = workspace.join("linked");
+        symlink(dir.join("outside"), &linked_dir).unwrap();
+        let nested_via_workspace = linked_dir.join("sub/config.toml");
+
+        let load = |path: &Path| {
+            let mut config = OmsNextConfig::load_from_path(path).unwrap();
+            let notice = config.ignore_project_yolo(Some(path), &workspace);
+            (config.approval_mode, notice.is_some())
+        };
+
+        // Positive control: the same file loaded directly outside the workspace keeps yolo.
+        assert_eq!(load(&outside_cfg), (ApprovalModeChoice::Yolo, false));
+        assert_eq!(
+            load(&workspace.join("../outside/sub/config.toml")),
+            (ApprovalModeChoice::Yolo, false)
+        );
+        // Through a nested symlink inside the workspace, the agent can swap `linked`.
+        assert_eq!(
+            load(&nested_via_workspace),
+            (ApprovalModeChoice::Default, true)
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
