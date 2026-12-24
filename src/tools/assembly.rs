@@ -322,13 +322,12 @@ pub(crate) async fn assemble_tools(
                     .map(|value| value.trim().to_owned())
                     .filter(|value| !value.is_empty());
                 if let Some(url) = cdp_url {
-                    let browser_tool =
-                        oms_tool_browser::BrowserTool::new(tool_config::browser_config(
-                            cfg,
-                            url,
-                            automatic_approval,
-                            &mut skipped_notices,
-                        ));
+                    let browser_tool = tool_config::browser_tool(
+                        cfg,
+                        url,
+                        automatic_approval,
+                        &mut skipped_notices,
+                    );
                     register(&mut registry, adapt, "browser", Arc::new(browser_tool))?;
                 } else {
                     skipped_notices.push(
