@@ -830,6 +830,7 @@ mod tests {
         assert_eq!(assembled.active_tool_ids, [] as [String; 0]);
         assert_eq!(assembled.skipped_notices, [] as [String; 0]);
 
+        drop(assembled);
         drop(store);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -902,6 +903,7 @@ mod tests {
             );
         }
 
+        drop(assembled);
         drop(store);
         fs::remove_dir_all(&dir).unwrap();
     }
