@@ -82,6 +82,31 @@ async fn take_mid_turn_event(
     false
 }
 
+/// What [`run_turn`] needs from a session coordinator.
+trait TurnRunner {
+    async fn run_turn_cancellable(
+        &mut self,
+        user_prompt: &str,
+        cancel: CancelSignal,
+    ) -> Result<TurnSummary, RuntimeError>;
+
+    fn last_user_message_state(&self) -> UserMessageState;
+}
+
+impl TurnRunner for SessionCoordinator {
+    async fn run_turn_cancellable(
+        &mut self,
+        user_prompt: &str,
+        cancel: CancelSignal,
+    ) -> Result<TurnSummary, RuntimeError> {
+        SessionCoordinator::run_turn_cancellable(self, user_prompt, cancel).await
+    }
+
+    fn last_user_message_state(&self) -> UserMessageState {
+        SessionCoordinator::last_user_message_state(self)
+    }
+}
+
 /// Run a turn with `prompt` and with everything that others have written to the member. Without a
 /// prompt, only the messages are there.
 ///
@@ -93,6 +118,17 @@ pub(super) async fn run_turn(
     member: &MemberHandle,
     inbox: &Inbox,
     coordinator: &mut SessionCoordinator,
+    prompt: String,
+    cancel: CancelSignal,
+    limit: TurnLimit<'_>,
+) -> Result<TurnSummary, RuntimeError> {
+    run_turn_with(member, inbox, coordinator, prompt, cancel, limit).await
+}
+
+async fn run_turn_with(
+    member: &MemberHandle,
+    inbox: &Inbox,
+    coordinator: &mut impl TurnRunner,
     mut prompt: String,
     mut cancel: CancelSignal,
     limit: TurnLimit<'_>,
@@ -444,6 +480,31 @@ mod tests {
         );
     }
 
+    /// Holds the first turn attempt open until the turn loop observes the mid-turn steer and
+    /// cancels it, preventing the first commit failure from racing ahead of `member.next_event()`.
+    struct GatedFirstTurn {
+        inner: SessionCoordinator,
+        attempts: usize,
+    }
+
+    impl TurnRunner for GatedFirstTurn {
+        async fn run_turn_cancellable(
+            &mut self,
+            user_prompt: &str,
+            mut cancel: CancelSignal,
+        ) -> Result<TurnSummary, RuntimeError> {
+            self.attempts += 1;
+            if self.attempts == 1 {
+                cancel.cancelled().await;
+            }
+            self.inner.run_turn_cancellable(user_prompt, cancel).await
+        }
+
+        fn last_user_message_state(&self) -> UserMessageState {
+            self.inner.last_user_message_state()
+        }
+    }
+
     #[tokio::test]
     async fn cancelling_a_retried_turn_before_commit_restores_every_unread_inbox_batch() {
         use oms_contracts::LeaseEpoch;
@@ -466,7 +527,7 @@ mod tests {
             "test-model",
         );
         let store = SqliteSessionStore::open_in_memory().unwrap();
-        let mut coordinator = SessionCoordinator::builder(
+        let coordinator = SessionCoordinator::builder(
             config,
             store.clone(),
             Arc::clone(&model) as Arc<dyn Provider>,
@@ -486,8 +547,9 @@ mod tests {
         )
         .unwrap();
 
-        // Queue batch M1 in inbox, and pre-stage mid-turn steer M2 so iteration 1 cancels before
-        // committing and retries into iteration 2, which then fails uncommitted.
+        // Queue batch M1 in inbox, and pre-stage mid-turn steer M2 so iteration 1 waits until the
+        // turn loop takes M2 and cancels it before committing, then retries into iteration 2,
+        // which fails uncommitted.
         inbox.note("first unread batch".to_owned());
         bus.steer(
             &MemberId::main(),
@@ -497,16 +559,24 @@ mod tests {
         .await
         .unwrap();
 
-        let result = run_turn(
+        let mut gated = GatedFirstTurn {
+            inner: coordinator,
+            attempts: 0,
+        };
+        let result = run_turn_with(
             &scout,
             &inbox,
-            &mut coordinator,
+            &mut gated,
             String::new(),
             CancelSignal::never(),
             TurnLimit::Unlimited,
         )
         .await;
         assert!(result.is_err(), "{result:?}");
+        assert_eq!(
+            gated.attempts, 2,
+            "turn must retry after steer cancels attempt 1"
+        );
 
         let restored = inbox.next_batch().text();
         assert!(

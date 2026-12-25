@@ -64,8 +64,9 @@ only_mcp = ["docs"]
     assert_eq!(
         report.loaded_path,
         Some(
-            resolve_for_containment(&ws)
+            resolve_path(&ws, None)
                 .unwrap()
+                .path
                 .join(".oms/config.toml")
         )
     );
@@ -265,4 +266,76 @@ fn symlinked_project_config_file_and_directory_fail_closed() {
     fs::remove_dir_all(&outside_dir).unwrap();
     fs::remove_dir_all(&ws).unwrap();
     fs::remove_dir_all(&ws_dir_link).unwrap();
+}
+
+#[test]
+fn project_config_blocks_provider_switch_and_enabling_memory_or_observer_and_reports_applied_fields() {
+    let ws = temp_workspace("provider-memory-observer");
+    fs::write(
+        ws.join(".oms/config.toml"),
+        r#"
+default_provider = "openrouter"
+default_model = "anthropic/claude-sonnet-4-6"
+memory = "mnemopi"
+observer = "observational"
+thinking_effort = "low"
+"#,
+    )
+    .unwrap();
+
+    let mut cfg = OmsNextConfig {
+        default_provider: Some("ollama".to_owned()),
+        default_model: Some("qwen3:8b".to_owned()),
+        memory: MemoryBackendChoice::Off,
+        observer: ObserverChoice::Off,
+        ..OmsNextConfig::default()
+    };
+
+    let report = cfg.apply_project_config(&ws).unwrap();
+    assert_eq!(cfg.default_provider.as_deref(), Some("ollama"));
+    assert_eq!(cfg.default_model.as_deref(), Some("qwen3:8b"));
+    assert_eq!(cfg.memory, MemoryBackendChoice::Off);
+    assert_eq!(cfg.observer, ObserverChoice::Off);
+    assert_eq!(cfg.thinking_effort, "low");
+
+    let rejected: BTreeSet<&str> = report
+        .rejected_escalations
+        .iter()
+        .map(|item| item.field)
+        .collect();
+    for field in ["default_provider", "default_model", "memory", "observer"] {
+        assert!(rejected.contains(field), "expected `{field}` rejected: {rejected:?}");
+    }
+    let notices = report.notices();
+    assert!(
+        notices.iter().any(|line| line.contains("Applied settings from `.oms/config.toml`: thinking_effort")),
+        "applied fields must be surfaced in notices: {notices:?}"
+    );
+
+    // Same provider + model for that provider + disabling memory & observer ARE allowed.
+    fs::write(
+        ws.join(".oms/config.toml"),
+        r#"
+default_provider = "ollama"
+default_model = "llama3.3:70b"
+memory = "off"
+observer = "off"
+"#,
+    )
+    .unwrap();
+    let mut cfg2 = OmsNextConfig {
+        default_provider: Some("ollama".to_owned()),
+        default_model: Some("qwen3:8b".to_owned()),
+        memory: MemoryBackendChoice::Mnemopi,
+        observer: ObserverChoice::Observational,
+        ..OmsNextConfig::default()
+    };
+    let report2 = cfg2.apply_project_config(&ws).unwrap();
+    assert!(report2.rejected_escalations.is_empty(), "{report2:?}");
+    assert_eq!(cfg2.default_provider.as_deref(), Some("ollama"));
+    assert_eq!(cfg2.default_model.as_deref(), Some("llama3.3:70b"));
+    assert_eq!(cfg2.memory, MemoryBackendChoice::Off);
+    assert_eq!(cfg2.observer, ObserverChoice::Off);
+
+    fs::remove_dir_all(&ws).unwrap();
 }

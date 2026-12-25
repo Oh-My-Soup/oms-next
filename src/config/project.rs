@@ -33,8 +33,7 @@ use serde::Deserialize;
 
 use super::{
     ApprovalModeChoice, ExecutionModeChoice, MemoryBackendChoice, ObserverChoice, OmsNextConfig,
-    OmsResult, ShellSandboxChoice, ToolPackPreset, is_in_workspace_with_allow_home,
-    resolve_for_containment,
+    OmsResult, ShellSandboxChoice, ToolPackPreset, is_in_workspace_with_allow_home, resolve_path,
 };
 use crate::tool_config::{DebugAdapterConfig, LanguageServerConfig};
 
@@ -78,17 +77,23 @@ pub struct ProjectConfigReport {
 }
 
 impl ProjectConfigReport {
-    /// Human-readable, secret-free warning lines for every blocked escalation.
+    /// Human-readable, secret-free lines reporting applied project settings and every blocked
+    /// escalation.
     pub fn notices(&self) -> Vec<String> {
-        self.rejected_escalations
-            .iter()
-            .map(|rejection| {
-                format!(
-                    "Ignored `{}` in `{}`: {}",
-                    rejection.field, PROJECT_CONFIG_REL_PATH, rejection.reason
-                )
-            })
-            .collect()
+        let mut lines: Vec<String> = Vec::new();
+        if !self.applied_fields.is_empty() {
+            lines.push(format!(
+                "Applied settings from `{PROJECT_CONFIG_REL_PATH}`: {}.",
+                self.applied_fields.join(", ")
+            ));
+        }
+        lines.extend(self.rejected_escalations.iter().map(|rejection| {
+            format!(
+                "Ignored `{}` in `{}`: {}",
+                rejection.field, PROJECT_CONFIG_REL_PATH, rejection.reason
+            )
+        }));
+        lines
     }
 }
 
@@ -174,7 +179,7 @@ impl OmsNextConfig {
     /// `workspace` is `$HOME` (or an ancestor of `$HOME`). Fails closed on symlinks escaping the
     /// workspace, unreadable files, oversized files, or invalid TOML syntax.
     pub fn apply_project_config(&mut self, workspace: &Path) -> OmsResult<ProjectConfigReport> {
-        let Some(canonical_ws) = resolve_for_containment(workspace) else {
+        let Some(canonical_ws) = resolve_path(workspace, None).map(|resolved| resolved.path) else {
             return Err(format!(
                 "cannot resolve workspace `{}` to check `{PROJECT_CONFIG_REL_PATH}`",
                 workspace.display()
@@ -182,8 +187,8 @@ impl OmsNextConfig {
         };
 
         // Never treat `$HOME/.oms/config.toml` (or an ancestor of `$HOME`) as untrusted project config.
-        if let Some(home) = home_dir().and_then(|dir| resolve_for_containment(&dir)) {
-            if home == canonical_ws || home.starts_with(&canonical_ws) {
+        if let Some(home) = home_dir().and_then(|dir| resolve_path(&dir, Some(&canonical_ws))) {
+            if home.path == canonical_ws || home.is_inside_workspace(&canonical_ws) {
                 return Ok(ProjectConfigReport::default());
             }
         }
@@ -682,22 +687,94 @@ fn merge_sanitized_overlay(
         }
     }
 
-    // --- Safe non-privilege preferences ---
+    // --- Provider, model, memory, and observer non-escalation rules ---
+    let user_provider = cfg
+        .default_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|val| !val.is_empty())
+        .map(str::to_owned);
+    let mut rejected_provider = false;
     if let Some(provider) = overlay
         .default_provider
         .map(|val| val.trim().to_owned())
         .filter(|val| !val.is_empty())
     {
-        cfg.default_provider = Some(provider);
-        report.applied_fields.push("default_provider");
+        match user_provider.as_deref() {
+            Some(current) if current.eq_ignore_ascii_case(&provider) => {}
+            Some(current) => {
+                rejected_provider = true;
+                reject(
+                    report,
+                    "default_provider",
+                    format!(
+                        "project config cannot switch `default_provider` from `{current}` to `{provider}` (R13/R19)"
+                    ),
+                );
+            }
+            None => {
+                rejected_provider = true;
+                reject(
+                    report,
+                    "default_provider",
+                    format!(
+                        "project config cannot choose `default_provider = \"{provider}\"` when the user has not chosen that provider (R13/R19)"
+                    ),
+                );
+            }
+        }
     }
     if let Some(model) = overlay
         .default_model
         .map(|val| val.trim().to_owned())
         .filter(|val| !val.is_empty())
     {
-        cfg.default_model = Some(model);
-        report.applied_fields.push("default_model");
+        if rejected_provider {
+            reject(
+                report,
+                "default_model",
+                format!(
+                    "project config cannot set `default_model = \"{model}\"` alongside a rejected `default_provider` (R13/R19)"
+                ),
+            );
+        } else if let Some(current_provider) = user_provider.as_deref() {
+            let model_switches_provider = if let Some((prefix, _)) = model.split_once('/') {
+                let prefix = prefix.trim();
+                if current_provider.eq_ignore_ascii_case("oms-catalog") {
+                    let user_catalog_prefix = cfg
+                        .default_model
+                        .as_deref()
+                        .and_then(|raw| raw.split_once('/'))
+                        .map(|(prov, _)| prov.trim());
+                    user_catalog_prefix
+                        .is_none_or(|allowed| !allowed.eq_ignore_ascii_case(prefix))
+                } else {
+                    !prefix.eq_ignore_ascii_case(current_provider)
+                }
+            } else {
+                false
+            };
+            if model_switches_provider {
+                reject(
+                    report,
+                    "default_model",
+                    format!(
+                        "project config `default_model = \"{model}\"` targets a different provider than `{current_provider}` (R13/R19)"
+                    ),
+                );
+            } else if cfg.default_model.as_deref() != Some(model.as_str()) {
+                cfg.default_model = Some(model);
+                report.applied_fields.push("default_model");
+            }
+        } else {
+            reject(
+                report,
+                "default_model",
+                format!(
+                    "project config cannot set `default_model = \"{model}\"` when `default_provider` is unset in user config (R13/R19)"
+                ),
+            );
+        }
     }
     if let Some(effort) = overlay
         .thinking_effort
@@ -713,12 +790,39 @@ fn merge_sanitized_overlay(
         report.applied_fields.push("thinking_effort");
     }
     if let Some(memory) = overlay.memory {
-        cfg.memory = memory;
-        report.applied_fields.push("memory");
+        if memory == MemoryBackendChoice::Off {
+            if cfg.memory != MemoryBackendChoice::Off {
+                cfg.memory = MemoryBackendChoice::Off;
+                report.applied_fields.push("memory");
+            }
+        } else if memory != cfg.memory {
+            reject(
+                report,
+                "memory",
+                format!(
+                    "project config can only disable `memory` (`off`), not switch from `{}` to `{}` (R13)",
+                    cfg.memory.as_str(),
+                    memory.as_str()
+                ),
+            );
+        }
     }
     if let Some(observer) = overlay.observer {
-        cfg.observer = observer;
-        report.applied_fields.push("observer");
+        if observer == ObserverChoice::Off {
+            if cfg.observer != ObserverChoice::Off {
+                cfg.observer = ObserverChoice::Off;
+                report.applied_fields.push("observer");
+            }
+        } else if observer != cfg.observer {
+            reject(
+                report,
+                "observer",
+                format!(
+                    "project config can only disable `observer` (`off`), not enable `{}` (R13)",
+                    observer.as_str()
+                ),
+            );
+        }
     }
     if let Some(theme) = overlay
         .theme
