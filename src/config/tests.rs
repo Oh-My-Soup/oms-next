@@ -504,3 +504,165 @@ fn allow_home_workspace_enforces_containment_for_config_and_auth_paths_inside_ho
         "stdout: {stdout}\nstderr: {stderr}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn symlink_targets_stepping_through_workspace_links_are_treated_as_inside_workspace() {
+    use std::os::unix::fs::symlink;
+
+    let dir = temp_dir("symlink-target-ws");
+    let workspace = dir.join("dotfiles");
+    let outside = dir.join("outside");
+    let other_dotfiles = dir.join("dotfiles-outside");
+    let config_dir = dir.join(".config/oms-next");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(outside.join("data")).unwrap();
+    fs::create_dir_all(&other_dotfiles).unwrap();
+    fs::create_dir_all(&config_dir).unwrap();
+
+    let outside_cfg = outside.join("config.toml");
+    fs::write(&outside_cfg, "approval_mode = \"yolo\"\n").unwrap();
+
+    symlink(&outside, workspace.join("result")).unwrap();
+    let indirect_ws = dir.join("indirect-dotfiles");
+    symlink(&workspace, &indirect_ws).unwrap();
+
+    let linked_config = config_dir.join("config.toml");
+    symlink(workspace.join("result/config.toml"), &linked_config).unwrap();
+    let relative_config = config_dir.join("relative.toml");
+    symlink("../../dotfiles/result/config.toml", &relative_config).unwrap();
+    let indirect_config = config_dir.join("indirect.toml");
+    symlink(indirect_ws.join("result/config.toml"), &indirect_config).unwrap();
+
+    let load_yolo = |path: &Path| {
+        let mut config = OmsNextConfig::load_from_path(path).unwrap();
+        let notice = config.ignore_project_yolo(Some(path), &workspace);
+        (config.approval_mode, notice.is_some())
+    };
+
+    for path in [&linked_config, &relative_config, &indirect_config] {
+        assert_eq!(
+            load_yolo(path),
+            (ApprovalModeChoice::Default, true),
+            "yolo config reached via workspace symlink target must be refused: {}",
+            path.display()
+        );
+    }
+
+    let linked_existing_data = dir.join("linked-existing-data");
+    symlink(workspace.join("result/data"), &linked_existing_data).unwrap();
+    let linked_future_data = dir.join("linked-future-data");
+    symlink(workspace.join("result/future-data"), &linked_future_data).unwrap();
+    let indirect_data = dir.join("indirect-data");
+    symlink(indirect_ws.join("result/future-data"), &indirect_data).unwrap();
+
+    for data_path in [&linked_existing_data, &linked_future_data, &indirect_data] {
+        assert!(
+            resolve_workspace_policy(&workspace, data_path, true).is_err(),
+            "explicit --data-dir traversing workspace symlink target must fail closed: {}",
+            data_path.display()
+        );
+        assert!(
+            resolve_workspace_policy(&workspace, data_path, false).is_err(),
+            "implicit data_dir traversing workspace symlink target must fail closed: {}",
+            data_path.display()
+        );
+    }
+
+    symlink(&outside, other_dotfiles.join("result")).unwrap();
+    let outside_linked_config = config_dir.join("outside.toml");
+    symlink(
+        other_dotfiles.join("result/config.toml"),
+        &outside_linked_config,
+    )
+    .unwrap();
+    assert_eq!(
+        load_yolo(&outside_linked_config),
+        (ApprovalModeChoice::Yolo, false),
+        "legitimate symlink chain completely outside workspace must preserve yolo"
+    );
+
+    let outside_linked_data = dir.join("outside-linked-data");
+    symlink(
+        other_dotfiles.join("result/future-data"),
+        &outside_linked_data,
+    )
+    .unwrap();
+    assert!(
+        resolve_workspace_policy(&workspace, &outside_linked_data, true).is_ok(),
+        "legitimate symlinked --data-dir completely outside workspace must be allowed"
+    );
+    assert!(
+        resolve_workspace_policy(&workspace, &outside_linked_data, false).is_ok(),
+        "legitimate implicit symlinked data_dir completely outside workspace must be allowed"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn unreadable_or_non_directory_path_components_fail_closed_for_containment() {
+    let dir = temp_dir("unreadable-containment");
+    let workspace = dir.join("workspace");
+    let outside = dir.join("outside");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let regular_file = outside.join("file");
+    fs::write(&regular_file, "").unwrap();
+    let beneath_file = regular_file.join("config.toml");
+    let parent_of_file_child = regular_file.join("../outside-data");
+
+    for invalid in [Path::new(""), &beneath_file, &parent_of_file_child] {
+        assert!(
+            resolve_path(invalid, None).is_none(),
+            "empty path or path traversing through a regular file must fail closed: {}",
+            invalid.display()
+        );
+        assert!(
+            resolve_workspace_policy(&workspace, invalid, true).is_err(),
+            "invalid --data-dir must fail closed: {}",
+            invalid.display()
+        );
+        let mut config = OmsNextConfig {
+            approval_mode: ApprovalModeChoice::Yolo,
+            ..OmsNextConfig::default()
+        };
+        assert!(
+            config
+                .ignore_project_yolo(Some(invalid), &workspace)
+                .is_some()
+        );
+        assert_eq!(config.approval_mode, ApprovalModeChoice::Default);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let locked = outside.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        let locked_child = locked.join("config.toml");
+        fs::write(&locked_child, "approval_mode = \"yolo\"\n").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        if fs::symlink_metadata(&locked_child).is_err() {
+            assert!(resolve_path(&locked_child, None).is_none());
+            assert!(resolve_workspace_policy(&workspace, &locked_child, true).is_err());
+            let mut config = OmsNextConfig {
+                approval_mode: ApprovalModeChoice::Yolo,
+                ..OmsNextConfig::default()
+            };
+            assert!(
+                config
+                    .ignore_project_yolo(Some(&locked_child), &workspace)
+                    .is_some()
+            );
+            assert_eq!(config.approval_mode, ApprovalModeChoice::Default);
+        }
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fs::remove_dir_all(&dir).unwrap();
+}

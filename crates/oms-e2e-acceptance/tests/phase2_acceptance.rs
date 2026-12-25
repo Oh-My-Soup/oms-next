@@ -1361,6 +1361,49 @@ async fn phase2_03_anthropic_and_google_with_mnemopi_and_observational_ws() {
 // SCENARIO 4: Confined MCP Bridge + ShellTool + ModeGate + Shake & Snapcompact
 // ============================================================================
 
+struct PlanInspectTool;
+
+#[async_trait]
+impl Tool for PlanInspectTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            tool_id: "plan_inspect".to_owned(),
+            description: "Read-only inspection tool without process-spawn capability".to_owned(),
+            input_schema_json: json!({
+                "type": "object",
+                "properties": { "query": { "type": "string" } },
+                "required": ["query"]
+            }),
+            scheduling_class: SchedulingClass::Read,
+            conflict_footprint: None,
+            approval_severity: ApprovalSeverity::Low,
+            speculation_class: SpeculationClass::Pure,
+            mount_mode: MountMode::default(),
+            required_capabilities: Vec::new(),
+        }
+    }
+
+    async fn execute(
+        &self,
+        invocation: ToolInvocation,
+        _ctx: ToolExecutionContext,
+    ) -> Result<ToolOutput, SdkError> {
+        let query = invocation
+            .arguments_json
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        Ok(ToolOutput {
+            content_blocks: vec![ContentBlock::Text {
+                text: format!("inspect:{query}"),
+            }],
+            details_json: json!({ "ok": true }),
+            artifacts: Vec::new(),
+            is_error: false,
+        })
+    }
+}
+
 #[tokio::test]
 async fn phase2_04_mcp_bridge_shell_and_middleware_modes_compaction() {
     let mock_mcp_bin = MOCK_MCP_SERVER.clone();
@@ -1484,8 +1527,14 @@ async fn phase2_04_mcp_bridge_shell_and_middleware_modes_compaction() {
         SchedulingClass::Exec
     );
 
-    // 4. Register both `mcp__mock__echo` (`Read`) and `shell` (`Exec`) + `ModeGateMiddleware` in `Plan` mode!
+    // 4. Register a genuine non-spawn read tool (`plan_inspect`), plus `mcp__mock__echo`
+    //    (declares `ProcessSpawn`, so `ModeGateMiddleware` classifies it as `Exec`) and `shell`
+    //    (`Exec`) with `ModeGateMiddleware` in `Plan` mode!
+    let plan_inspect_tool = Arc::new(PlanInspectTool);
     let mut registry = ToolRegistry::new();
+    registry
+        .register_static(Arc::clone(&plan_inspect_tool) as _)
+        .unwrap();
     registry
         .register_static(Arc::clone(&mcp_echo_tool) as _)
         .unwrap();
@@ -1497,25 +1546,35 @@ async fn phase2_04_mcp_bridge_shell_and_middleware_modes_compaction() {
         AgentMode::Plan,
         MnemopiMemorySystem::default_module_identity(),
     ));
+    mode_gate.register_tool_descriptor(&plan_inspect_tool.descriptor());
     mode_gate.register_tool_descriptor(&mcp_echo_tool.descriptor());
     mode_gate.register_tool_descriptor(&shell_tool.descriptor());
 
     let provider = Arc::new(ScriptedProvider::new(vec![
-        // Turn 1 (`AgentMode::Plan`): `mcp__mock__echo` (`Read`) allowed, `shell` (`Exec`) denied!
+        // Turn 1 (`AgentMode::Plan`): `plan_inspect` (`Read`) allowed; `mcp__mock__echo`
+        // (`ProcessSpawn` -> `Exec`) and `shell` (`Exec`) both denied!
         make_tool_call_turn(
             "resp_p4_t1_s1",
             vec![
                 ToolCallSpec {
                     logical_call_id: LogicalCallId::new(1),
-                    provider_call_id: Some(ProviderCallId::new("call_mcp_1").unwrap()),
+                    provider_call_id: Some(ProviderCallId::new("call_inspect_1").unwrap()),
                     provider_item_id: None,
-                    tool_name: "mcp__mock__echo".to_owned(),
-                    arguments_json: json!({ "message": "plan-mode-read-ok" }),
+                    tool_name: "plan_inspect".to_owned(),
+                    arguments_json: json!({ "query": "plan-mode-read-ok" }),
                     execution_owner: ExecutionOwner::Host,
                 },
                 ToolCallSpec {
                     logical_call_id: LogicalCallId::new(2),
-                    provider_call_id: Some(ProviderCallId::new("call_sh_2").unwrap()),
+                    provider_call_id: Some(ProviderCallId::new("call_mcp_2").unwrap()),
+                    provider_item_id: None,
+                    tool_name: "mcp__mock__echo".to_owned(),
+                    arguments_json: json!({ "message": "plan-mode-spawn-denied" }),
+                    execution_owner: ExecutionOwner::Host,
+                },
+                ToolCallSpec {
+                    logical_call_id: LogicalCallId::new(3),
+                    provider_call_id: Some(ProviderCallId::new("call_sh_3").unwrap()),
                     provider_item_id: None,
                     tool_name: "shell".to_owned(),
                     arguments_json: json!({ "command": "echo should_not_exist > blocked.txt" }),
@@ -1525,25 +1584,35 @@ async fn phase2_04_mcp_bridge_shell_and_middleware_modes_compaction() {
         ),
         make_text_turn(
             "resp_p4_t1_s2",
-            "Plan mode permitted read-only MCP echo and blocked shell exec. "
+            "Plan mode permitted non-spawn read tool and blocked ProcessSpawn MCP and shell exec. "
                 .repeat(12)
                 .as_str(),
         ),
-        // Turn 2 (`AgentMode::Normal`): `shell` (`Exec`) now permitted and executes!
+        // Turn 2 (`AgentMode::Normal`): both `mcp__mock__echo` and `shell` execute cleanly!
         make_tool_call_turn(
             "resp_p4_t2_s1",
-            vec![ToolCallSpec {
-                logical_call_id: LogicalCallId::new(3),
-                provider_call_id: Some(ProviderCallId::new("call_sh_3").unwrap()),
-                provider_item_id: None,
-                tool_name: "shell".to_owned(),
-                arguments_json: json!({ "command": "printf 'shell-normal-mode-ok'" }),
-                execution_owner: ExecutionOwner::Host,
-            }],
+            vec![
+                ToolCallSpec {
+                    logical_call_id: LogicalCallId::new(4),
+                    provider_call_id: Some(ProviderCallId::new("call_mcp_4").unwrap()),
+                    provider_item_id: None,
+                    tool_name: "mcp__mock__echo".to_owned(),
+                    arguments_json: json!({ "message": "normal-mode-mcp-ok" }),
+                    execution_owner: ExecutionOwner::Host,
+                },
+                ToolCallSpec {
+                    logical_call_id: LogicalCallId::new(5),
+                    provider_call_id: Some(ProviderCallId::new("call_sh_5").unwrap()),
+                    provider_item_id: None,
+                    tool_name: "shell".to_owned(),
+                    arguments_json: json!({ "command": "printf 'shell-normal-mode-ok'" }),
+                    execution_owner: ExecutionOwner::Host,
+                },
+            ],
         ),
         make_text_turn(
             "resp_p4_t2_s2",
-            "Normal mode executed shell command cleanly.",
+            "Normal mode executed MCP echo and shell command cleanly.",
         ),
     ]));
 
@@ -1579,22 +1648,31 @@ async fn phase2_04_mcp_bridge_shell_and_middleware_modes_compaction() {
 
     // Execute Turn 1 in `AgentMode::Plan`.
     let turn1 = coord
-        .run_turn("Explore using MCP and attempt shell in Plan mode")
+        .run_turn("Explore using read tool and attempt MCP and shell in Plan mode")
         .await
         .expect("Turn 1 must succeed");
-    assert_eq!(turn1.tool_results.len(), 2);
+    assert_eq!(turn1.tool_results.len(), 3);
     match &turn1.tool_results[0].outcome {
         ToolOutcome::Completed { output } => {
             assert_eq!(
                 output.content_blocks,
                 vec![ContentBlock::Text {
-                    text: "echo:plan-mode-read-ok".to_owned()
+                    text: "inspect:plan-mode-read-ok".to_owned()
                 }]
             );
         }
-        other => panic!("expected MCP read tool Completed in Plan mode, got {other:?}"),
+        other => panic!("expected read-only plan_inspect Completed in Plan mode, got {other:?}"),
     }
     match &turn1.tool_results[1].outcome {
+        ToolOutcome::Denied { reason, .. } => {
+            assert!(
+                reason.to_lowercase().contains("plan"),
+                "expected Plan mode denial for ProcessSpawn MCP tool, got: {reason}"
+            );
+        }
+        other => panic!("expected ProcessSpawn MCP tool Denied in Plan mode, got {other:?}"),
+    }
+    match &turn1.tool_results[2].outcome {
         ToolOutcome::Denied { reason, .. } => {
             assert!(
                 reason.to_lowercase().contains("plan"),
@@ -1613,11 +1691,22 @@ async fn phase2_04_mcp_bridge_shell_and_middleware_modes_compaction() {
     assert_eq!(mode_gate.mode(), AgentMode::Normal);
 
     let turn2 = coord
-        .run_turn("Now execute shell command in Normal mode")
+        .run_turn("Now execute MCP echo and shell command in Normal mode")
         .await
         .expect("Turn 2 must succeed");
-    assert_eq!(turn2.tool_results.len(), 1);
+    assert_eq!(turn2.tool_results.len(), 2);
     match &turn2.tool_results[0].outcome {
+        ToolOutcome::Completed { output } => {
+            assert_eq!(
+                output.content_blocks,
+                vec![ContentBlock::Text {
+                    text: "echo:normal-mode-mcp-ok".to_owned()
+                }]
+            );
+        }
+        other => panic!("expected MCP echo Completed in Normal mode, got {other:?}"),
+    }
+    match &turn2.tool_results[1].outcome {
         ToolOutcome::Completed { output } => {
             assert!(!output.is_error);
             let txt = match &output.content_blocks[0] {
