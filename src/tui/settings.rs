@@ -190,6 +190,19 @@ pub(super) async fn save_setting_changes(state: &mut TuiWorkerState, changes: Se
     }
 }
 
+/// Apply and persist already-validated [`SettingValue`] entries into `state.cfg` and the config
+/// file, queuing them in `state.unsaved` for retry if the write fails.
+pub(super) async fn persist_setting_values(state: &mut TuiWorkerState, values: &[SettingValue]) {
+    if values.is_empty() {
+        return;
+    }
+    for value in values {
+        value.write_to(&mut state.cfg);
+        value.clear_override(&mut state.opts);
+    }
+    save_values(state, values).await;
+}
+
 /// Write settings that are in effect into the config file, and tell the user.
 async fn save_values(state: &mut TuiWorkerState, values: &[SettingValue]) {
     let saved = write_config(state, values);

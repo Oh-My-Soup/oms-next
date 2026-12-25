@@ -142,11 +142,21 @@ fn default_endpoint_for_provider(kind: ProviderKind, model_id: &str) -> String {
 
 fn normalize_openai_endpoint(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
+    #[cfg(feature = "provider-openai")]
+    {
+        if let Some(kind) = oms_provider_openai::OpenAiApiKind::from_endpoint(trimmed) {
+            return kind.resolve_endpoint(trimmed);
+        }
+    }
     if trimmed.ends_with("/codex/responses")
         || trimmed.ends_with("/responses")
         || trimmed.ends_with("/chat/completions")
     {
         trimmed.to_owned()
+    } else if trimmed.ends_with("/codex") {
+        format!("{trimmed}/responses")
+    } else if trimmed.ends_with("/backend-api") {
+        format!("{trimmed}/codex/responses")
     } else if trimmed.ends_with("/v1") {
         format!("{trimmed}/responses")
     } else {
@@ -381,6 +391,26 @@ mod tests {
         ] {
             assert_eq!(hide_url_secrets(url), shown, "{url}");
         }
+    }
+
+    #[test]
+    fn normalize_openai_endpoint_preserves_codex_backend_api_paths() {
+        assert_eq!(
+            normalize_openai_endpoint("https://chatgpt.com/backend-api"),
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+        assert_eq!(
+            normalize_openai_endpoint("https://chatgpt.com/backend-api/codex"),
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+        assert_eq!(
+            normalize_openai_endpoint("https://api.openai.com/v1"),
+            "https://api.openai.com/v1/responses"
+        );
+        assert_eq!(
+            normalize_openai_endpoint("https://api.openai.com/v1/chat/completions"),
+            "https://api.openai.com/v1/chat/completions"
+        );
     }
 
     #[test]

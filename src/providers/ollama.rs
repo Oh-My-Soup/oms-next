@@ -20,7 +20,7 @@ use super::{
     },
     discovery::non_empty_env,
     endpoints::hide_url_secrets,
-    replay::session_replay_store,
+    replay::{session_image_resolver, session_replay_store},
 };
 use crate::config::OmsResult;
 
@@ -99,6 +99,7 @@ pub(super) fn build_ollama_provider(
         };
 
     let capabilities = provider_capabilities(&cfg.endpoint_url, cfg.secret_handle.as_ref())?;
+    let image_resolver = session_image_resolver(&store, session_id);
     let mut provider = OllamaChatProvider::new(cfg, broker)
         .map_err(|error| format!("failed to construct OllamaChatProvider: {error}"))?
         .with_epoch_provider(Arc::new(epochs))
@@ -107,7 +108,8 @@ pub(super) fn build_ollama_provider(
             store,
             session_id,
             Some(redactor.clone()),
-        )));
+        )))
+        .with_image_resolver(image_resolver);
 
     if let Some(cb) = wrap_redacted_thinking_hook(thinking_hook, redactor.clone()) {
         provider = provider.with_thinking_callback(cb);

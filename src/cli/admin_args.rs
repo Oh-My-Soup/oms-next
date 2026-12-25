@@ -388,9 +388,9 @@ pub(crate) struct GcArgs {
     /// Strip provider replay attachments and unreferenced payload blobs from unleased sessions.
     #[arg(long)]
     pub(crate) strip_replays: bool,
-    /// Prune unpinned, unleased sessions older than this many days.
-    #[arg(long)]
-    pub(crate) archive_older_than_days: Option<u64>,
+    /// Delete unpinned, unleased sessions older than this many days.
+    #[arg(long, alias = "archive-older-than-days")]
+    pub(crate) delete_older_than_days: Option<u64>,
     /// Run `PRAGMA wal_checkpoint(TRUNCATE)` after committing GC mutations.
     #[arg(long)]
     pub(crate) checkpoint_wal: bool,

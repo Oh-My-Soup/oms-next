@@ -358,7 +358,7 @@ impl LiveRpcHost {
         let note = SessionNote {
             id: params.id,
             body: ctx.redact_str(&params.body),
-            created_at_ms: now_unix_ms(),
+            created_at_unix_ms: now_unix_ms(),
             pinned: params.pinned,
         };
         let stored = stack

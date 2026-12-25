@@ -1,5 +1,5 @@
-//! Bridges `ssh://` and TRAMP (`/ssh:host:/path`) remote file URIs on `read_file`,
-//! `write_file`, and `list_dir` through `oms-tool-ssh`'s [`oms_tool_ssh::SshFileTransfer`].
+//! Bridges `ssh://` and TRAMP (`/ssh:host:/path`) remote file URIs on `read_file` and
+//! `list_dir` through `oms-tool-ssh`'s [`oms_tool_ssh::SshFileTransfer`].
 //!
 //! # Security Invariants (`R13`, `R19`, `CS-34`)
 //! - `#![forbid(unsafe_code)]`
@@ -27,7 +27,6 @@ use serde_json::{Value, json};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SshUriOp {
     ReadFile,
-    WriteFile,
     ListDir,
 }
 
@@ -184,47 +183,6 @@ impl SshUriFileTool {
                         "sha256": result.sha256.as_hex(),
                         "bytes": result.bytes.len(),
                         "truncated": result.truncated,
-                        "transport": "ssh",
-                    }),
-                    is_error: false,
-                    artifacts: Vec::new(),
-                })
-            }
-            SshUriOp::WriteFile => {
-                let content = invocation
-                    .arguments_json
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        SdkError::InvalidArgument(
-                            "write_file requires string `content` for remote ssh:// / TRAMP writes"
-                                .to_owned(),
-                        )
-                    })?;
-                let result = transfer
-                    .write(
-                        raw_path,
-                        &open_sessions,
-                        &auth,
-                        content.as_bytes(),
-                        &invocation.granted_capabilities,
-                        &mut ctx.cancel,
-                    )
-                    .await
-                    .map_err(|error| SdkError::Internal(error.to_string()))?;
-                Ok(ToolOutput {
-                    content_blocks: vec![ContentBlock::Text {
-                        text: format!(
-                            "Wrote {} bytes to `{}` (sha256={}).",
-                            result.bytes_written,
-                            result.remote_path,
-                            result.sha256.as_hex()
-                        ),
-                    }],
-                    details_json: json!({
-                        "remote_path": result.remote_path,
-                        "bytes_written": result.bytes_written,
-                        "sha256": result.sha256.as_hex(),
                         "transport": "ssh",
                     }),
                     is_error: false,

@@ -173,11 +173,22 @@ pub(crate) fn build_authority_layers(
                         needs_any_resource = true;
                         needs_secret_scope = true;
                     }
-                    Some("browser" | "mcp") => {
+                    Some("browser") => {
                         only_files = false;
                         only_workspace_fs = false;
                         flags.process_spawn = true;
                         flags.network_connect = true;
+                        needs_any_resource = true;
+                    }
+                    Some("mcp") => {
+                        only_files = false;
+                        only_workspace_fs = false;
+                        if expose_workspace_root {
+                            flags.fs_read = true;
+                        }
+                        flags.process_spawn = true;
+                        flags.network_connect = true;
+                        flags.delegate = true;
                         needs_any_resource = true;
                     }
                     Some("web" | "forge") => {

@@ -272,7 +272,7 @@ async fn handle_notes_command(state: &mut TuiWorkerState, arg: &str) {
     let note = SessionNote {
         id: note_id,
         body: body.to_owned(),
-        created_at_ms: now_ms,
+        created_at_unix_ms: now_ms,
         pinned: true,
     };
     match live.stack.coordinator.add_session_note(note).await {

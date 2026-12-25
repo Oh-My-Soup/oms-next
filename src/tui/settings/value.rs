@@ -34,6 +34,10 @@ pub(in crate::tui) enum SettingValue {
     ViewportMode(ViewportMode),
     VimMode(bool),
     ReadGroupCollapse(bool),
+    /// Persisted resolved default provider (`oms-catalog` or built-in `ProviderKind::as_str`).
+    DefaultProvider(String),
+    /// Persisted resolved default model (`provider/model` for catalog or `model_id` for built-in).
+    DefaultModel(String),
 }
 
 fn parse_bool(text: &str) -> Option<bool> {
@@ -122,6 +126,8 @@ impl SettingValue {
             }
             Self::VimMode(enabled) => cfg.vim_mode = *enabled,
             Self::ReadGroupCollapse(enabled) => cfg.read_group_collapse = *enabled,
+            Self::DefaultProvider(provider) => cfg.default_provider = Some(provider.clone()),
+            Self::DefaultModel(model) => cfg.default_model = Some(model.clone()),
         }
     }
 
@@ -134,6 +140,8 @@ impl SettingValue {
             Self::ToolPack(_) => opts.tools_override = None,
             Self::Memory(_) => opts.memory_override = None,
             Self::Observer(_) => opts.observer_override = None,
+            Self::DefaultProvider(_) => opts.provider_override = None,
+            Self::DefaultModel(_) => opts.model_override = None,
             Self::ShellSandbox(_)
             | Self::BrowserPublicSubresources(_)
             | Self::Theme(_)
@@ -163,7 +171,9 @@ impl SettingValue {
             | Self::StatusPreset(_)
             | Self::ViewportMode(_)
             | Self::VimMode(_)
-            | Self::ReadGroupCollapse(_) => {}
+            | Self::ReadGroupCollapse(_)
+            | Self::DefaultProvider(_)
+            | Self::DefaultModel(_) => {}
         }
     }
 
@@ -183,7 +193,9 @@ impl SettingValue {
             | Self::StatusPreset(_)
             | Self::ViewportMode(_)
             | Self::VimMode(_)
-            | Self::ReadGroupCollapse(_) => None,
+            | Self::ReadGroupCollapse(_)
+            | Self::DefaultProvider(_)
+            | Self::DefaultModel(_) => None,
         }
     }
 
@@ -211,7 +223,10 @@ impl SettingValue {
                 SettingKey::ReadGroupCollapse,
                 on_off_text(*enabled).to_owned(),
             ),
-            Self::Theme(_) | Self::ComposerShape(_) => return None,
+            Self::Theme(_)
+            | Self::ComposerShape(_)
+            | Self::DefaultProvider(_)
+            | Self::DefaultModel(_) => return None,
         };
         let meaning = key
             .choices()

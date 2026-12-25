@@ -380,17 +380,7 @@ impl Resolver<'_> {
         let endpoint = self.endpoint_for(&TargetProvider::Catalog(profile.provider_id.clone()))?;
         let endpoint_url = endpoint.map_or_else(
             || profile.endpoint_url.clone(),
-            |endpoint| match profile.api_kind {
-                oms_provider_openai::OpenAiApiKind::ChatCompletions => {
-                    oms_provider_openai::resolve_chat_completions_endpoint(endpoint)
-                }
-                oms_provider_openai::OpenAiApiKind::Responses => {
-                    oms_provider_openai::resolve_responses_endpoint(endpoint)
-                }
-                oms_provider_openai::OpenAiApiKind::CodexResponses => {
-                    oms_provider_openai::resolve_codex_responses_endpoint(endpoint)
-                }
-            },
+            |endpoint| profile.api_kind.resolve_endpoint(endpoint),
         );
         let model_effort = non_empty(Some(&profile.thinking_effort)).map(str::to_owned);
         let target = Target {

@@ -3,7 +3,7 @@
 use std::sync::{PoisonError, atomic::Ordering};
 
 use async_trait::async_trait;
-use oms_contracts::{BranchId, CompactionMode, CompactionStrategy, LeaseEpoch, SessionId};
+use oms_contracts::{BranchId, CompactionMode, LeaseEpoch, SessionId};
 use oms_frontend_rpc::{
     AbortParams, AbortResult, AuthStatusParams, AuthStatusResult, CompactParams, CompactResult,
     ConfigGetParams, ConfigGetResult, ContextInspectParams, ContextInspectResult, EffortSetParams,
@@ -29,15 +29,6 @@ use super::{LiveRpcHost, close_rpc_session, current_run_and_turn, run_live_rpc_t
 use crate::runtime_stack::{allocate_next_session_id, scrub_with_redactor};
 
 pub(super) const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 128_000;
-
-const fn compaction_mode_from_strategy(strategy: CompactionStrategy) -> CompactionMode {
-    match strategy {
-        CompactionStrategy::Soft | CompactionStrategy::Remote => CompactionMode::Soft,
-        CompactionStrategy::Handoff => CompactionMode::Handoff,
-        CompactionStrategy::LocalHandoff => CompactionMode::LocalHandoff,
-        CompactionStrategy::Shake => CompactionMode::Shake,
-    }
-}
 
 #[async_trait]
 impl RpcRuntimeHost for LiveRpcHost {
@@ -178,7 +169,7 @@ impl RpcRuntimeHost for LiveRpcHost {
         ctx: RpcContext,
     ) -> Result<CompactResult, RpcError> {
         let session = self.resolve_session(params.session_id, &ctx, false).await?;
-        let strategy = params.strategy.unwrap_or_default();
+        let strategy = params.strategy.unwrap_or(CompactionMode::Soft);
         let mut guard = session.stack.lock().await;
         let Some(stack) = guard.as_mut() else {
             return Err(RpcError::session_not_found("session is closed"));
@@ -187,7 +178,7 @@ impl RpcRuntimeHost for LiveRpcHost {
             .coordinator
             .compact_session_with_options(CompactionRequest {
                 context_limit_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
-                mode: compaction_mode_from_strategy(strategy),
+                mode: strategy,
                 focus: params.custom_instructions,
                 force_below_hysteresis: true,
             })

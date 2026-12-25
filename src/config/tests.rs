@@ -355,7 +355,7 @@ fn deep_and_cyclic_symlink_chains_resolve_past_ntfs_limit_and_fail_closed_when_e
     let exhausted_hops = MAX_SYMLINK_DEPTH + 1;
     let exhausted_outside =
         make_chain("exhausted-out", exhausted_hops, outside.join("future-data"));
-    assert!(resolve_for_containment(&exhausted_outside).is_none());
+    assert!(resolve_path(&exhausted_outside, None).is_none());
     assert!(
         resolve_workspace_policy(&workspace, &exhausted_outside, true).is_err(),
         "depth-exhausted explicit --data-dir must fail closed"
@@ -384,7 +384,7 @@ fn deep_and_cyclic_symlink_chains_resolve_past_ntfs_limit_and_fail_closed_when_e
     let cycle_beta = dir.join("cycle-beta");
     symlink(&cycle_beta, &cycle_alpha).unwrap();
     symlink(&cycle_alpha, &cycle_beta).unwrap();
-    assert!(resolve_for_containment(&cycle_alpha).is_none());
+    assert!(resolve_path(&cycle_alpha, None).is_none());
     assert!(resolve_workspace_policy(&workspace, &cycle_alpha, true).is_err());
     assert!(resolve_workspace_policy(&cycle_alpha, &outside, true).is_err());
     assert_eq!(
@@ -523,10 +523,14 @@ fn symlink_targets_stepping_through_workspace_links_are_treated_as_inside_worksp
     let outside_cfg = outside.join("config.toml");
     fs::write(&outside_cfg, "approval_mode = \"yolo\"\n").unwrap();
 
+    // `result` lives inside the workspace and leads back outside it; the agent can swap it.
     symlink(&outside, workspace.join("result")).unwrap();
+    // Indirect symlink outside the workspace pointing to the workspace itself.
     let indirect_ws = dir.join("indirect-dotfiles");
     symlink(&workspace, &indirect_ws).unwrap();
 
+    // Direct, relative, and indirect symlinks outside the workspace whose targets traverse
+    // `dotfiles/result` inside the workspace.
     let linked_config = config_dir.join("config.toml");
     symlink(workspace.join("result/config.toml"), &linked_config).unwrap();
     let relative_config = config_dir.join("relative.toml");
@@ -549,6 +553,8 @@ fn symlink_targets_stepping_through_workspace_links_are_treated_as_inside_worksp
         );
     }
 
+    // `--data-dir` (existing and non-existent) through the same symlink chain must also fail
+    // closed.
     let linked_existing_data = dir.join("linked-existing-data");
     symlink(workspace.join("result/data"), &linked_existing_data).unwrap();
     let linked_future_data = dir.join("linked-future-data");
@@ -569,6 +575,9 @@ fn symlink_targets_stepping_through_workspace_links_are_treated_as_inside_worksp
         );
     }
 
+    // Positive controls: legitimate multi-hop symlinks completely outside the workspace
+    // (including a sibling whose name shares a string prefix with the workspace) remain
+    // allowed for both config and `--data-dir`.
     symlink(&outside, other_dotfiles.join("result")).unwrap();
     let outside_linked_config = config_dir.join("outside.toml");
     symlink(
@@ -611,9 +620,17 @@ fn unreadable_or_non_directory_path_components_fail_closed_for_containment() {
     let regular_file = outside.join("file");
     fs::write(&regular_file, "").unwrap();
     let beneath_file = regular_file.join("config.toml");
+    let parent_of_file = regular_file.join("..");
     let parent_of_file_child = regular_file.join("../outside-data");
+    let dot_parent_of_file_child = regular_file.join("./../outside-data");
 
-    for invalid in [Path::new(""), &beneath_file, &parent_of_file_child] {
+    for invalid in [
+        Path::new(""),
+        &beneath_file,
+        &parent_of_file,
+        &parent_of_file_child,
+        &dot_parent_of_file_child,
+    ] {
         assert!(
             resolve_path(invalid, None).is_none(),
             "empty path or path traversing through a regular file must fail closed: {}",
@@ -646,6 +663,7 @@ fn unreadable_or_non_directory_path_components_fail_closed_for_containment() {
         fs::write(&locked_child, "approval_mode = \"yolo\"\n").unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
 
+        // Skip only when running with privileges (such as root) that bypass mode bits.
         if fs::symlink_metadata(&locked_child).is_err() {
             assert!(resolve_path(&locked_child, None).is_none());
             assert!(resolve_workspace_policy(&workspace, &locked_child, true).is_err());
@@ -665,4 +683,74 @@ fn unreadable_or_non_directory_path_components_fail_closed_for_containment() {
     }
 
     fs::remove_dir_all(&dir).unwrap();
+}
+#[cfg(windows)]
+#[test]
+fn windows_drive_relative_and_rooted_paths_preserve_parent_components_for_containment() {
+    use std::path::Component;
+
+    // Anchor against `Cargo.toml` in the current working directory so both `\...` and
+    // `X:...` resolve against the active drive without mutating process-global `current_dir`
+    // (even when `temp_dir()` lives on a different drive, e.g. `C:` vs `D:` on CI runners).
+    let cwd = std::env::current_dir().unwrap();
+    let regular_file = cwd.join("Cargo.toml");
+    assert!(
+        regular_file.is_file(),
+        "expected Cargo.toml regular file in {}",
+        cwd.display()
+    );
+    let outside_ws = temp_dir("windows-drive-rooted-containment");
+    fs::create_dir_all(&outside_ws).unwrap();
+
+    let mut comps = regular_file.components();
+    let Some(Component::Prefix(prefix)) = comps.next() else {
+        panic!(
+            "expected Windows drive prefix on {}",
+            regular_file.display()
+        );
+    };
+    let drive = prefix.as_os_str().to_string_lossy().into_owned();
+    let rooted_file = comps.as_path().to_path_buf();
+    assert!(rooted_file.has_root() && !rooted_file.is_absolute());
+
+    // 1. Rooted path without drive (`\...\Cargo.toml\..\data` vs valid `\...\data`).
+    let rooted_invalid = rooted_file.join("..").join("oms-next-rooted-data");
+    assert!(
+        resolve_path(&rooted_invalid, None).is_none(),
+        "rooted path traversing a regular file then .. must fail closed: {}",
+        rooted_invalid.display()
+    );
+    assert!(resolve_workspace_policy(&outside_ws, &rooted_invalid, true).is_err());
+
+    let rooted_valid = rooted_file
+        .parent()
+        .unwrap()
+        .join("oms-next-rooted-nonexistent-data");
+    assert!(
+        resolve_path(&rooted_valid, None).is_some(),
+        "valid rooted path should resolve: {}",
+        rooted_valid.display()
+    );
+    assert!(resolve_workspace_policy(&cwd, &rooted_valid, true).is_err());
+    assert!(resolve_workspace_policy(&outside_ws, &rooted_valid, true).is_ok());
+
+    // 2. Drive-relative path (`X:Cargo.toml\..\data` vs valid `X:data`).
+    let drive_rel_invalid = PathBuf::from(format!("{drive}Cargo.toml\\..\\oms-next-rel-data"));
+    assert!(
+        resolve_path(&drive_rel_invalid, None).is_none(),
+        "drive-relative path traversing a regular file then .. must fail closed: {}",
+        drive_rel_invalid.display()
+    );
+    assert!(resolve_workspace_policy(&outside_ws, &drive_rel_invalid, true).is_err());
+
+    let drive_rel_valid = PathBuf::from(format!("{drive}oms-next-drive-rel-nonexistent-data"));
+    assert!(
+        resolve_path(&drive_rel_valid, None).is_some(),
+        "valid drive-relative path should resolve: {}",
+        drive_rel_valid.display()
+    );
+    assert!(resolve_workspace_policy(&cwd, &drive_rel_valid, true).is_err());
+    assert!(resolve_workspace_policy(&outside_ws, &drive_rel_valid, true).is_ok());
+
+    fs::remove_dir_all(&outside_ws).unwrap();
 }

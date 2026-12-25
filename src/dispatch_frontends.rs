@@ -51,12 +51,7 @@ use crate::{default_workspace, parse_optional_memory};
 /// Resolve the host data directory while ignoring `cfg.data_dir` if the config file resides inside
 /// `workspace` (`R13`/`R19`), without mutating `cfg` so downstream `sanitize_workspace_config`
 /// calls still emit every security warning.
-#[cfg(any(
-    feature = "frontend-tui",
-    feature = "frontend-acp",
-    feature = "frontend-rpc"
-))]
-fn safe_data_dir_for_workspace(
+pub(crate) fn safe_data_dir_for_workspace(
     explicit: Option<PathBuf>,
     cfg: &OmsNextConfig,
     config_path: Option<&Path>,

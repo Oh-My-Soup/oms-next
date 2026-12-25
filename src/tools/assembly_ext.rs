@@ -20,8 +20,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use oms_contracts::AuthorizationDomain;
+#[cfg(feature = "tool-files")]
+use oms_contracts::{ContentDigest, SessionId};
 use oms_runtime::ToolRegistry;
+#[cfg(feature = "tool-files")]
+use oms_sdk::SdkError;
 use oms_security_runtime::{LiveEpochFence, StreamingLiteralRedactor};
+#[cfg(feature = "tool-files")]
+use oms_storage_sqlite::{SqliteSessionStore, session_blob_scope};
 
 use super::assembly::Adapt;
 #[cfg(any(
@@ -106,19 +112,41 @@ pub(super) fn append_planned_ext_tool_ids(pack: &str, ids: &mut BTreeSet<String>
     }
 }
 
-/// Register the `oms-tool-files` suite (`read_file`, `list_dir`, `grep`, `glob`, `tree`, plus
-/// `write_file` when write authority is granted), wiring `EditStore` provenance and `ssh://`/TRAMP
-/// remote URI support when those companion features are compiled.
+/// Register the read-only `oms-tool-files` suite (`read_file`, `list_dir`, `grep`, `glob`,
+/// `tree`), wiring image blob recording, internal URI resolution, `EditStore` provenance, and
+/// `ssh://`/TRAMP remote URI support when those companion features are compiled.
 #[cfg(feature = "tool-files")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal assembly helper receiving session context from assemble_tools"
+)]
 pub(super) fn register_files_pack(
     registry: &mut ToolRegistry,
     adapt: Adapt<'_>,
-    allow_file_writes: bool,
+    session_store: &SqliteSessionStore,
+    session_id: SessionId,
+    #[cfg(feature = "context-discovery")] context_uri_resolver: Option<
+        &Arc<dyn oms_tool_files::InternalUriResolver>,
+    >,
     #[cfg(feature = "tool-edit")] edit_requested: bool,
     #[cfg(feature = "tool-edit")] edit_store: &oms_tool_edit::EditStore,
     #[cfg(feature = "tool-ssh")] ssh_tool: Option<&Arc<oms_tool_ssh::SshTool>>,
 ) -> OmsResult<()> {
     use oms_sdk::Tool;
+
+    let img_store = session_store.clone();
+    let img_scope = session_blob_scope(session_id);
+    let image_recorder: oms_tool_files::ImageBlobRecorder =
+        Arc::new(move |expected_ref, _media_type, bytes| {
+            let digest = ContentDigest::sha256_of(bytes);
+            let stored_ref = img_store.store_blob_scoped(&img_scope, &digest, bytes)?;
+            if &stored_ref != expected_ref {
+                return Err(SdkError::InvalidArgument(format!(
+                    "stored image blob ref `{stored_ref}` did not match expected `{expected_ref}`"
+                )));
+            }
+            Ok(())
+        });
 
     #[cfg(feature = "tool-edit")]
     let read_observer = edit_requested.then(|| {
@@ -130,18 +158,23 @@ pub(super) fn register_files_pack(
         ) as oms_tool_files::ReadFileObserver
     });
 
+    let read_builder =
+        oms_tool_files::ObservableReadFileTool::new().with_image_blob_recorder(image_recorder);
     #[cfg(feature = "tool-edit")]
-    let mut read_tool: Arc<dyn Tool> = if let Some(observer) = read_observer.clone() {
-        Arc::new(
-            oms_tool_files::ObservableReadFileTool::new()
-                .with_default_hashline(true)
-                .with_observer(observer),
-        )
+    let read_builder = if let Some(observer) = read_observer {
+        read_builder
+            .with_default_hashline(true)
+            .with_observer(observer)
     } else {
-        Arc::new(oms_tool_files::ReadFileTool)
+        read_builder
     };
-    #[cfg(not(feature = "tool-edit"))]
-    let mut read_tool: Arc<dyn Tool> = Arc::new(oms_tool_files::ReadFileTool);
+    #[cfg(feature = "context-discovery")]
+    let read_builder = if let Some(resolver) = context_uri_resolver {
+        read_builder.with_uri_resolver(Arc::clone(resolver))
+    } else {
+        read_builder
+    };
+    let mut read_tool: Arc<dyn Tool> = Arc::new(read_builder);
 
     let mut list_tool: Arc<dyn Tool> = Arc::new(oms_tool_files::ListDirTool);
 
@@ -162,33 +195,19 @@ pub(super) fn register_files_pack(
     register(registry, adapt, "read_file", read_tool)?;
     register(registry, adapt, "list_dir", list_tool)?;
 
-    if allow_file_writes {
-        let mut write_builder = oms_tool_files::WriteFileTool::new();
-        #[cfg(feature = "tool-edit")]
-        if let Some(observer) = read_observer.clone() {
-            write_builder = write_builder.with_observer(observer);
-        }
-        let mut write_tool: Arc<dyn Tool> = Arc::new(write_builder);
-        #[cfg(feature = "tool-ssh")]
-        if let Some(ssh) = ssh_tool {
-            write_tool = Arc::new(SshUriFileTool::new(
-                write_tool,
-                Arc::clone(ssh),
-                SshUriOp::WriteFile,
-            ));
-        }
-        register(
-            registry,
-            adapt,
-            oms_tool_files::WRITE_FILE_TOOL_ID,
-            write_tool,
-        )?;
-    }
-
     let mut grep_tool = oms_tool_files::GrepTool::new();
     #[cfg(feature = "tool-edit")]
-    if let Some(observer) = read_observer {
-        grep_tool = grep_tool.with_read_observer(observer);
+    if edit_requested {
+        let reads = edit_store.clone();
+        grep_tool = grep_tool.with_provenance_recorder(Arc::new(move |record| {
+            if let Some(snapshot) = &record.snapshot {
+                reads.record_read(
+                    record.relative_path.as_str(),
+                    &snapshot.file_text,
+                    Some(&record.seen_lines),
+                );
+            }
+        }));
     }
     register(registry, adapt, "grep", Arc::new(grep_tool))?;
     register(
@@ -378,7 +397,8 @@ fn register_forge_tools(
     let broker = Arc::new(
         ScopedHttpCredentialBroker::new(epochs.clone())
             .map_err(|error| format!("failed constructing forge HTTP broker: {error}"))?
-            .with_redactor(redactor.clone()),
+            .with_redactor(redactor.clone())
+            .map_err(|error| format!("failed attaching redactor to forge HTTP broker: {error}"))?,
     );
 
     let github_token = non_empty_env("GITHUB_TOKEN").or_else(|| non_empty_env("GH_TOKEN"));

@@ -22,13 +22,14 @@ use std::{collections::BTreeSet, path::Path, sync::Arc};
     feature = "tool-git",
     feature = "tool-interact",
     feature = "tool-lsp",
+    feature = "tool-mcp-bridge",
     feature = "tool-re-disasm",
     feature = "tool-shell",
     feature = "tool-ssh",
     feature = "tool-web"
 ))]
 use async_trait::async_trait;
-use oms_contracts::{AuthorizationDomain, ExecutionContextScope, PolicyEpoch};
+use oms_contracts::{AuthorizationDomain, ExecutionContextScope, PolicyEpoch, SessionId};
 #[cfg(any(
     feature = "async-jobs",
     feature = "mesh",
@@ -46,6 +47,7 @@ use oms_contracts::{AuthorizationDomain, ExecutionContextScope, PolicyEpoch};
     feature = "tool-git",
     feature = "tool-interact",
     feature = "tool-lsp",
+    feature = "tool-mcp-bridge",
     feature = "tool-re-disasm",
     feature = "tool-shell",
     feature = "tool-ssh",
@@ -54,6 +56,7 @@ use oms_contracts::{AuthorizationDomain, ExecutionContextScope, PolicyEpoch};
 use oms_contracts::{
     CapabilitySpec, ConflictFootprint, ResourceHandleId, ToolDescriptor, ToolInvocation, ToolOutput,
 };
+use oms_kernel::CapabilitySet;
 use oms_runtime::{ToolHost, ToolRegistry, WasmComponentConfig};
 use oms_sdk::Tool;
 #[cfg(any(
@@ -73,6 +76,7 @@ use oms_sdk::Tool;
     feature = "tool-git",
     feature = "tool-interact",
     feature = "tool-lsp",
+    feature = "tool-mcp-bridge",
     feature = "tool-re-disasm",
     feature = "tool-shell",
     feature = "tool-ssh",
@@ -80,6 +84,7 @@ use oms_sdk::Tool;
 ))]
 use oms_sdk::{SdkError, ToolExecutionContext};
 use oms_security_runtime::{ConfinedFsCapBroker, LiveEpochFence, StreamingLiteralRedactor};
+use oms_storage_sqlite::SqliteSessionStore;
 use oms_store::StoreManager;
 #[cfg(any(
     feature = "async-jobs",
@@ -98,6 +103,7 @@ use oms_store::StoreManager;
     feature = "tool-git",
     feature = "tool-interact",
     feature = "tool-lsp",
+    feature = "tool-mcp-bridge",
     feature = "tool-re-disasm",
     feature = "tool-shell",
     feature = "tool-ssh",
@@ -121,6 +127,7 @@ use oms_store::with_workspace_handle;
     feature = "tool-git",
     feature = "tool-interact",
     feature = "tool-lsp",
+    feature = "tool-mcp-bridge",
     feature = "tool-re-disasm",
     feature = "tool-shell",
     feature = "tool-ssh",
@@ -130,13 +137,15 @@ use serde_json::Value;
 
 #[cfg(feature = "context-discovery")]
 use super::assembly_ext::append_planned_ext_tool_ids;
+#[cfg(feature = "tool-files")]
+use super::assembly_ext::register_files_pack;
 #[cfg(feature = "tool-board")]
 use super::board_database;
+#[cfg(feature = "tool-mcp-bridge")]
+use super::mcp;
 #[cfg(feature = "tool-web")]
 use super::web;
 use super::{all_tool_infos, assembly_ext::register_extension_pack, normalize_tool_pack_name};
-#[cfg(feature = "tool-files")]
-use super::{assembly_ext::register_files_pack, build_authority_layers};
 #[cfg(any(
     feature = "async-jobs",
     feature = "mesh",
@@ -154,6 +163,7 @@ use super::{assembly_ext::register_files_pack, build_authority_layers};
     feature = "tool-git",
     feature = "tool-interact",
     feature = "tool-lsp",
+    feature = "tool-mcp-bridge",
     feature = "tool-re-disasm",
     feature = "tool-shell",
     feature = "tool-ssh",
@@ -169,7 +179,7 @@ use crate::runtime_stack::workspace_handle;
 ))]
 use crate::tool_config;
 use crate::{
-    config::{ExecutionModeChoice, OmsNextConfig, OmsResult, ToolPackPreset},
+    config::{OmsNextConfig, OmsResult, ToolPackPreset},
     modules::format_enable_hint,
     tool_processes::ToolProcesses,
 };
@@ -190,7 +200,11 @@ pub(crate) struct AssembledTools {
 }
 
 /// Whether a session with this selection gets the tools of `pack`, if they are compiled in.
-#[cfg(any(feature = "mesh", feature = "tool-board"))]
+#[cfg(any(
+    feature = "context-discovery",
+    feature = "mesh",
+    feature = "tool-board"
+))]
 pub(crate) fn has_tool_pack(preset: &ToolPackPreset, pack: &str) -> bool {
     requested_tool_packs(preset, &mut Vec::new()).contains(&pack)
 }
@@ -246,15 +260,6 @@ pub(crate) fn planned_tool_ids(
             "files" => {
                 ids.insert("read_file".to_owned());
                 ids.insert("list_dir".to_owned());
-                let allow_write = workspace_handle().is_ok_and(|ws| {
-                    build_authority_layers(&ws, preset, expose_workspace_root)
-                        .effective()
-                        .flags
-                        .fs_write
-                });
-                if allow_write {
-                    ids.insert("write_file".to_owned());
-                }
                 ids.insert("grep".to_owned());
                 ids.insert("glob".to_owned());
                 ids.insert("tree".to_owned());
@@ -424,6 +429,7 @@ pub(super) type Adapt<'a> = &'a (dyn Fn(Arc<dyn Tool>) -> Arc<dyn Tool> + Sync);
     feature = "tool-git",
     feature = "tool-interact",
     feature = "tool-lsp",
+    feature = "tool-mcp-bridge",
     feature = "tool-re-disasm",
     feature = "tool-shell",
     feature = "tool-ssh",
@@ -451,6 +457,7 @@ struct WorkspaceHandleTool {
     feature = "tool-git",
     feature = "tool-interact",
     feature = "tool-lsp",
+    feature = "tool-mcp-bridge",
     feature = "tool-re-disasm",
     feature = "tool-shell",
     feature = "tool-ssh",
@@ -488,6 +495,7 @@ impl WorkspaceHandleTool {
     feature = "tool-git",
     feature = "tool-interact",
     feature = "tool-lsp",
+    feature = "tool-mcp-bridge",
     feature = "tool-re-disasm",
     feature = "tool-shell",
     feature = "tool-ssh",
@@ -542,6 +550,7 @@ impl Tool for WorkspaceHandleTool {
     feature = "tool-git",
     feature = "tool-interact",
     feature = "tool-lsp",
+    feature = "tool-mcp-bridge",
     feature = "tool-re-disasm",
     feature = "tool-shell",
     feature = "tool-ssh",
@@ -577,6 +586,7 @@ pub(super) fn register(
     not(all(
         feature = "tool-board",
         feature = "tool-files",
+        feature = "tool-mcp-bridge",
         feature = "tool-web",
         any(
             feature = "tool-browser",
@@ -588,22 +598,27 @@ pub(super) fn register(
     )),
     expect(
         unused_variables,
-        reason = "only specific tool packs use data_dir, epochs, redactor, config, read_only_mode, or automatic_approval"
+        reason = "only specific tool packs use session_store, session_id, parent_caps, data_dir, epochs, redactor, config, mode, or automatic_approval"
     )
 )]
 pub(crate) async fn assemble_tools(
     preset: &ToolPackPreset,
     workspace: &Path,
     expose_workspace_root: bool,
-    mode: ExecutionModeChoice,
     data_dir: &Path,
+    session_store: &SqliteSessionStore,
+    session_id: SessionId,
     store_mgr: &StoreManager,
     context_scope: &ExecutionContextScope,
     policy_epoch: PolicyEpoch,
     auth_domain: &AuthorizationDomain,
+    parent_caps: CapabilitySet,
     fs_broker: Arc<ConfinedFsCapBroker>,
     epochs: &LiveEpochFence,
     redactor: &StreamingLiteralRedactor,
+    #[cfg(all(feature = "context-discovery", feature = "tool-files"))] context_uri_resolver: Option<
+        Arc<dyn oms_tool_files::InternalUriResolver>,
+    >,
     explicit_store_modules: &[String],
     allow_store_modules: bool,
     #[cfg(feature = "mesh")] swarm_tools: &[Arc<dyn Tool>],
@@ -616,7 +631,12 @@ pub(crate) async fn assemble_tools(
     registry.set_build_identity(BUILD_IDENTITY);
     let mut host = ToolHost::new();
     #[cfg_attr(
-        not(any(feature = "tool-browser", feature = "tool-dap", feature = "tool-lsp")),
+        not(any(
+            feature = "tool-browser",
+            feature = "tool-dap",
+            feature = "tool-lsp",
+            feature = "tool-mcp-bridge"
+        )),
         expect(unused_mut, reason = "only these tools keep processes running")
     )]
     let mut processes = ToolProcesses::default();
@@ -657,17 +677,13 @@ pub(crate) async fn assemble_tools(
         match pack {
             #[cfg(feature = "tool-files")]
             "files" => {
-                let allow_file_writes = !mode.is_read_only()
-                    && workspace_handle().is_ok_and(|ws| {
-                        build_authority_layers(&ws, preset, expose_workspace_root)
-                            .effective()
-                            .flags
-                            .fs_write
-                    });
                 register_files_pack(
                     &mut registry,
                     adapt,
-                    allow_file_writes,
+                    session_store,
+                    session_id,
+                    #[cfg(feature = "context-discovery")]
+                    context_uri_resolver.as_ref(),
                     #[cfg(feature = "tool-edit")]
                     edit_requested,
                     #[cfg(feature = "tool-edit")]
@@ -794,43 +810,33 @@ pub(crate) async fn assemble_tools(
             }
             #[cfg(feature = "tool-web")]
             "web" => {
-                let (fetch_tool, search_tool) = web::build_web_tools(epochs.clone(), redactor)?;
-                register(&mut registry, adapt, "fetch", fetch_tool)?;
-                register(&mut registry, adapt, "web_search", search_tool)?;
+                let web_tools = web::build_web_tools(epochs.clone(), redactor)?;
+                skipped_notices.extend(web_tools.notices);
+                register(&mut registry, adapt, "fetch", web_tools.fetch)?;
+                if let Some(search_tool) = web_tools.search {
+                    register(&mut registry, adapt, "web_search", search_tool)?;
+                }
             }
             #[cfg(feature = "tool-mcp-bridge")]
             "mcp" => {
-                let mut opts = oms_tool_mcp_bridge::McpDiscoveryOptions::new()
-                    .with_project_config(cfg.mcp.enable_project_config);
-                if let Some(allowlist) = &cfg.mcp.only_mcp {
-                    opts = opts.with_only_mcp(allowlist.iter().cloned());
+                let connected = mcp::connect_discovered_mcp_servers(
+                    workspace,
+                    expose_workspace_root,
+                    session_id,
+                    auth_domain,
+                    parent_caps,
+                    epochs,
+                    redactor,
+                    cfg,
+                )
+                .await;
+                skipped_notices.extend(connected.notices);
+                for principal in connected.principals {
+                    processes.watch_mcp_principal(principal);
                 }
-                let user_cfg_dir = oms_platform_user::config_home().map(|dir| dir.join("oms-next"));
-                let discovered = oms_tool_mcp_bridge::discover_mcp_configs_with_options(
-                    expose_workspace_root.then_some(workspace),
-                    user_cfg_dir.as_deref(),
-                    &opts,
-                );
-                match discovered {
-                    Ok(found) => {
-                        if !found.skipped_project_configs.is_empty() {
-                            skipped_notices.push(format!(
-                                "Skipped {} project MCP config file(s) (`mcp.enable_project_config = false`; R13).",
-                                found.skipped_project_configs.len()
-                            ));
-                        }
-                        skipped_notices.push(format!(
-                            "MCP bridge `{}` (protocol {}, {} server(s) discovered; project_config={}) is ready.",
-                            oms_tool_mcp_bridge::MODULE_ID,
-                            oms_tool_mcp_bridge::MCP_PROTOCOL_VERSION,
-                            found.len(),
-                            cfg.mcp.enable_project_config,
-                        ));
-                    }
-                    Err(error) => skipped_notices.push(format!(
-                        "MCP bridge `{}` config discovery skipped: {error}",
-                        oms_tool_mcp_bridge::MODULE_ID
-                    )),
+                for tool in connected.tools {
+                    let tool_id = tool.descriptor().tool_id;
+                    register(&mut registry, adapt, &tool_id, tool)?;
                 }
             }
             #[cfg(feature = "mesh")]

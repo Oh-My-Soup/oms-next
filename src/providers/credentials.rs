@@ -154,7 +154,8 @@ pub(super) fn build_http_broker(
 ) -> OmsResult<Arc<ScopedHttpCredentialBroker>> {
     let broker = ScopedHttpCredentialBroker::new(epochs)
         .map_err(|error| format!("failed to construct HTTP credential broker: {error}"))?
-        .with_redactor(redactor.clone());
+        .with_redactor(redactor.clone())
+        .map_err(|error| format!("failed to attach streaming secret redactor: {error}"))?;
 
     if let Some(HttpSecret {
         handle,

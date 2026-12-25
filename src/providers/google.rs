@@ -20,7 +20,7 @@ use super::{
         build_redactor_for_secrets, provider_capabilities, require_first_env,
     },
     endpoints::hide_url_secrets,
-    replay::session_replay_store,
+    replay::{session_image_resolver, session_replay_store},
 };
 use crate::config::OmsResult;
 
@@ -43,7 +43,14 @@ fn key_path(base_url: &str) -> OmsResult<String> {
     )
 }
 
-pub(super) fn build_google_provider(
+#[cfg_attr(
+    not(feature = "auth"),
+    expect(
+        clippy::unused_async,
+        reason = "only awaits OAuth token refresh when the auth feature is enabled"
+    )
+)]
+pub(super) async fn build_google_provider(
     spec: &ResolvedProviderSpec,
     epochs: LiveEpochFence,
     store: SqliteSessionStore,
@@ -99,7 +106,7 @@ pub(super) fn build_google_provider(
         {
             let redactor = build_redactor_for_secrets(&[])?;
             let scoped = build_http_broker(epochs.clone(), &redactor, None)?;
-            let Some(handle) = crate::auth::select_and_register_provider_credential(
+            let Some(registered) = crate::auth::select_and_register_provider_credential(
                 crate::auth::BrokeredAuthRequest {
                     data_dir,
                     workspace: exposed_workspace,
@@ -114,14 +121,16 @@ pub(super) fn build_google_provider(
                     oauth_credential_header: Some("authorization"),
                     oauth_credential_prefix: Some("Bearer "),
                 },
-                &scoped,
-            )?
+                scoped,
+            )
+            .await?
             else {
                 return Err(
-                    "missing credentials for `google` provider: set GEMINI_API_KEY, GOOGLE_API_KEY, or GOOGLE_OAUTH_ACCESS_TOKEN (or store a credential in `oms-auth`)"
+                    "missing credentials for `google` provider: set GEMINI_API_KEY, GOOGLE_API_KEY, or GOOGLE_OAUTH_ACCESS_TOKEN (or authenticate with `oms-next auth login google` / `oms-next auth add google`)"
                         .to_owned(),
                 );
             };
+            let handle = registered.handle;
             let auth_mode = if handle
                 .credential_header
                 .eq_ignore_ascii_case("authorization")
@@ -130,13 +139,12 @@ pub(super) fn build_google_provider(
             } else {
                 GoogleAuthMode::ApiKeyHeader
             };
-            let broker: Arc<dyn HttpCredentialBroker> = scoped as _;
             (
                 auth_mode,
                 redactor,
                 handle.secret_handle,
                 handle.account_affinity,
-                broker,
+                registered.broker,
             )
         }
         #[cfg(not(feature = "auth"))]
@@ -169,6 +177,7 @@ pub(super) fn build_google_provider(
         cfg = cfg.with_thinking(GoogleThinkingConfig::with_level(lvl));
     }
 
+    let image_resolver = session_image_resolver(&store, session_id);
     let provider = GoogleGeminiProvider::new(cfg, broker)
         .map_err(|error| format!("failed to construct GoogleGeminiProvider: {error}"))?
         .with_epoch_provider(Arc::new(epochs))
@@ -177,7 +186,8 @@ pub(super) fn build_google_provider(
             store,
             session_id,
             Some(redactor.clone()),
-        )));
+        )))
+        .with_image_resolver(image_resolver);
 
     Ok(BuiltProvider {
         spec: spec.clone(),
@@ -266,16 +276,21 @@ mod tests {
                 source: "oms-auth:agent.db".to_owned(),
                 from_oms_catalog: false,
             };
-            let built = build_google_provider(
-                &spec,
-                LiveEpochFence::initial(),
-                store,
-                SessionId::new(1),
-                &data,
-                Some(&ws),
-                None,
-            )
-            .unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let built = rt
+                .block_on(build_google_provider(
+                    &spec,
+                    LiveEpochFence::initial(),
+                    store,
+                    SessionId::new(1),
+                    &data,
+                    Some(&ws),
+                    None,
+                ))
+                .unwrap();
             assert_eq!(
                 built
                     .redactor

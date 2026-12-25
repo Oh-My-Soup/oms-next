@@ -24,7 +24,10 @@ use oms_admin::{
 };
 use oms_contracts::{ExecutionContextScope, SessionId};
 use oms_next::{
-    auth::{run_auth_list_cmd, run_auth_status_cmd},
+    auth::{
+        run_auth_add_cmd, run_auth_list_cmd, run_auth_login_cmd, run_auth_remove_cmd,
+        run_auth_status_cmd,
+    },
     beads_command::{BeadsAction, run_beads_cmd},
     completions::{run_completions_cmd, run_dynamic_complete_cmd},
     config::{
@@ -82,15 +85,7 @@ pub(crate) fn default_workspace() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-fn data_dir_or_default(explicit: Option<PathBuf>, profile: Option<&str>) -> OmsResult<PathBuf> {
-    if let Some(dir) = explicit {
-        return Ok(dir);
-    }
-    if let Some(name) = profile {
-        return profile_data_dir(name);
-    }
-    default_data_dir()
-}
+use crate::dispatch_frontends::safe_data_dir_for_workspace;
 
 /// Resolve the host data directory from explicit `--data-dir`, then user-level `cfg.data_dir`
 /// (already stripped if the config file lives inside `workspace`), then active profile or default XDG/AppData.
@@ -544,6 +539,33 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 let dir = data_dir_for_config(data_dir, &cfg, active_profile.as_deref())?;
                 run_auth_list_cmd(&dir, provider.as_deref(), json_out)
             }
+            AuthCommands::Login {
+                provider,
+                data_dir,
+                callback_port,
+            } => {
+                let dir = data_dir_for_config(data_dir, &cfg, active_profile.as_deref())?;
+                run_auth_login_cmd(&dir, &provider, callback_port, json_out).await
+            }
+            AuthCommands::Add {
+                provider,
+                data_dir,
+                api_key_env,
+                label,
+            } => {
+                let dir = data_dir_for_config(data_dir, &cfg, active_profile.as_deref())?;
+                run_auth_add_cmd(
+                    &dir,
+                    &provider,
+                    api_key_env.as_deref(),
+                    label.as_deref(),
+                    json_out,
+                )
+            }
+            AuthCommands::Remove { id, data_dir } => {
+                let dir = data_dir_for_config(data_dir, &cfg, active_profile.as_deref())?;
+                run_auth_remove_cmd(&dir, id, json_out)
+            }
         },
         Some(Commands::Bedrock { command }) => match command {
             BedrockCommands::Models { region, profile } => {
@@ -559,10 +581,17 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 scope,
             } => {
                 let explicit_data_dir = data_dir.is_some();
-                let dir = data_dir_or_default(data_dir, active_profile.as_deref())?;
+                let ws = workspace.unwrap_or_else(default_workspace);
+                let dir = safe_data_dir_for_workspace(
+                    data_dir,
+                    &cfg,
+                    config_override.as_deref(),
+                    &ws,
+                    active_profile.as_deref(),
+                )?;
                 let choice = parse_optional_memory(backend.as_deref())?.unwrap_or(cfg.memory);
                 let resolved_scope =
-                    resolve_memory_scope(workspace, &dir, explicit_data_dir, scope.as_deref())?;
+                    resolve_memory_scope(Some(ws), &dir, explicit_data_dir, scope.as_deref())?;
                 run_memory_cmd(&dir, choice, &resolved_scope, None, 10, json_out)
             }
             MemoryCommands::Recall {
@@ -574,10 +603,17 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 scope,
             } => {
                 let explicit_data_dir = data_dir.is_some();
-                let dir = data_dir_or_default(data_dir, active_profile.as_deref())?;
+                let ws = workspace.unwrap_or_else(default_workspace);
+                let dir = safe_data_dir_for_workspace(
+                    data_dir,
+                    &cfg,
+                    config_override.as_deref(),
+                    &ws,
+                    active_profile.as_deref(),
+                )?;
                 let choice = parse_optional_memory(backend.as_deref())?.unwrap_or(cfg.memory);
                 let resolved_scope =
-                    resolve_memory_scope(workspace, &dir, explicit_data_dir, scope.as_deref())?;
+                    resolve_memory_scope(Some(ws), &dir, explicit_data_dir, scope.as_deref())?;
                 run_memory_cmd(&dir, choice, &resolved_scope, Some(&query), limit, json_out)
             }
             MemoryCommands::Forget {
@@ -587,9 +623,16 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 yes,
             } => {
                 let explicit_data_dir = data_dir.is_some();
-                let dir = data_dir_or_default(data_dir, active_profile.as_deref())?;
+                let ws = workspace.unwrap_or_else(default_workspace);
+                let dir = safe_data_dir_for_workspace(
+                    data_dir,
+                    &cfg,
+                    config_override.as_deref(),
+                    &ws,
+                    active_profile.as_deref(),
+                )?;
                 let resolved_scope =
-                    resolve_memory_scope(workspace, &dir, explicit_data_dir, scope.as_deref())?;
+                    resolve_memory_scope(Some(ws), &dir, explicit_data_dir, scope.as_deref())?;
                 run_memory_forget(&dir, &resolved_scope, yes, json_out).await
             }
         },
@@ -623,15 +666,17 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             dispatch_rpc(cfg, config_override, args, active_profile.as_deref()).await
         }
         Some(Commands::Store { command }) => {
-            dispatch_store(command, active_profile.as_deref(), json_out).await
+            dispatch_store(command, &cfg, active_profile.as_deref(), json_out).await
         }
         Some(Commands::Session { command }) => {
-            dispatch_session(command, active_profile.as_deref(), json_out).await
+            dispatch_session(command, &cfg, active_profile.as_deref(), json_out).await
         }
         Some(Commands::Daemon { command }) => dispatch_daemon(command, json_out).await,
         Some(Commands::Ps(args)) => dispatch_ps(args, json_out).await,
-        Some(Commands::Gc(args)) => dispatch_gc(args, active_profile.as_deref(), json_out).await,
-        Some(Commands::Mv(args)) => dispatch_mv(args, active_profile.as_deref(), json_out),
+        Some(Commands::Gc(args)) => {
+            dispatch_gc(args, &cfg, active_profile.as_deref(), json_out).await
+        }
+        Some(Commands::Mv(args)) => dispatch_mv(args, &cfg, active_profile.as_deref(), json_out),
         Some(Commands::Build(args)) => dispatch_build(args, json_out),
         Some(Commands::Profile { command }) => match command {
             ProfileCommands::List => emit_profile_list(active_profile.as_deref(), json_out),

@@ -22,7 +22,7 @@ use std::{
     ffi::OsString,
     fs,
     io::ErrorKind,
-    path::{self, Component, Path, PathBuf},
+    path::{self, Component, Path, PathBuf, Prefix},
 };
 
 pub use oms_admin::{git_status::detect_git_status, private_file::write_private_file};
@@ -652,7 +652,6 @@ struct ResolvedPath {
     /// including through intermediate folders inside symlink targets.
     steps_through_workspace: bool,
 }
-
 impl ResolvedPath {
     fn is_inside_workspace(&self, canonical_ws: &Path) -> bool {
         self.steps_through_workspace || self.path.starts_with(canonical_ws)
@@ -672,6 +671,53 @@ fn push_front_components(pending: &mut VecDeque<OwnedComponent>, path: &Path) {
     }
 }
 
+/// Queue the components of `path` anchored to an absolute root without lexically collapsing `..`.
+///
+/// Unlike [`std::path::absolute`], which calls `GetFullPathNameW` on Windows and collapses
+/// `file\..` before component inspection, this keeps every `ParentDir` component intact so
+/// [`resolve_path`] inspects non-directory and symlinked components before stepping back up.
+fn initial_components(path: &Path) -> Option<VecDeque<OwnedComponent>> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let mut pending = VecDeque::new();
+    let mut components = path.components();
+    match components.next() {
+        Some(Component::Prefix(prefix)) => {
+            if path.has_root() {
+                push_front_components(&mut pending, path);
+            } else if matches!(prefix.kind(), Prefix::Disk(_)) {
+                // Drive-relative Windows path (`C:foo\..\bar`): resolve only the drive's current
+                // directory (`C:`), then append the remaining path components verbatim.
+                let drive_base = path::absolute(Path::new(prefix.as_os_str())).ok()?;
+                push_front_components(&mut pending, components.as_path());
+                push_front_components(&mut pending, &drive_base);
+            } else {
+                return None;
+            }
+        }
+        Some(Component::RootDir) => {
+            push_front_components(&mut pending, path);
+            if !path.is_absolute() {
+                // Rooted Windows path without a drive prefix (`\foo\..\bar`): inherit only the
+                // current working directory's prefix (e.g. `C:`), preserving `..` in `path`.
+                let cwd = std::env::current_dir().ok()?;
+                let Some(Component::Prefix(prefix)) = cwd.components().next() else {
+                    return None;
+                };
+                pending.push_front(OwnedComponent::Prefix(prefix.as_os_str().to_os_string()));
+            }
+        }
+        Some(_) => {
+            let cwd = std::env::current_dir().ok()?;
+            push_front_components(&mut pending, path);
+            push_front_components(&mut pending, &cwd);
+        }
+        None => return None,
+    }
+    Some(pending)
+}
+
 /// Resolve `path` one component at a time, following every symlink itself up to
 /// [`MAX_SYMLINK_DEPTH`] and checking every traversed directory against `workspace_root`.
 ///
@@ -685,12 +731,7 @@ fn push_front_components(pending: &mut VecDeque<OwnedComponent>, path: &Path) {
 /// [`MAX_SYMLINK_DEPTH`] (such as a symlink cycle or an excessively deep chain), so callers fail
 /// closed (RFC-0002 CS-34).
 fn resolve_path(path: &Path, workspace_root: Option<&Path>) -> Option<ResolvedPath> {
-    if path.as_os_str().is_empty() {
-        return None;
-    }
-    let absolute = path::absolute(path).ok()?;
-    let mut pending = VecDeque::new();
-    push_front_components(&mut pending, &absolute);
+    let mut pending = initial_components(path)?;
 
     let mut resolved = PathBuf::new();
     let mut symlink_hops: usize = 0;
@@ -768,16 +809,10 @@ fn resolve_path(path: &Path, workspace_root: Option<&Path>) -> Option<ResolvedPa
             }
         }
     }
-
     Some(ResolvedPath {
         path: resolved,
         steps_through_workspace,
     })
-}
-
-/// Resolve `path` component by component for containment checks without workspace traversal tracking.
-pub(super) fn resolve_for_containment(path: &Path) -> Option<PathBuf> {
-    resolve_path(path, None).map(|resolved| resolved.path)
 }
 
 /// Whether tools that work in `workspace` can write the file at `path`, or put another one there.
@@ -803,7 +838,7 @@ fn is_in_workspace_with_allow_home(path: &Path, workspace: &Path, allow_home: bo
 
 /// Crate-internal helper enforcing that host-private stores (such as `agent.db` or vault keys)
 /// never reside inside an exposed workspace, including `$HOME` (`R13`, `R19`).
-#[cfg(feature = "auth")]
+#[cfg(any(feature = "auth", feature = "tool-mcp-bridge"))]
 pub(crate) fn path_inside_workspace(path: &Path, workspace: &Path) -> bool {
     is_in_workspace_with_allow_home(path, workspace, true)
 }

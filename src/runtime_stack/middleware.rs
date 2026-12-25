@@ -160,7 +160,11 @@ pub(super) fn connect_core_middlewares(
         Arc<oms_middleware_core::BoardWriteGuardMiddleware>,
     >,
     notices: &mut Vec<String>,
-) -> OmsResult<(SessionCoordinatorBuilder, Arc<TtsrRuleEngine>)> {
+) -> OmsResult<(
+    SessionCoordinatorBuilder,
+    Arc<ModeGateMiddleware>,
+    Arc<TtsrRuleEngine>,
+)> {
     let (mw_module_id, mw_identity) = core_middleware_identity()?;
     let agent_mode = match mode {
         ExecutionModeChoice::Normal => AgentMode::Normal,
@@ -169,7 +173,7 @@ pub(super) fn connect_core_middlewares(
         ExecutionModeChoice::Goal => AgentMode::Goal,
     };
 
-    let gate = ModeGateMiddleware::new(agent_mode, mw_identity.clone());
+    let gate = Arc::new(ModeGateMiddleware::new(agent_mode, mw_identity.clone()));
     for desc in active_descriptors {
         gate.register_tool_descriptor(desc);
     }
@@ -178,7 +182,7 @@ pub(super) fn connect_core_middlewares(
     planner_cfg.trusted_system_modules.insert(mw_module_id);
     builder = builder
         .with_planner(PromptPlanner::new(planner_cfg))
-        .with_middleware(Arc::new(gate) as Arc<dyn Middleware>);
+        .with_middleware(Arc::clone(&gate) as Arc<dyn Middleware>);
 
     let ttsr = build_ttsr_engine(mw_identity.clone(), data_dir, workspace, notices);
     builder = builder.with_middleware(Arc::clone(&ttsr) as Arc<dyn Middleware>);
@@ -197,5 +201,5 @@ pub(super) fn connect_core_middlewares(
         builder = builder.with_middleware(board_mw as Arc<dyn Middleware>);
     }
 
-    Ok((builder, ttsr))
+    Ok((builder, gate, ttsr))
 }

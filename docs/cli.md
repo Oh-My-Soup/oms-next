@@ -15,14 +15,17 @@ The options of `tui` also work without a command, for example `oms-next -c` or `
 
 | Linux and macOS | Windows | Contents |
 | --- | --- | --- |
-| `~/.config/oms-next/config.toml` | `%APPDATA%\oms-next\config.toml` | Enabled modules, model and UI preferences |
-| `~/.local/share/oms-next` | `%LOCALAPPDATA%\oms-next` | Sessions, memory, installed store modules, and the keys of a [mesh](#other-machines) |
+| `~/.config/oms-next/config.toml` | `%APPDATA%\oms-next\config.toml` | Enabled modules, model, tool rules, `[mcp]`, `data_dir`, `allow_home` and UI preferences |
+| `<workspace>/.oms/config.toml` | `<workspace>\.oms\config.toml` | Optional per-project overrides (strictly non-escalating; see [Project config](#project-config)) |
+| `~/.local/share/oms-next` | `%LOCALAPPDATA%\oms-next` | Sessions, encrypted credentials (`agent.db`), memory, installed store modules, and the keys of a [mesh](#other-machines) |
 | `~/.local/share/oms` | `%LOCALAPPDATA%\oms` | Grants for store modules, shared with the `oms` command |
 | `~/.local/bin/oms-next` | `%LOCALAPPDATA%\Programs\oms-next\bin\oms-next.exe` | The program that `module apply` installs |
 
 On Linux and macOS, the config follows `XDG_CONFIG_HOME` and the data `XDG_DATA_HOME`. `~` is your home directory, on Windows the profile directory such as `C:\Users\you`.
 
-Commands that use the data directory accept `--data-dir <dir>`. That directory then also holds the grants. It must be outside the workspace. Without the variables that name the default directory (`HOME` and `XDG_DATA_HOME`, or `LOCALAPPDATA`), `--data-dir` is required. When the workspace is your home directory, file, shell, `lsp`, `dap` and `re-disasm` tools are disabled. A workspace that contains your home directory, such as `/home`, is refused.
+You can override the default data directory in `config.toml` with `data_dir = "/path/outside/workspace"`, or per command with `--data-dir <dir>` (which wins over `data_dir` in `config.toml`). Every command that reads or writes sessions, credentials, memory, or store grants (`tui`, `run`, `acp`, `doctor`, `auth`, `memory`, `store`, `session`) resolves `data_dir` uniformly. When `data_dir` is set, that directory also holds the grants and `agent.db`. It must always reside outside the workspace. Without the variables that name the default directory (`HOME` and `XDG_DATA_HOME`, or `LOCALAPPDATA`), `--data-dir` (or `data_dir` in `config.toml`) is required.
+
+When the workspace is your home directory, file, shell, `lsp`, `dap` and `re-disasm` tools are disabled by default. Setting `allow_home = true` in your user `config.toml` opts into exposing `$HOME` as a workspace root while still requiring `data_dir` to reside strictly outside `$HOME`. A workspace that contains your home directory, such as `/home`, is always refused. Both `data_dir` and `allow_home` are ignored with a warning if the config file itself resides inside the workspace.
 
 ## Setup
 
@@ -102,6 +105,32 @@ browser_public_subresources = false
 
 These keys do not skip the approval prompt. `ssh` connects only to hosts in `~/.ssh/known_hosts`, and uses your SSH agent or a default key without a passphrase.
 
+### Project config
+
+A repository may contain `<workspace>/.oms/config.toml`. It is applied strictly non-escalating on top of your user `config.toml`, and every applied or rejected field is surfaced as a notice:
+
+- `denied_tools` and `restricted_paths` can only be **added** to your user lists, never removed.
+- `approval_mode` can only become **stricter** (e.g. `default` -> `prompt-all`); `yolo` is always rejected.
+- `default_provider` is rejected if it differs from your configured user provider; `default_model` is accepted only when it targets your configured user provider (a project cannot redirect prompts or API keys to another provider).
+- `memory` and `observer` may only be turned `off`, never turned on when you have disabled them.
+- `data_dir`, `allow_home`, `endpoint_override`, `shell_sandbox = "off"`, `shell_program`, `ssh_hosts`, `browser_origins`, `browser_public_subresources`, `[[language_servers]]`, `[[debug_adapters]]`, `mesh_*`, and `mcp.enable_project_config = true` are always rejected from project config.
+- `[mcp]` `only_mcp` in project config is intersected with your user `only_mcp` allowlist (strict attenuation).
+
+### MCP servers (`[mcp]`)
+
+When the `mcp` module (`tool-mcp-bridge`) is enabled and included in `--tools`, `oms-next` discovers MCP server definitions from `~/.config/oms-next/mcp.json` (and `.mcp.json`), connects each allowed server under an attenuated principal, and registers its tools as `mcp__<server>__<tool>`.
+
+```toml
+[mcp]
+enable_project_config = false
+only_mcp = ["docs"]
+```
+
+| Key | Effect |
+| --- | --- |
+| `enable_project_config` | `false` (default) skips workspace-local `.mcp.json`, `mcp.json`, and `.oms/mcp.json` files fail-closed. Must be set in your user `config.toml` (never honored from a workspace-resident config) |
+| `only_mcp` | Optional allowlist of MCP server names permitted to connect; an empty list allows zero servers |
+
 ### Language servers and debug adapters
 
 The `lsp` and `debug` tools start programs that you install and list in `config.toml`. TOML tables must come after all other keys.
@@ -151,7 +180,7 @@ oms-next acp --workspace . --tools standard
 | --- | --- | --- |
 | `--workspace <dir>` | all | Workspace root. Defaults to the current directory |
 | `--data-dir <dir>` | all | Data directory |
-| `--provider <id>` | all | `openai`, `anthropic`, `google`, `bedrock`, `ollama`, `azure`, `vertex`, `openrouter`, `xai`, or `oms-catalog` for the [model catalog](#providers-and-servers) |
+| `--provider <id>` | all | `openai`, `anthropic`, `google`, `bedrock`, `ollama`, `azure`, `vertex`, `openrouter`, `xai`, `copilot`, or `oms-catalog` for the [model catalog](#providers-and-servers) |
 | `--model <model>` | all | Model ID, or `provider/model[:effort]` |
 | `--tools <set>` | all | `standard`, `safe`, `full`, `none`, or a comma-separated list |
 | `--memory <backend>` | all | `mnemopi`, `local` or `off` |
@@ -208,6 +237,34 @@ An endpoint is for one provider only:
 - An endpoint from the environment, for example `OPENAI_BASE_URL` or `AWS_BEDROCK_ENDPOINT`, counts only without one of these two.
 
 A running session keeps its provider, model and server when you change the mode, a setting or the goal, when you use `/reload`, and with `acp` also in `session/load` and `session/fork`. If the catalog no longer has the model, or has another server for it, the session stops with an error until you choose a model again.
+
+### Copilot and web search environment variables
+
+- **GitHub Copilot (`provider-copilot`)**: reads `GITHUB_COPILOT_TOKEN` (not ambient `GITHUB_TOKEN`, which is commonly set for `gh` and CI scripts) or an encrypted `github-copilot` OAuth account stored via `oms-next auth login github-copilot`. Set `COPILOT_ENTERPRISE_HOST` (e.g. `company.ghe.com`) for GitHub Enterprise Copilot, or `COPILOT_API_BASE_URL` for an explicit base URL override.
+- **Web search (`tool-web`)**: `web_search` registers configured search API keys strictly inside the scoped HTTP credential broker with automatic redaction. Supported keys: `BRAVE_API_KEY`, `TAVILY_API_KEY`, `EXA_API_KEY`, `PERPLEXITY_API_KEY`, `KAGI_API_KEY`, `FIRECRAWL_API_KEY`, `PARALLEL_API_KEY`, `JINA_API_KEY`, and self-hosted `SEARXNG_URL` (with optional `SEARXNG_API_KEY`). When `SEARXNG_URL` is set, requests target your configured origin via the scoped broker (`RedirectPolicy::DenyAll`) and the keyless DuckDuckGo fallback is omitted.
+
+## Credentials (`auth`)
+
+Requires the `auth` module (`oms-auth`). Credentials are encrypted at rest in `<data_dir>/agent.db` (strictly outside any workspace) and registered directly into the scoped HTTP credential broker with automatic OAuth refresh.
+
+```bash
+oms-next auth status
+oms-next auth list --provider openai-codex
+oms-next auth login openai-codex
+oms-next auth login github-copilot
+oms-next auth add anthropic --api-key-env ANTHROPIC_API_KEY --label work
+oms-next auth remove 1
+```
+
+| Command | Description |
+| --- | --- |
+| `auth status` | Show encrypted store path, initialization state, key fingerprint, and credential count (secret-free) |
+| `auth list` | List non-secret metadata for active credentials; accepts `--provider <id>` |
+| `auth login <provider>` | Run the OAuth 2.0 PKCE or Device-Code login flow (`anthropic`, `openai-codex`/`codex`, `github-copilot`/`copilot`, `google`, `openrouter`, `xai`); accepts `--callback-port <port>` |
+| `auth add <provider>` | Store an encrypted API key read from `--api-key-env <VAR>` or stdin (never as a CLI argument); accepts `--label <text>` |
+| `auth remove <id>` | Permanently remove credential `#<id>` from `agent.db` |
+
+All `auth` commands accept `--data-dir <dir>` (falling back to `data_dir` in `config.toml`, then the default data directory).
 
 ## Subagents
 

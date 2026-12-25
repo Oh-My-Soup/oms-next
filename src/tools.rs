@@ -16,6 +16,8 @@ mod assembly_ext;
 mod authority;
 #[cfg(feature = "tool-board")]
 mod board_identity;
+#[cfg(feature = "tool-mcp-bridge")]
+mod mcp;
 #[cfg(feature = "tool-board")]
 mod signed_board;
 #[cfg(all(feature = "tool-files", feature = "tool-ssh"))]
@@ -28,7 +30,11 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-#[cfg(any(feature = "mesh", feature = "tool-board"))]
+#[cfg(any(
+    feature = "context-discovery",
+    feature = "mesh",
+    feature = "tool-board"
+))]
 pub(crate) use self::assembly::has_tool_pack;
 #[cfg(feature = "context-discovery")]
 pub(crate) use self::assembly::planned_tool_ids;
@@ -327,8 +333,6 @@ mod tests {
             oms_tool_desktop::DESKTOP_TOOL_ID,
             #[cfg(feature = "tool-edit")]
             oms_tool_edit::EDIT_TOOL_ID,
-            #[cfg(feature = "tool-files")]
-            oms_tool_files::WRITE_FILE_TOOL_ID,
             #[cfg(feature = "tool-files")]
             oms_tool_files::WORKSPACE_TREE_TOOL_ID,
             #[cfg(feature = "tool-lsp")]

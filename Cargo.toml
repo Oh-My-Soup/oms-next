@@ -127,7 +127,7 @@ async-jobs = ["dep:oms-async-jobs"]
 mesh = ["dep:oms-mesh"]
 
 # Opt-in Auth, Secrets, Context Discovery, Worktrees, Memory, Observer, Stats, Middleware, Session Ops & Frontends
-auth = ["dep:oms-auth", "oms-provider-openai?/oms-auth"]
+auth = ["dep:oms-auth"]
 secrets = ["dep:oms-secrets"]
 context-discovery = ["dep:oms-context-discovery"]
 worktree = ["dep:oms-worktree"]
@@ -144,6 +144,7 @@ frontend-rpc = ["dep:oms-frontend-rpc"]
 [dependencies]
 # Minimal verified core engine, contracts, confinement, SQLite WAL, local memory, store & runtime
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
+oms-provider-support = { path = "../oms-contracts/crates/oms-provider-support" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
 oms-confinement = { path = "../oms-platform/crates/oms-confinement" }
 oms-platform-fs-safe = { path = "../oms-platform/crates/oms-platform-fs-safe" }
@@ -222,6 +223,7 @@ tokio = { version = "1", features = [
     "process",
     "rt",
     "rt-multi-thread",
+    "signal",
     "sync",
     "time",
 ] }

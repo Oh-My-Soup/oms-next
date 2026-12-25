@@ -1935,6 +1935,7 @@ dependencies = [
  "oms-kernel",
  "oms-platform-ipc",
  "oms-platform-user",
+ "oms-security-runtime",
  "regex",
  "rusqlite",
  "serde",
@@ -2062,6 +2063,7 @@ dependencies = [
  "oms-contracts",
  "oms-platform-user",
  "oms-sdk",
+ "oms-security-runtime",
  "rusqlite",
  "semver",
  "serde",
@@ -2078,7 +2080,6 @@ dependencies = [
  "hex",
  "oms-contracts",
  "oms-mnemopi-kernel",
- "oms-platform-fs-safe",
  "oms-platform-user",
  "oms-provider-support",
  "oms-sdk",
@@ -2223,6 +2224,7 @@ dependencies = [
  "oms-provider-ollama",
  "oms-provider-openai",
  "oms-provider-openrouter",
+ "oms-provider-support",
  "oms-provider-vertex",
  "oms-provider-xai",
  "oms-runtime",
@@ -2293,7 +2295,6 @@ dependencies = [
 name = "oms-platform-ipc"
 version = "0.1.0"
 dependencies = [
- "libc",
  "oms-platform-user",
  "sha2 0.10.9",
  "tokio",
@@ -2448,7 +2449,6 @@ name = "oms-provider-openai"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "oms-auth",
  "oms-contracts",
  "oms-provider-support",
  "oms-sdk",
@@ -2479,11 +2479,13 @@ dependencies = [
 name = "oms-provider-support"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "oms-contracts",
  "oms-sdk",
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -2542,6 +2544,7 @@ dependencies = [
  "oms-compaction-kernel",
  "oms-confinement",
  "oms-contracts",
+ "oms-daemon",
  "oms-kernel",
  "oms-memory-local",
  "oms-platform-fs-safe",
@@ -2655,11 +2658,13 @@ dependencies = [
  "async-trait",
  "flate2",
  "hex",
+ "oms-compaction-kernel",
  "oms-contracts",
  "oms-move-kernel",
  "oms-platform-fs-safe",
  "oms-platform-user",
  "oms-sdk",
+ "oms-security-runtime",
  "rusqlite",
  "semver",
  "serde",
@@ -2684,6 +2689,7 @@ dependencies = [
  "oms-platform-fs-safe",
  "oms-platform-user",
  "oms-sdk",
+ "oms-security-runtime",
  "oms-store-kernel",
  "oms-wasm-host",
  "oms-wire",
@@ -2867,7 +2873,6 @@ dependencies = [
  "oms-provider-support",
  "oms-sdk",
  "oms-wire",
- "regex",
  "serde",
  "serde_json",
 ]
@@ -2990,6 +2995,7 @@ dependencies = [
  "async-trait",
  "oms-confinement",
  "oms-contracts",
+ "oms-platform-fs-safe",
  "oms-platform-pty",
  "oms-platform-user",
  "oms-sdk",

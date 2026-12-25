@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use oms_admin::json_output::print_json;
 use oms_next::{
-    config::{OmsResult, default_data_dir},
+    config::{OmsNextConfig, OmsResult, default_data_dir},
     daemon_client::{connect_or_auto_spawn, resolve_daemon_socket},
     ops::{
         run_build_compute_tcb_digest, run_build_operational_profile, run_build_profile,
@@ -27,9 +27,21 @@ use crate::cli::admin_args::{
     SessionCommands, StoreCommands,
 };
 
-fn resolve_data_dir(explicit: Option<PathBuf>, profile: Option<&str>) -> OmsResult<PathBuf> {
+fn resolve_data_dir(
+    explicit: Option<PathBuf>,
+    cfg: &OmsNextConfig,
+    profile: Option<&str>,
+) -> OmsResult<PathBuf> {
     if let Some(dir) = explicit {
         return Ok(dir);
+    }
+    if let Some(configured) = cfg
+        .data_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(PathBuf::from(configured));
     }
     if let Some(name) = profile {
         return profile_data_dir(name);
@@ -39,6 +51,7 @@ fn resolve_data_dir(explicit: Option<PathBuf>, profile: Option<&str>) -> OmsResu
 
 pub(crate) async fn dispatch_store(
     command: StoreCommands,
+    cfg: &OmsNextConfig,
     profile: Option<&str>,
     json_out: bool,
 ) -> OmsResult<()> {
@@ -105,7 +118,7 @@ pub(crate) async fn dispatch_store(
             version,
             context,
         } => {
-            let dir = resolve_data_dir(data_dir, profile)?;
+            let dir = resolve_data_dir(data_dir, cfg, profile)?;
             run_store_grant(
                 &dir,
                 store_root.as_deref(),
@@ -126,7 +139,7 @@ pub(crate) async fn dispatch_store(
             module,
             context,
         } => {
-            let dir = resolve_data_dir(data_dir, profile)?;
+            let dir = resolve_data_dir(data_dir, cfg, profile)?;
             run_store_revoke(&dir, &module, &context, json_out)
         }
         StoreCommands::Install {
@@ -139,7 +152,7 @@ pub(crate) async fn dispatch_store(
             context,
             allow_ungranted,
         } => {
-            let dir = resolve_data_dir(data_dir, profile)?;
+            let dir = resolve_data_dir(data_dir, cfg, profile)?;
             run_store_install(
                 &module_id,
                 &dir,
@@ -164,7 +177,7 @@ pub(crate) async fn dispatch_store(
             context,
             allow_ungranted,
         } => {
-            let dir = resolve_data_dir(data_dir, profile)?;
+            let dir = resolve_data_dir(data_dir, cfg, profile)?;
             run_store_install_tuf(
                 &module_id,
                 &dir,
@@ -189,7 +202,7 @@ pub(crate) async fn dispatch_store(
             context,
             allow_ungranted,
         } => {
-            let dir = resolve_data_dir(data_dir, profile)?;
+            let dir = resolve_data_dir(data_dir, cfg, profile)?;
             run_store_install_oci(
                 &oci_ref,
                 &attestation_file,
@@ -224,7 +237,7 @@ pub(crate) async fn dispatch_store(
             data_dir,
             context,
         } => {
-            let dir = resolve_data_dir(data_dir, profile)?;
+            let dir = resolve_data_dir(data_dir, cfg, profile)?;
             run_store_uninstall(&module_id, &dir, &context, json_out)
         }
         StoreCommands::Upgrade {
@@ -236,7 +249,7 @@ pub(crate) async fn dispatch_store(
             context,
             allow_ungranted,
         } => {
-            let dir = resolve_data_dir(data_dir, profile)?;
+            let dir = resolve_data_dir(data_dir, cfg, profile)?;
             run_store_upgrade(
                 &module_id,
                 &dir,
@@ -266,11 +279,11 @@ pub(crate) async fn dispatch_store(
             data_dir,
             context,
         } => {
-            let dir = resolve_data_dir(data_dir, profile)?;
+            let dir = resolve_data_dir(data_dir, cfg, profile)?;
             run_store_verify(&module_id, &dir, &context, json_out)
         }
         StoreCommands::Profile { data_dir, context } => {
-            let dir = resolve_data_dir(data_dir, profile)?;
+            let dir = resolve_data_dir(data_dir, cfg, profile)?;
             run_profile_show(&dir, &context, json_out)
         }
     }
@@ -278,6 +291,7 @@ pub(crate) async fn dispatch_store(
 
 pub(crate) async fn dispatch_session(
     command: SessionCommands,
+    cfg: &OmsNextConfig,
     profile: Option<&str>,
     json_out: bool,
 ) -> OmsResult<()> {
@@ -287,7 +301,7 @@ pub(crate) async fn dispatch_session(
             limit,
             offset,
         } => {
-            let dir = resolve_data_dir(data_dir, profile)?;
+            let dir = resolve_data_dir(data_dir, cfg, profile)?;
             run_session_list(&dir, limit, offset, json_out).await
         }
         SessionCommands::ImportV3 {
@@ -295,7 +309,7 @@ pub(crate) async fn dispatch_session(
             jsonl,
             session_id,
         } => {
-            let dir = resolve_data_dir(data_dir, profile)?;
+            let dir = resolve_data_dir(data_dir, cfg, profile)?;
             run_session_import_v3(&dir, &jsonl, session_id, json_out)
         }
         SessionCommands::ExportV4 {
@@ -303,11 +317,11 @@ pub(crate) async fn dispatch_session(
             session_id,
             out,
         } => {
-            let dir = resolve_data_dir(data_dir, profile)?;
+            let dir = resolve_data_dir(data_dir, cfg, profile)?;
             run_session_export_v4(&dir, session_id, out.as_deref(), json_out)
         }
         SessionCommands::ImportV4 { data_dir, jsonl } => {
-            let dir = resolve_data_dir(data_dir, profile)?;
+            let dir = resolve_data_dir(data_dir, cfg, profile)?;
             run_session_import_v4(&dir, &jsonl, json_out)
         }
         SessionCommands::Move {
@@ -349,7 +363,7 @@ pub(crate) async fn dispatch_session(
             session_id,
             out,
         } => {
-            let dir = resolve_data_dir(data_dir, profile)?;
+            let dir = resolve_data_dir(data_dir, cfg, profile)?;
             run_session_pack(&dir, session_id, &out, json_out)
         }
         SessionCommands::Unpack {
@@ -357,7 +371,7 @@ pub(crate) async fn dispatch_session(
             archive,
             scope,
         } => {
-            let dir = resolve_data_dir(data_dir, profile)?;
+            let dir = resolve_data_dir(data_dir, cfg, profile)?;
             run_session_unpack(&dir, &archive, scope.as_deref(), json_out)
         }
         SessionCommands::Lease {
@@ -365,7 +379,7 @@ pub(crate) async fn dispatch_session(
             session_ids,
             daemon_socket,
         } => {
-            let dir = resolve_data_dir(data_dir, profile)?;
+            let dir = resolve_data_dir(data_dir, cfg, profile)?;
             run_session_lease(&dir, &session_ids, daemon_socket.as_deref(), json_out).await
         }
     }
@@ -431,22 +445,28 @@ pub(crate) async fn dispatch_ps(args: PsArgs, json_out: bool) -> OmsResult<()> {
 
 pub(crate) async fn dispatch_gc(
     args: GcArgs,
+    cfg: &OmsNextConfig,
     profile: Option<&str>,
     json_out: bool,
 ) -> OmsResult<()> {
-    let dir = resolve_data_dir(args.data_dir, profile)?;
+    let dir = resolve_data_dir(args.data_dir, cfg, profile)?;
     let options = oms_storage_sqlite::GarbageCollectOptions {
         dry_run: !args.apply,
         strip_replay_payloads: args.strip_replays,
-        archive_older_than_days: args.archive_older_than_days,
+        delete_older_than_days: args.delete_older_than_days,
         checkpoint_wal: args.checkpoint_wal,
         ..oms_storage_sqlite::GarbageCollectOptions::default()
     };
     run_gc_cmd(&dir, &options, args.daemon_socket.as_deref(), json_out).await
 }
 
-pub(crate) fn dispatch_mv(args: MvArgs, profile: Option<&str>, json_out: bool) -> OmsResult<()> {
-    let dir = resolve_data_dir(args.data_dir, profile)?;
+pub(crate) fn dispatch_mv(
+    args: MvArgs,
+    cfg: &OmsNextConfig,
+    profile: Option<&str>,
+    json_out: bool,
+) -> OmsResult<()> {
+    let dir = resolve_data_dir(args.data_dir, cfg, profile)?;
     run_project_move(
         &dir,
         &args.source,
