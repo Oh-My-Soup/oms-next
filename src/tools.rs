@@ -24,6 +24,31 @@ mod signed_board;
 mod ssh_uri;
 #[cfg(feature = "tool-web")]
 mod web;
+#[cfg(any(
+    feature = "a2a",
+    feature = "async-jobs",
+    feature = "mesh",
+    feature = "middleware-advanced",
+    feature = "tool-ast",
+    feature = "tool-board",
+    feature = "tool-browser",
+    feature = "tool-dap",
+    feature = "tool-desktop",
+    feature = "tool-docs",
+    feature = "tool-edit",
+    feature = "tool-eval",
+    feature = "tool-files",
+    feature = "tool-forge",
+    feature = "tool-git",
+    feature = "tool-interact",
+    feature = "tool-lsp",
+    feature = "tool-mcp-bridge",
+    feature = "tool-re-disasm",
+    feature = "tool-shell",
+    feature = "tool-ssh",
+    feature = "tool-web"
+))]
+mod workspace_handle;
 
 #[cfg(feature = "tool-board")]
 use std::path::{Path, PathBuf};

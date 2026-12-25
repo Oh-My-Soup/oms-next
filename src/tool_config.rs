@@ -478,6 +478,26 @@ fn check_browser_url(
 }
 
 #[cfg(feature = "tool-browser")]
+fn check_browser_connection(
+    allowed_origins: &BTreeSet<oms_tool_browser::NormalizedOrigin>,
+    origin: &str,
+    protocol: NetworkProtocol,
+    redirect_policy: &RedirectPolicy,
+) -> Result<(), SdkError> {
+    match protocol {
+        NetworkProtocol::Http | NetworkProtocol::Https => {}
+        NetworkProtocol::Tcp | NetworkProtocol::Wss => return Ok(()),
+    }
+    check_browser_url(allowed_origins, origin)?;
+    match redirect_policy {
+        RedirectPolicy::DenyAll | RedirectPolicy::SameOriginOnly => Ok(()),
+        RedirectPolicy::AllowListedOrigins { origins } => origins
+            .iter()
+            .try_for_each(|redirect| check_browser_url(allowed_origins, redirect)),
+    }
+}
+
+#[cfg(feature = "tool-browser")]
 pub(super) fn check_browser_capabilities(
     allowed_origins: &BTreeSet<oms_tool_browser::NormalizedOrigin>,
     capabilities: &[CapabilitySpec],
@@ -497,20 +517,7 @@ fn check_browser_capabilities_at_depth(
                 origin,
                 protocol,
                 redirect_policy,
-            } => match protocol {
-                NetworkProtocol::Http | NetworkProtocol::Https => {
-                    check_browser_url(allowed_origins, origin)?;
-                    match redirect_policy {
-                        RedirectPolicy::DenyAll | RedirectPolicy::SameOriginOnly => {}
-                        RedirectPolicy::AllowListedOrigins { origins } => {
-                            for redirect_origin in origins {
-                                check_browser_url(allowed_origins, redirect_origin)?;
-                            }
-                        }
-                    }
-                }
-                NetworkProtocol::Tcp | NetworkProtocol::Wss => {}
-            },
+            } => check_browser_connection(allowed_origins, origin, *protocol, redirect_policy)?,
             CapabilitySpec::Delegate {
                 delegatable,
                 max_depth: _,

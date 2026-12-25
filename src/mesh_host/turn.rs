@@ -144,48 +144,76 @@ async fn run_turn_with(
             unread_mail.push(mail);
         }
 
-        let mut has_news = false;
-        let mut is_over = false;
-        let result = {
-            let (stop, stopped) = CancelSignal::channel();
-            let mut turn = pin!(coordinator.run_turn_cancellable(&prompt, stopped));
-            loop {
-                tokio::select! {
-                    biased;
-                    result = &mut turn => break result,
-                    () = cancel.cancelled(), if !is_over => {
-                        is_over = true;
-                        stop.send_replace(true);
-                    }
-                    event = member.next_event(), if !is_over => {
-                        if let Some(event) = event {
-                            if take_mid_turn_event(member, inbox, event, limit).await {
-                                has_news = true;
-                                stop.send_replace(true);
-                            }
-                        } else {
-                            is_over = true;
-                            stop.send_replace(true);
-                        }
-                    }
-                }
-            }
-        };
+        let Attempt {
+            result,
+            has_news,
+            is_over,
+        } = run_attempt(member, inbox, coordinator, &prompt, &mut cancel, limit).await;
 
         // What the session does not have, the model has not seen.
         let is_unread = result.is_err()
             && coordinator.last_user_message_state() == UserMessageState::NotCommitted;
-        if is_over || !has_news {
-            if is_unread {
-                for batch in unread_mail.into_iter().rev() {
-                    inbox.put_back(batch);
-                }
-            }
-            return result;
-        }
         if !is_unread {
             prompt.clear();
             unread_mail.clear();
+        }
+        if is_over || !has_news {
+            for batch in unread_mail.into_iter().rev() {
+                inbox.put_back(batch);
+            }
+            return result;
+        }
+    }
+}
+
+/// How one attempt of [`run_turn`] ended.
+struct Attempt {
+    result: Result<TurnSummary, RuntimeError>,
+    /// An event arrived with which the turn has to start again.
+    has_news: bool,
+    /// The turn was cancelled from outside, or somebody ended the member.
+    is_over: bool,
+}
+
+/// Run `prompt` until the turn ends, and cancel it as soon as something else has to come first.
+async fn run_attempt(
+    member: &MemberHandle,
+    inbox: &Inbox,
+    coordinator: &mut impl TurnRunner,
+    prompt: &str,
+    cancel: &mut CancelSignal,
+    limit: TurnLimit<'_>,
+) -> Attempt {
+    let mut has_news = false;
+    let mut is_over = false;
+    let (stop, stopped) = CancelSignal::channel();
+    let mut turn = pin!(coordinator.run_turn_cancellable(prompt, stopped));
+
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut turn => {
+                return Attempt {
+                    result,
+                    has_news,
+                    is_over,
+                };
+            }
+            () = cancel.cancelled(), if !is_over => {
+                is_over = true;
+                stop.send_replace(true);
+            }
+            event = member.next_event(), if !is_over => {
+                let Some(event) = event else {
+                    is_over = true;
+                    stop.send_replace(true);
+                    continue;
+                };
+                if take_mid_turn_event(member, inbox, event, limit).await {
+                    has_news = true;
+                    stop.send_replace(true);
+                }
+            }
         }
     }
 }
