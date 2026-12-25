@@ -1,13 +1,21 @@
 //! Command line of `oms-next`. The doc comments are the help text.
 
 pub(crate) mod admin_args;
+pub(crate) mod ext_args;
 
 use std::{ffi::OsString, num::NonZeroU64, path::PathBuf};
 
 use clap::{Args, CommandFactory as _, Parser, Subcommand, error::ErrorKind};
 
-use self::admin_args::{
-    BuildArgs, DaemonCommands, GcArgs, MvArgs, PsArgs, SessionCommands, StoreCommands,
+use self::{
+    admin_args::{
+        BuildArgs, DaemonCommands, GcArgs, MvArgs, PsArgs, SessionCommands, StoreCommands,
+    },
+    ext_args::{
+        AnonymizeArgs, ArchiveArgs, CommitArgs, ExportHtmlArgs, ImportArgs, JobsArgs, ScheduleArgs,
+        SecretsArgs, ServiceArgs, SkillsArgs, StatsArgs, ToksArgs, TtsrArgs, UpdateArgs,
+        WorktreeArgs,
+    },
 };
 
 #[derive(Debug, Parser)]
@@ -156,6 +164,37 @@ pub(crate) enum Commands {
         #[arg(long)]
         provider: Option<String>,
     },
+    /// Manage isolated Git worktrees and `CoW` snapshot sandboxes (requires `worktree`).
+    #[command(visible_alias = "wt")]
+    Worktree(WorktreeArgs),
+    /// Inspect Git/Jujutsu status and lint or apply Conventional Commits (requires `tool-git`).
+    Commit(CommitArgs),
+    /// Inspect background async-job subsystem status (requires `async-jobs`).
+    Jobs(JobsArgs),
+    /// List or cancel crash-safe scheduled prompts (requires `async-jobs`).
+    Schedule(ScheduleArgs),
+    /// Manage encrypted `@s:<name>` user secrets and scan workspaces (requires `secrets`).
+    Secrets(SecretsArgs),
+    /// Query durable usage rollups and render self-contained HTML/SVG dashboards (requires `stats`).
+    Stats(StatsArgs),
+    /// Count BPE tokens and estimate costs offline for a file or stdin (requires `stats`).
+    Toks(ToksArgs),
+    /// List and test TTSR (Time-Traveling Stream Rules) rules (requires `middleware-core`).
+    Ttsr(TtsrArgs),
+    /// Import external Claude Code, Codex, or Antigravity transcripts (requires `session-ops`).
+    Import(ImportArgs),
+    /// Export a durable session to a self-contained offline HTML viewer (requires `session-ops`).
+    ExportHtml(ExportHtmlArgs),
+    /// Deterministically anonymize a JSONL transcript for safe sharing (requires `session-ops`).
+    Anonymize(AnonymizeArgs),
+    /// Index and search transcripts in a SQLite FTS5 archive (requires `session-ops`).
+    Archive(ArchiveArgs),
+    /// Generate persistent service unit files (`systemd`, `launchd`, `WinSW`; requires `session-ops`).
+    Service(ServiceArgs),
+    /// Inspect installation ownership and check GitHub Releases for updates (requires `session-ops`).
+    Update(UpdateArgs),
+    /// Manage local and verified skill bundles under the confined skills registry (requires `session-ops`).
+    Skills(SkillsArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -741,6 +780,23 @@ mod tests {
             "completions bash",
             "__complete -- run --mo",
             "usage --provider anthropic",
+            "worktree list",
+            "wt add feat/demo",
+            "commit -m feat(cli):demo --dry-run",
+            "jobs",
+            "schedule list",
+            "secrets list",
+            "secrets scan --env",
+            "stats --html out.html",
+            "toks README.md",
+            "ttsr list",
+            "import --from claude sess.jsonl",
+            "export-html --session-id 1 --out out.html",
+            "anonymize in.jsonl --out out.jsonl",
+            "archive stats",
+            "service generate --platform linux",
+            "update --check",
+            "skills list",
             "profile list",
             "profile alias oms-work --profile work --shell zsh",
             "--config used.toml --json run hello",

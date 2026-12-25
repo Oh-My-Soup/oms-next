@@ -6,6 +6,7 @@
 
 mod cli;
 mod dispatch_admin;
+mod dispatch_ext;
 mod dispatch_frontends;
 
 use std::{
@@ -63,6 +64,12 @@ use self::{
     dispatch_admin::{
         dispatch_build, dispatch_daemon, dispatch_gc, dispatch_mv, dispatch_ps, dispatch_session,
         dispatch_store,
+    },
+    dispatch_ext::{
+        dispatch_anonymize, dispatch_archive, dispatch_commit, dispatch_export_html,
+        dispatch_import, dispatch_jobs, dispatch_schedule, dispatch_secrets, dispatch_service,
+        dispatch_skills, dispatch_stats, dispatch_toks, dispatch_ttsr, dispatch_update,
+        dispatch_worktree,
     },
     dispatch_frontends::{dispatch_acp, dispatch_bare_default, dispatch_rpc, dispatch_tui},
 };
@@ -650,6 +657,39 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
         Some(Commands::Usage { data_dir, provider }) => {
             let dir = data_dir_for_config(data_dir, &cfg, active_profile.as_deref())?;
             run_usage_cmd(&dir, provider.as_deref(), json_out)
+        }
+        Some(Commands::Worktree(args)) => {
+            dispatch_worktree(args, &cfg, active_profile.as_deref(), json_out).await
+        }
+        Some(Commands::Commit(args)) => dispatch_commit(args, json_out).await,
+        Some(Commands::Jobs(args)) => {
+            dispatch_jobs(args, &cfg, active_profile.as_deref(), json_out)
+        }
+        Some(Commands::Schedule(args)) => {
+            dispatch_schedule(args, &cfg, active_profile.as_deref(), json_out)
+        }
+        Some(Commands::Secrets(args)) => {
+            dispatch_secrets(args, &cfg, active_profile.as_deref(), json_out)
+        }
+        Some(Commands::Stats(args)) => {
+            dispatch_stats(args, &cfg, active_profile.as_deref(), json_out)
+        }
+        Some(Commands::Toks(args)) => dispatch_toks(&args, json_out),
+        Some(Commands::Ttsr(args)) => {
+            dispatch_ttsr(args, &cfg, active_profile.as_deref(), json_out)
+        }
+        Some(Commands::Import(args)) => dispatch_import(&args, json_out),
+        Some(Commands::ExportHtml(args)) => {
+            dispatch_export_html(args, &cfg, active_profile.as_deref(), json_out)
+        }
+        Some(Commands::Anonymize(args)) => dispatch_anonymize(&args, json_out),
+        Some(Commands::Archive(args)) => {
+            dispatch_archive(args, &cfg, active_profile.as_deref(), json_out)
+        }
+        Some(Commands::Service(args)) => dispatch_service(args, json_out),
+        Some(Commands::Update(args)) => dispatch_update(args, json_out).await,
+        Some(Commands::Skills(args)) => {
+            dispatch_skills(args, &cfg, active_profile.as_deref(), json_out)
         }
     }
 }

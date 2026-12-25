@@ -17,6 +17,7 @@ pub mod config;
 pub mod context_discovery;
 pub mod daemon_client;
 pub mod doctor;
+pub mod ext_commands;
 pub mod init_wizard;
 mod inspection;
 pub mod memory_command;

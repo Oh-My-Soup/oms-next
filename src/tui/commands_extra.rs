@@ -78,6 +78,10 @@ pub(super) async fn handle_extra_command(
             handle_loop_command(state, arg).await;
             ExtraCommandResult::Handled(false)
         }
+        "/ttsr" => {
+            handle_ttsr_command(state).await;
+            ExtraCommandResult::Handled(false)
+        }
         "/wt" | "/worktree" => {
             handle_worktree_command(state).await;
             ExtraCommandResult::Handled(false)
@@ -509,53 +513,54 @@ async fn handle_modelpreset_command(
     false
 }
 
-async fn handle_shake_command(state: &TuiWorkerState, arg: &str) {
+async fn handle_shake_command(state: &mut TuiWorkerState, arg: &str) {
     const CODE: &str = "SHAKE";
     #[cfg(feature = "middleware-core")]
     {
-        let Some(live) = &state.active else {
+        let Some(live) = &mut state.active else {
             state.ui.warning(CODE, NO_RUNTIME).await;
             return;
         };
-        let mode = match arg.trim().to_ascii_lowercase().as_str() {
-            "" | "elide" => oms_middleware_core::ShakeMode::Elide,
-            "images" => oms_middleware_core::ShakeMode::Images,
-            "thinking" => oms_middleware_core::ShakeMode::Thinking,
+        let label = match arg.trim().to_ascii_lowercase().as_str() {
+            "" | "elide" => "elide",
+            "images" => "images",
+            "thinking" => "thinking",
             other => {
                 state
                     .ui
                     .warning(
                         CODE,
-                        format!("Unknown `/shake` mode `{other}` (expected `elide`, `images`, or `thinking`)."),
+                        format!(
+                            "Unknown `/shake` mode `{other}` (expected `elide`, `images`, or `thinking`)."
+                        ),
                     )
                     .await;
                 return;
             }
         };
-        let shake =
-            oms_middleware_core::ShakeCompaction::new(oms_middleware_core::ShakeConfig::default());
-        let req = oms_middleware_core::ShakeModeRequest {
-            mode,
-            messages: live.stack.coordinator.transcript(),
-            revision: live.stack.coordinator.transcript().len() as u64,
-            recorded_at_unix_ms: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |elapsed| {
-                    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-                }),
-            context_limit: Some(live.stack.provider_spec.context_window_tokens),
+        let req = oms_runtime::CompactionRequest {
+            context_limit_tokens: 128_000,
+            mode: oms_contracts::CompactionMode::Shake,
+            focus: Some(label.to_owned()),
+            force_below_hysteresis: true,
         };
-        match shake.apply_mode(req) {
-            Ok(outcome) => {
+        match live
+            .stack
+            .coordinator
+            .compact_session_with_options(req)
+            .await
+        {
+            Ok(report) => {
                 state
                     .ui
                     .success(
                         CODE,
                         format!(
-                            "Shake ({mode:?}): {} edit(s), saved ~{} tokens ({} bytes).",
-                            outcome.delta.edits.len(),
-                            outcome.delta.tokens_saved,
-                            outcome.delta.bytes_saved
+                            "Shake ({label}): {} -> {} tokens ({} -> {} messages).",
+                            report.before_tokens,
+                            report.after_tokens,
+                            report.messages_before,
+                            report.messages_after
                         ),
                     )
                     .await;
@@ -586,6 +591,26 @@ async fn handle_guided_goal_command(
     const CODE: &str = "GOAL";
     let trimmed = arg.trim();
     if trimmed.is_empty() {
+        #[cfg(feature = "middleware-core")]
+        if let Some(live) = &state.active {
+            if live.stack.goal_controller.is_some() {
+                let active_goal = state
+                    .opts
+                    .goal_override
+                    .as_deref()
+                    .unwrap_or("(goal controller active)");
+                state
+                    .ui
+                    .info(
+                        CODE,
+                        format!(
+                            "Active guided goal: {active_goal}. Pass `/guided-goal clear` to return to Normal mode."
+                        ),
+                    )
+                    .await;
+                return false;
+            }
+        }
         state
             .ui
             .info(
@@ -701,15 +726,50 @@ async fn handle_loop_command(state: &TuiWorkerState, arg: &str) {
     }
 }
 
+async fn handle_ttsr_command(state: &TuiWorkerState) {
+    const CODE: &str = "TTSR";
+    #[cfg(feature = "middleware-core")]
+    {
+        let Some(live) = &state.active else {
+            state.ui.warning(CODE, NO_RUNTIME).await;
+            return;
+        };
+        let ids = live.stack.ttsr_engine.ordered_rule_ids();
+        if ids.is_empty() {
+            state
+                .ui
+                .info(
+                    CODE,
+                    "TTSR rule engine active with 0 loaded rules (add rules in `.oms/ttsr.toml`).",
+                )
+                .await;
+        } else {
+            state
+                .ui
+                .info(
+                    CODE,
+                    format!("TTSR rules ({}): {}", ids.len(), ids.join(", ")),
+                )
+                .await;
+        }
+    }
+    #[cfg(not(feature = "middleware-core"))]
+    {
+        state
+            .ui
+            .warning(CODE, format_enable_hint("middleware-core", None))
+            .await;
+    }
+}
+
 async fn handle_worktree_command(state: &TuiWorkerState) {
     const CODE: &str = "WORKTREE";
     #[cfg(feature = "worktree")]
     {
-        let config = oms_worktree::WorktreeConfig::new(
-            state.opts.workspace.clone(),
-            state.opts.data_dir.join("worktrees"),
-        );
-        match oms_worktree::WorktreeManager::new(config).and_then(|mgr| mgr.list_worktrees()) {
+        let config = oms_worktree::WorktreeConfig::new(state.opts.data_dir.join("worktrees"));
+        match oms_worktree::WorktreeManager::new(config)
+            .and_then(|mgr| mgr.list(Some(&state.opts.workspace)))
+        {
             Ok(list) if list.is_empty() => {
                 state
                     .ui
@@ -722,7 +782,11 @@ async fn handle_worktree_command(state: &TuiWorkerState) {
             Ok(list) => {
                 let mut lines = vec![format!("Managed Worktrees ({}):", list.len())];
                 for wt in list {
-                    lines.push(format!("  - `{}` ({})", wt.branch, wt.path.display()));
+                    let branch = wt
+                        .branch
+                        .as_ref()
+                        .map_or_else(|| "-".to_owned(), ToString::to_string);
+                    lines.push(format!("  - `{}` ({branch}, {})", wt.id, wt.path.display()));
                 }
                 state.ui.info(CODE, lines.join("\n")).await;
             }

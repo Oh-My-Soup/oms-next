@@ -444,6 +444,7 @@ mod tests {
                 observer_override: Some(ObserverChoice::Off),
                 mode_override: None,
                 goal_override: None,
+                goal_budget: crate::runtime_stack::GoalLaunchBudget::default(),
                 auto_approve: false,
                 approval_mode_override: None,
                 explicit_store_modules: Vec::new(),

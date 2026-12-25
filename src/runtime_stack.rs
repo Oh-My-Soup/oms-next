@@ -19,7 +19,7 @@ mod launch_options;
 mod lsp_hook;
 mod memory;
 #[cfg(feature = "middleware-core")]
-mod middleware;
+pub(crate) mod middleware;
 mod observer;
 mod role;
 mod setup;
@@ -208,13 +208,13 @@ pub(crate) struct ActiveRuntimeStack {
     #[cfg(feature = "middleware-core")]
     #[cfg_attr(
         not(feature = "frontend-tui"),
-        expect(dead_code, reason = "read by interactive frontend commands")
+        expect(dead_code, reason = "read by interactive terminal UI commands")
     )]
     pub ttsr_engine: Arc<oms_middleware_core::TtsrRuleEngine>,
     #[cfg(feature = "middleware-core")]
     #[cfg_attr(
         not(feature = "frontend-tui"),
-        expect(dead_code, reason = "read by interactive frontend commands")
+        expect(dead_code, reason = "read by interactive terminal UI commands")
     )]
     pub goal_controller: Option<oms_middleware_core::GoalController>,
     /// The place of the main agent in its swarm.

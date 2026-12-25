@@ -1,0 +1,248 @@
+//! Opt-in extension subcommand dispatchers (`worktree`/`wt`, `commit`, `jobs`, `schedule`,
+//! `secrets`, `stats`, `toks`, `ttsr`, `import`, `export-html`, `anonymize`, `archive`,
+//! `service`, `update`, and `skills`).
+
+#![forbid(unsafe_code)]
+
+use std::path::PathBuf;
+
+use oms_next::{
+    config::{OmsNextConfig, OmsResult, default_data_dir},
+    ext_commands::{
+        ArchiveAction, ScheduleAction, SecretsAction, SkillsAction, TtsrAction, WorktreeAction,
+        run_anonymize_cmd, run_archive_cmd, run_commit_cmd, run_export_html_cmd, run_import_cmd,
+        run_jobs_cmd, run_schedule_cmd, run_secrets_cmd, run_service_generate_cmd, run_skills_cmd,
+        run_stats_cmd, run_toks_cmd, run_ttsr_cmd, run_update_cmd, run_worktree_cmd,
+    },
+    profiles::profile_data_dir,
+};
+
+use crate::{
+    cli::ext_args::{
+        AnonymizeArgs, ArchiveArgs, ArchiveSubcommands, CommitArgs, ExportHtmlArgs, ImportArgs,
+        JobsArgs, ScheduleArgs, ScheduleSubcommands, SecretsArgs, SecretsSubcommands, ServiceArgs,
+        ServiceSubcommands, SkillsArgs, SkillsSubcommands, StatsArgs, ToksArgs, TtsrArgs,
+        TtsrSubcommands, UpdateArgs, WorktreeArgs, WorktreeSubcommands,
+    },
+    default_workspace,
+};
+
+fn resolve_ext_data_dir(
+    explicit: Option<PathBuf>,
+    cfg: &OmsNextConfig,
+    profile: Option<&str>,
+) -> OmsResult<PathBuf> {
+    if let Some(dir) = explicit {
+        return Ok(dir);
+    }
+    if let Some(configured) = cfg
+        .data_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(PathBuf::from(configured));
+    }
+    if let Some(name) = profile {
+        return profile_data_dir(name);
+    }
+    default_data_dir()
+}
+
+pub(crate) async fn dispatch_worktree(
+    args: WorktreeArgs,
+    cfg: &OmsNextConfig,
+    profile: Option<&str>,
+    json_out: bool,
+) -> OmsResult<()> {
+    let workspace = args.workspace.unwrap_or_else(default_workspace);
+    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, profile)?;
+    let action = match args.command {
+        WorktreeSubcommands::List => WorktreeAction::List,
+        WorktreeSubcommands::Add { branch } => WorktreeAction::Add { branch },
+        WorktreeSubcommands::Remove {
+            id,
+            delete_branch,
+            force,
+        } => WorktreeAction::Remove {
+            id,
+            delete_branch,
+            force,
+        },
+        WorktreeSubcommands::Clear { all, dry_run } => WorktreeAction::Clear { all, dry_run },
+    };
+    run_worktree_cmd(&workspace, &data_dir, action, json_out).await
+}
+
+pub(crate) async fn dispatch_commit(args: CommitArgs, json_out: bool) -> OmsResult<()> {
+    let workspace = args.workspace.unwrap_or_else(default_workspace);
+    run_commit_cmd(
+        &workspace,
+        args.message.as_deref(),
+        args.all,
+        args.dry_run,
+        json_out,
+    )
+    .await
+}
+
+pub(crate) fn dispatch_jobs(
+    args: JobsArgs,
+    cfg: &OmsNextConfig,
+    profile: Option<&str>,
+    json_out: bool,
+) -> OmsResult<()> {
+    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, profile)?;
+    run_jobs_cmd(&data_dir, &args.action, json_out)
+}
+
+pub(crate) fn dispatch_schedule(
+    args: ScheduleArgs,
+    cfg: &OmsNextConfig,
+    profile: Option<&str>,
+    json_out: bool,
+) -> OmsResult<()> {
+    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, profile)?;
+    let action = match args.command {
+        ScheduleSubcommands::List { session_id } => ScheduleAction::List { session_id },
+        ScheduleSubcommands::Cancel { id } => ScheduleAction::Cancel { id },
+    };
+    run_schedule_cmd(&data_dir, action, json_out)
+}
+
+pub(crate) fn dispatch_secrets(
+    args: SecretsArgs,
+    cfg: &OmsNextConfig,
+    profile: Option<&str>,
+    json_out: bool,
+) -> OmsResult<()> {
+    let workspace = args.workspace.unwrap_or_else(default_workspace);
+    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, profile)?;
+    let action = match args.command {
+        SecretsSubcommands::List => SecretsAction::List,
+        SecretsSubcommands::Set {
+            name,
+            stdin,
+            description,
+        } => SecretsAction::Set {
+            name,
+            from_stdin: stdin,
+            description,
+        },
+        SecretsSubcommands::Delete { name } => SecretsAction::Delete { name },
+        SecretsSubcommands::Rename { old_name, new_name } => {
+            SecretsAction::Rename { old_name, new_name }
+        }
+        SecretsSubcommands::Scan {
+            path,
+            env,
+            no_entropy,
+        } => SecretsAction::Scan {
+            path,
+            include_env: env,
+            include_high_entropy: !no_entropy,
+        },
+        SecretsSubcommands::Status => SecretsAction::Status,
+    };
+    run_secrets_cmd(&workspace, &data_dir, action, json_out)
+}
+
+pub(crate) fn dispatch_stats(
+    args: StatsArgs,
+    cfg: &OmsNextConfig,
+    profile: Option<&str>,
+    json_out: bool,
+) -> OmsResult<()> {
+    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, profile)?;
+    run_stats_cmd(
+        &data_dir,
+        args.provider.as_deref(),
+        args.html.as_deref(),
+        json_out,
+    )
+}
+
+pub(crate) fn dispatch_toks(args: &ToksArgs, json_out: bool) -> OmsResult<()> {
+    run_toks_cmd(args.path.as_deref(), json_out)
+}
+
+pub(crate) fn dispatch_ttsr(
+    args: TtsrArgs,
+    cfg: &OmsNextConfig,
+    profile: Option<&str>,
+    json_out: bool,
+) -> OmsResult<()> {
+    let workspace = args.workspace.unwrap_or_else(default_workspace);
+    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, profile)?;
+    let action = match args.command {
+        TtsrSubcommands::List => TtsrAction::List,
+        TtsrSubcommands::Test { snippet, tool } => TtsrAction::Test { snippet, tool },
+    };
+    run_ttsr_cmd(&workspace, &data_dir, action, json_out)
+}
+
+pub(crate) fn dispatch_import(args: &ImportArgs, json_out: bool) -> OmsResult<()> {
+    run_import_cmd(&args.from, &args.path, args.out.as_deref(), json_out)
+}
+
+pub(crate) fn dispatch_export_html(
+    args: ExportHtmlArgs,
+    cfg: &OmsNextConfig,
+    profile: Option<&str>,
+    json_out: bool,
+) -> OmsResult<()> {
+    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, profile)?;
+    run_export_html_cmd(&data_dir, args.session_id, &args.out, &args.theme, json_out)
+}
+
+pub(crate) fn dispatch_anonymize(args: &AnonymizeArgs, json_out: bool) -> OmsResult<()> {
+    run_anonymize_cmd(&args.path, &args.out, args.salt.as_deref(), json_out)
+}
+
+pub(crate) fn dispatch_archive(
+    args: ArchiveArgs,
+    cfg: &OmsNextConfig,
+    profile: Option<&str>,
+    json_out: bool,
+) -> OmsResult<()> {
+    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, profile)?;
+    let action = match args.command {
+        ArchiveSubcommands::Index { path, project } => ArchiveAction::Index { path, project },
+        ArchiveSubcommands::Search { query, limit } => ArchiveAction::Search { query, limit },
+        ArchiveSubcommands::Stats => ArchiveAction::Stats,
+    };
+    run_archive_cmd(&data_dir, action, json_out)
+}
+
+pub(crate) fn dispatch_service(args: ServiceArgs, json_out: bool) -> OmsResult<()> {
+    match args.command {
+        ServiceSubcommands::Generate { platform, id, out } => {
+            run_service_generate_cmd(platform.as_deref(), &id, out.as_deref(), json_out)
+        }
+    }
+}
+
+pub(crate) async fn dispatch_update(args: UpdateArgs, json_out: bool) -> OmsResult<()> {
+    run_update_cmd(args.check, args.repo.as_deref(), json_out).await
+}
+
+pub(crate) fn dispatch_skills(
+    args: SkillsArgs,
+    cfg: &OmsNextConfig,
+    profile: Option<&str>,
+    json_out: bool,
+) -> OmsResult<()> {
+    let skills_root = match args.skills_dir {
+        Some(dir) => dir,
+        None => resolve_ext_data_dir(args.data_dir, cfg, profile)?.join("skills"),
+    };
+    let action = match args.command {
+        SkillsSubcommands::List => SkillsAction::List,
+        SkillsSubcommands::Inspect { name } => SkillsAction::Inspect { name },
+        SkillsSubcommands::Enable { name } => SkillsAction::Enable { name },
+        SkillsSubcommands::Disable { name } => SkillsAction::Disable { name },
+        SkillsSubcommands::Remove { name } => SkillsAction::Remove { name },
+        SkillsSubcommands::Install { dir, force } => SkillsAction::Install { dir, force },
+    };
+    run_skills_cmd(&skills_root, action, json_out)
+}

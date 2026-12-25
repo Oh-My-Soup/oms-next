@@ -62,7 +62,7 @@ struct TtsrRuleFile {
 }
 
 /// Canonical built-in `ModuleIdentity` for `oms-middleware-core`.
-pub(super) fn core_middleware_identity() -> OmsResult<(ModuleId, ModuleIdentity)> {
+pub(crate) fn core_middleware_identity() -> OmsResult<(ModuleId, ModuleIdentity)> {
     let mw_module_id = ModuleId::new("oms/middleware-core")
         .map_err(|error| format!("invalid middleware module_id: {error}"))?;
     let mw_identity = ModuleIdentity {
@@ -82,7 +82,7 @@ pub(super) fn core_middleware_identity() -> OmsResult<(ModuleId, ModuleIdentity)
 /// Load a [`TtsrRuleEngine`] populated from `<data_dir>/ttsr.toml` and (when workspace access is
 /// permitted) `<workspace>/.oms/ttsr.toml`. Malformed rule files emit a warning notice rather
 /// than crashing session startup.
-pub(super) fn build_ttsr_engine(
+pub(crate) fn build_ttsr_engine(
     mw_identity: ModuleIdentity,
     data_dir: &Path,
     workspace: Option<&Path>,

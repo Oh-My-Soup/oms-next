@@ -171,7 +171,7 @@ async fn use_settings(
         && RuntimeSettings::of(&change.cfg, &change.opts)
             == RuntimeSettings::of(&state.cfg, &state.opts);
     if state.active.is_some() && !is_same_runtime {
-        return hot_swap_stack(state, change, CODE, shutdown_rx).await;
+        return Box::pin(hot_swap_stack(state, change, CODE, shutdown_rx)).await;
     }
     state.cfg = change.cfg;
     state.opts = change.opts;
