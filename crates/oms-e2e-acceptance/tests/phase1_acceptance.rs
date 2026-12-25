@@ -379,6 +379,22 @@ impl TimedRecordingTool {
             executions,
         }
     }
+
+    /// Wait until the call `label` has ended, which only happens if both run at the same time.
+    async fn wait_for_end(&self, label: &str) -> Result<(), SdkError> {
+        let has_ended = || {
+            let log = self.log.lock().unwrap();
+            log.iter()
+                .any(|(kind, logged)| kind == "end" && logged == label)
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !has_ended() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .map_err(|_elapsed| SdkError::Internal(format!("`{label}` did not end in parallel")))
+    }
 }
 
 #[async_trait]
@@ -392,6 +408,7 @@ impl Tool for TimedRecordingTool {
                 "properties": {
                     "label": { "type": "string" },
                     "delay_ms": { "type": "integer", "minimum": 0 },
+                    "ends_after": { "type": "string" },
                     "path": { "type": "string" },
                     "root_handle": { "type": "string" }
                 }
@@ -436,6 +453,13 @@ impl Tool for TimedRecordingTool {
 
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        if let Some(earlier) = invocation
+            .arguments_json
+            .get("ends_after")
+            .and_then(Value::as_str)
+        {
+            self.wait_for_end(earlier).await?;
         }
 
         self.log
@@ -1066,7 +1090,7 @@ async fn scenario_01_reverse_order_tool_completions_canonical_publication() {
                     provider_item_id: None,
                     execution_owner: ExecutionOwner::Host,
                     tool_name: "read_op".to_owned(),
-                    arguments_json: json!({ "label": "r1", "delay_ms": 140 }),
+                    arguments_json: json!({ "label": "r1", "ends_after": "r2" }),
                 },
                 ToolCallSpec {
                     logical_call_id: LogicalCallId::new(2),
@@ -1074,7 +1098,7 @@ async fn scenario_01_reverse_order_tool_completions_canonical_publication() {
                     provider_item_id: None,
                     execution_owner: ExecutionOwner::Host,
                     tool_name: "read_op".to_owned(),
-                    arguments_json: json!({ "label": "r2", "delay_ms": 70 }),
+                    arguments_json: json!({ "label": "r2", "ends_after": "r3" }),
                 },
                 ToolCallSpec {
                     logical_call_id: LogicalCallId::new(3),
@@ -1082,7 +1106,7 @@ async fn scenario_01_reverse_order_tool_completions_canonical_publication() {
                     provider_item_id: None,
                     execution_owner: ExecutionOwner::Host,
                     tool_name: "read_op".to_owned(),
-                    arguments_json: json!({ "label": "r3", "delay_ms": 5 }),
+                    arguments_json: json!({ "label": "r3" }),
                 },
                 ToolCallSpec {
                     logical_call_id: LogicalCallId::new(4),
