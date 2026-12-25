@@ -20,10 +20,12 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
 
+# `LINUX_X64_RUNNER` is a variable of the organization or the repo with the label of our own runners.
+# Without it, GitHub runs these jobs. The code of a fork always stays on the runners of GitHub.
 jobs:
   format:
     name: Format
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     defaults:
       run:
@@ -53,7 +55,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: Linux x64, runner: ubuntu-24.04 }
+          - name: Linux x64
+            runner: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
           - { name: Linux ARM64, runner: ubuntu-24.04-arm }
           - { name: macOS x64, runner: macos-26-intel }
           - { name: macOS ARM64, runner: macos-26 }
@@ -79,7 +82,7 @@ jobs:
   features:
     name: Each feature
     if: inputs.each-feature
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 60
     defaults:
       run:
