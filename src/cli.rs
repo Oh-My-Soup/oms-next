@@ -76,7 +76,7 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: BedrockCommands,
     },
-    /// List all 13 opt-in tool packs (compiled vs dynamically store-installable).
+    /// List all 20 opt-in tool packs (compiled vs dynamically store-installable).
     Tools,
     /// Inspect active memory backend status or run a recall query.
     Memory {
@@ -229,7 +229,7 @@ pub(crate) struct InitArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ModuleCommands {
-    /// List all 30 opt-in modules with compile-time and profile status.
+    /// List all 43 opt-in modules with compile-time and profile status.
     List,
     /// Enable one or more opt-in modules in your profile.
     Enable {

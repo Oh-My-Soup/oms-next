@@ -37,24 +37,50 @@ pub(crate) use self::{
 pub(crate) use self::{board_identity::BoardIdentity, signed_board::sign_board};
 
 /// Names of the tools that the packs below can register.
-pub(crate) const BUILT_IN_TOOL_IDS: [&str; 17] = [
+pub(crate) const BUILT_IN_TOOL_IDS: [&str; 43] = [
+    "advise",
+    "ask",
+    "ast_edit",
+    "ast_grep",
     "beads",
     "board",
     "browser",
+    "browser_evaluate",
     "debug",
     "desktop",
     "desktop_observe",
     "disasm",
     "edit",
+    "eval",
     "fetch",
+    "git",
+    "github",
+    "gitlab",
+    "glob",
+    "grep",
+    "learn",
     "list_dir",
     "lsp",
+    "manage_skill",
     "mesh",
+    "notes",
+    "read_archive",
     "read_file",
+    "read_json",
+    "read_media_meta",
+    "read_pdf",
+    "read_sqlite",
     "shell",
     "ssh",
     "swarm",
+    "todo",
+    "tree",
+    "vibe_assign",
+    "vibe_review",
+    "vibe_status",
+    "wait",
     "web_search",
+    "write_file",
 ];
 
 /// Metadata describing an opt-in static (and dynamically loadable) tool pack.
@@ -68,7 +94,7 @@ pub struct ToolPackInfo {
     pub description: &'static str,
 }
 
-/// Complete catalog of all 13 opt-in tool packs with compile-time presence flags.
+/// Complete catalog of all 20 opt-in tool packs with compile-time presence flags.
 pub fn all_tool_infos() -> Vec<ToolPackInfo> {
     vec![
         ToolPackInfo {
@@ -156,6 +182,55 @@ pub fn all_tool_infos() -> Vec<ToolPackInfo> {
             description: "SSRF-safe URL reader (fetch) & brokered multi-provider web_search",
         },
         ToolPackInfo {
+            short_name: "git",
+            feature: "tool-git",
+            store_module_id: Some("oms/tool-git"),
+            compiled: cfg!(feature = "tool-git"),
+            description: "Workspace-confined Git/Jujutsu VCS tool, hunk staging & conventional commits",
+        },
+        ToolPackInfo {
+            short_name: "forge",
+            feature: "tool-forge",
+            store_module_id: Some("oms/tool-forge"),
+            compiled: cfg!(feature = "tool-forge"),
+            description: "Structured brokered GitHub and GitLab forge tools (`github`, `gitlab`)",
+        },
+        ToolPackInfo {
+            short_name: "ast",
+            feature: "tool-ast",
+            store_module_id: Some("oms/tool-ast"),
+            compiled: cfg!(feature = "tool-ast"),
+            description: "Structural AST search (`ast_grep`) and multi-file rewrite (`ast_edit`)",
+        },
+        ToolPackInfo {
+            short_name: "docs",
+            feature: "tool-docs",
+            store_module_id: Some("oms/tool-docs"),
+            compiled: cfg!(feature = "tool-docs"),
+            description: "Bounded PDF/Office, archive, SQLite, JSON/YAML/TOML & media metadata readers",
+        },
+        ToolPackInfo {
+            short_name: "eval",
+            feature: "tool-eval",
+            store_module_id: Some("oms/tool-eval"),
+            compiled: cfg!(feature = "tool-eval"),
+            description: "Confined stateful Python/JavaScript eval kernels & pure-Rust expr evaluator",
+        },
+        ToolPackInfo {
+            short_name: "interact",
+            feature: "tool-interact",
+            store_module_id: Some("oms/tool-interact"),
+            compiled: cfg!(feature = "tool-interact"),
+            description: "R16-isolated `ask` forms, session `todo` checklists & `notes`",
+        },
+        ToolPackInfo {
+            short_name: "async-jobs",
+            feature: "async-jobs",
+            store_module_id: Some("oms/async-jobs"),
+            compiled: cfg!(feature = "async-jobs"),
+            description: "Cross-turn async job manager, unified `wait` tool, widgets & scheduler",
+        },
+        ToolPackInfo {
             short_name: "mesh",
             feature: "mesh",
             store_module_id: None,
@@ -191,6 +266,17 @@ fn normalize_tool_pack_name(raw: &str) -> Option<&'static str> {
         "browser" | "tool-browser" | "oms/tool-browser" => Some("browser"),
         "desktop" | "tool-desktop" | "oms/tool-desktop" => Some("desktop"),
         "web" | "fetch" | "web-search" | "web_search" | "tool-web" | "oms/tool-web" => Some("web"),
+        "git" | "commit" | "tool-git" | "oms/tool-git" => Some("git"),
+        "forge" | "github" | "gitlab" | "tool-forge" | "oms/tool-forge" => Some("forge"),
+        "ast" | "ast-grep" | "ast_grep" | "ast-edit" | "ast_edit" | "tool-ast" | "oms/tool-ast" => {
+            Some("ast")
+        }
+        "docs" | "markit" | "tool-docs" | "oms/tool-docs" => Some("docs"),
+        "eval" | "tool-eval" | "oms/tool-eval" => Some("eval"),
+        "interact" | "ask" | "todo" | "notes" | "tool-interact" | "oms/tool-interact" => {
+            Some("interact")
+        }
+        "async-jobs" | "jobs" | "wait" | "scheduler" | "oms/async-jobs" => Some("async-jobs"),
         "mesh" | "swarm" | "oms-mesh" => Some("mesh"),
         _ => None,
     }
@@ -201,14 +287,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_tool_infos_lists_thirteen_packs() {
+    fn all_tool_infos_lists_twenty_packs() {
         let infos = all_tool_infos();
-        assert_eq!(infos.len(), 13);
+        assert_eq!(infos.len(), 20);
         assert!(infos.iter().any(|info| info.short_name == "files"));
         assert!(infos.iter().any(|info| info.short_name == "edit"));
         assert!(infos.iter().any(|info| info.short_name == "board"));
         assert!(infos.iter().any(|info| info.short_name == "desktop"));
         assert!(infos.iter().any(|info| info.short_name == "web"));
+        assert!(infos.iter().any(|info| info.short_name == "git"));
+        assert!(infos.iter().any(|info| info.short_name == "forge"));
+        assert!(infos.iter().any(|info| info.short_name == "ast"));
+        assert!(infos.iter().any(|info| info.short_name == "docs"));
+        assert!(infos.iter().any(|info| info.short_name == "eval"));
+        assert!(infos.iter().any(|info| info.short_name == "interact"));
+        assert!(infos.iter().any(|info| info.short_name == "async-jobs"));
     }
 
     #[test]
@@ -220,6 +313,8 @@ mod tests {
             oms_tool_board::BOARD_TOOL_ID,
             #[cfg(feature = "tool-browser")]
             oms_tool_browser::BROWSER_TOOL_ID,
+            #[cfg(feature = "tool-browser")]
+            oms_tool_browser::BROWSER_EVALUATE_TOOL_ID,
             #[cfg(feature = "tool-dap")]
             oms_tool_dap::DAP_TOOL_ID,
             #[cfg(feature = "tool-desktop")]
@@ -228,6 +323,10 @@ mod tests {
             oms_tool_desktop::DESKTOP_TOOL_ID,
             #[cfg(feature = "tool-edit")]
             oms_tool_edit::EDIT_TOOL_ID,
+            #[cfg(feature = "tool-files")]
+            oms_tool_files::WRITE_FILE_TOOL_ID,
+            #[cfg(feature = "tool-files")]
+            oms_tool_files::WORKSPACE_TREE_TOOL_ID,
             #[cfg(feature = "tool-lsp")]
             oms_tool_lsp::LSP_TOOL_ID,
             #[cfg(feature = "mesh")]
@@ -242,6 +341,48 @@ mod tests {
             oms_tool_web::FETCH_TOOL_ID,
             #[cfg(feature = "tool-web")]
             oms_tool_web::WEB_SEARCH_TOOL_ID,
+            #[cfg(feature = "tool-git")]
+            oms_tool_git::GIT_TOOL_ID,
+            #[cfg(feature = "tool-forge")]
+            oms_tool_forge::GITHUB_TOOL_ID,
+            #[cfg(feature = "tool-forge")]
+            oms_tool_forge::GITLAB_TOOL_ID,
+            #[cfg(feature = "tool-ast")]
+            oms_tool_ast::AST_GREP_TOOL_ID,
+            #[cfg(feature = "tool-ast")]
+            oms_tool_ast::AST_EDIT_TOOL_ID,
+            #[cfg(feature = "tool-docs")]
+            oms_tool_docs::READ_ARCHIVE_TOOL_ID,
+            #[cfg(feature = "tool-docs")]
+            oms_tool_docs::READ_PDF_TOOL_ID,
+            #[cfg(feature = "tool-docs")]
+            oms_tool_docs::READ_SQLITE_TOOL_ID,
+            #[cfg(feature = "tool-docs")]
+            oms_tool_docs::READ_JSON_TOOL_ID,
+            #[cfg(feature = "tool-docs")]
+            oms_tool_docs::READ_MEDIA_META_TOOL_ID,
+            #[cfg(feature = "tool-eval")]
+            oms_tool_eval::EVAL_TOOL_ID,
+            #[cfg(feature = "tool-interact")]
+            oms_tool_interact::ASK_TOOL_ID,
+            #[cfg(feature = "tool-interact")]
+            oms_tool_interact::TODO_TOOL_ID,
+            #[cfg(feature = "tool-interact")]
+            oms_tool_interact::NOTES_TOOL_ID,
+            #[cfg(feature = "async-jobs")]
+            oms_async_jobs::WAIT_TOOL_ID,
+            #[cfg(feature = "middleware-advanced")]
+            oms_middleware_advanced::ADVISE_TOOL_ID,
+            #[cfg(feature = "middleware-advanced")]
+            oms_middleware_advanced::LEARN_TOOL_ID,
+            #[cfg(feature = "middleware-advanced")]
+            oms_middleware_advanced::MANAGE_SKILL_TOOL_ID,
+            #[cfg(feature = "middleware-advanced")]
+            oms_middleware_advanced::VIBE_ASSIGN_TOOL_ID,
+            #[cfg(feature = "middleware-advanced")]
+            oms_middleware_advanced::VIBE_STATUS_TOOL_ID,
+            #[cfg(feature = "middleware-advanced")]
+            oms_middleware_advanced::VIBE_REVIEW_TOOL_ID,
         ];
         for name in compiled {
             assert!(BUILT_IN_TOOL_IDS.contains(name), "{name}");

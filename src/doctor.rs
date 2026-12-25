@@ -187,6 +187,7 @@ struct ToolRulesReport {
 #[derive(Debug, Serialize)]
 struct MiddlewareSlotReport {
     compiled: bool,
+    advanced_compiled: bool,
     mode: &'static str,
 }
 
@@ -194,6 +195,16 @@ struct MiddlewareSlotReport {
 struct FrontendsSlotReport {
     tui_compiled: bool,
     acp_compiled: bool,
+    rpc_compiled: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ExtensionsReport {
+    worktree_compiled: bool,
+    secrets_compiled: bool,
+    stats_compiled: bool,
+    session_ops_compiled: bool,
+    async_jobs_compiled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -223,6 +234,7 @@ struct DoctorReport {
     observer: ObserverSlotReport,
     middleware: MiddlewareSlotReport,
     frontends: FrontendsSlotReport,
+    extensions: ExtensionsReport,
     paths: PathsReport,
 }
 
@@ -464,12 +476,22 @@ pub fn run_doctor(
 
     let middleware = MiddlewareSlotReport {
         compiled: cfg!(feature = "middleware-core"),
+        advanced_compiled: cfg!(feature = "middleware-advanced"),
         mode: cfg.mode.as_str(),
     };
 
     let frontends = FrontendsSlotReport {
         tui_compiled: cfg!(feature = "frontend-tui"),
         acp_compiled: cfg!(feature = "frontend-acp"),
+        rpc_compiled: cfg!(feature = "frontend-rpc"),
+    };
+
+    let extensions = ExtensionsReport {
+        worktree_compiled: cfg!(feature = "worktree"),
+        secrets_compiled: cfg!(feature = "secrets"),
+        stats_compiled: cfg!(feature = "stats"),
+        session_ops_compiled: cfg!(feature = "session-ops"),
+        async_jobs_compiled: cfg!(feature = "async-jobs"),
     };
 
     let config_path = config_path.map_or_else(default_config_path, |path| Some(path.to_path_buf()));
@@ -492,6 +514,7 @@ pub fn run_doctor(
         observer,
         middleware,
         frontends,
+        extensions,
         paths: PathsReport {
             config_path,
             config_exists,
@@ -662,18 +685,40 @@ pub fn run_doctor(
         println!("               : session #{}: {losses}", losses.session_id);
     }
     println!(
-        "  {} middleware : compiled={}  mode={}",
-        if report.middleware.compiled {
+        "  {} middleware : core={}  advanced={}  mode={}",
+        if report.middleware.compiled || report.middleware.advanced_compiled {
             "✓"
         } else {
             "○"
         },
         report.middleware.compiled,
+        report.middleware.advanced_compiled,
         report.middleware.mode
     );
     println!(
-        "  {} frontends  : tui={}  acp={}",
-        if report.frontends.tui_compiled || report.frontends.acp_compiled {
+        "  {} extensions : worktree={}  secrets={}  stats={}  session_ops={}  async_jobs={}",
+        if report.extensions.worktree_compiled
+            || report.extensions.secrets_compiled
+            || report.extensions.stats_compiled
+            || report.extensions.session_ops_compiled
+            || report.extensions.async_jobs_compiled
+        {
+            "✓"
+        } else {
+            "○"
+        },
+        report.extensions.worktree_compiled,
+        report.extensions.secrets_compiled,
+        report.extensions.stats_compiled,
+        report.extensions.session_ops_compiled,
+        report.extensions.async_jobs_compiled
+    );
+    println!(
+        "  {} frontends  : tui={}  acp={}  rpc={}",
+        if report.frontends.tui_compiled
+            || report.frontends.acp_compiled
+            || report.frontends.rpc_compiled
+        {
             "✓"
         } else {
             "○"
@@ -684,6 +729,11 @@ pub fn run_doctor(
             "not compiled"
         },
         if report.frontends.acp_compiled {
+            "compiled"
+        } else {
+            "not compiled"
+        },
+        if report.frontends.rpc_compiled {
             "compiled"
         } else {
             "not compiled"

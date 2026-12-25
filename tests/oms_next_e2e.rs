@@ -57,8 +57,8 @@ fn module_catalog_covers_all_opt_in_repos_and_resolves_aliases() {
     let entries = all_module_entries();
     assert_eq!(
         entries.len(),
-        30,
-        "expected 10 providers + 13 tools + 7 other modules"
+        43,
+        "expected 10 providers + 20 tools + 13 other modules"
     );
 
     assert_eq!(
@@ -110,7 +110,26 @@ fn module_catalog_covers_all_opt_in_repos_and_resolves_aliases() {
         vec!["context-discovery"]
     );
     assert_eq!(resolve_module_features("all-providers").unwrap().len(), 10);
-    assert_eq!(resolve_module_features("all-tools").unwrap().len(), 13);
+    assert_eq!(resolve_module_features("all-tools").unwrap().len(), 20);
+    assert_eq!(resolve_module_features("wt").unwrap(), vec!["worktree"]);
+    assert_eq!(resolve_module_features("commit").unwrap(), vec!["tool-git"]);
+    assert_eq!(resolve_module_features("github").unwrap(), vec!["tool-forge"]);
+    assert_eq!(resolve_module_features("ast-grep").unwrap(), vec!["tool-ast"]);
+    assert_eq!(resolve_module_features("docs").unwrap(), vec!["tool-docs"]);
+    assert_eq!(resolve_module_features("eval").unwrap(), vec!["tool-eval"]);
+    assert_eq!(resolve_module_features("ask").unwrap(), vec!["tool-interact"]);
+    assert_eq!(resolve_module_features("jobs").unwrap(), vec!["async-jobs"]);
+    assert_eq!(resolve_module_features("rpc").unwrap(), vec!["frontend-rpc"]);
+    assert_eq!(resolve_module_features("secrets").unwrap(), vec!["secrets"]);
+    assert_eq!(resolve_module_features("toks").unwrap(), vec!["stats"]);
+    assert_eq!(
+        resolve_module_features("advisor").unwrap(),
+        vec!["middleware-advanced"]
+    );
+    assert_eq!(
+        resolve_module_features("export-html").unwrap(),
+        vec!["session-ops"]
+    );
     assert!(resolve_module_features("nonexistent-widget").is_err());
 
     let normalized = normalize_feature_list(&[
@@ -357,7 +376,7 @@ fn cli_doctor_init_module_toggle_providers_tools_and_memory_json_roundtrip() {
             >= 5
     );
     assert_eq!(doc_json["providers"].as_array().unwrap().len(), 10);
-    assert_eq!(doc_json["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(doc_json["tools"].as_array().unwrap().len(), 20);
     assert_eq!(
         doc_json["modules"]["compiled_features"]
             .as_array()

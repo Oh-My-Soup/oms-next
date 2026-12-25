@@ -46,6 +46,13 @@ ALL_TOOL_FEATURES=(
   tool-browser
   tool-desktop
   tool-web
+  tool-git
+  tool-forge
+  tool-ast
+  tool-docs
+  tool-eval
+  tool-interact
+  async-jobs
   mesh
 )
 
@@ -53,12 +60,18 @@ ALL_FEATURES=(
   "${ALL_PROVIDER_FEATURES[@]}"
   "${ALL_TOOL_FEATURES[@]}"
   auth
+  secrets
   context-discovery
   memory-mnemopi
   observer-observational
+  stats
   middleware-core
+  middleware-advanced
+  worktree
+  session-ops
   frontend-tui
   frontend-acp
+  frontend-rpc
 )
 
 usage() {
@@ -77,7 +90,7 @@ Options:
                                   anthropic  (tui, provider-anthropic, tool-files, tool-shell)
                                   google     (tui, provider-google, tool-files)
                                   local      (tui, provider-ollama, tool-files, tool-board, memory-mnemopi)
-                                  full       (all 30 optional modules)
+                                  full       (all 43 optional modules)
   --release                     Build optimized release binary (default: fast debug build)
   --prefix <dir>                Install prefix (default: $HOME/.local)
   --non-interactive, -y, --yes  Skip interactive prompts
@@ -125,15 +138,28 @@ resolve_module_token() {
     browser|tool-browser|oms-tool-browser|oms/tool-browser) printf '%s\n' "tool-browser" ;;
     desktop|tool-desktop|oms-tool-desktop|oms/tool-desktop) printf '%s\n' "tool-desktop" ;;
     web|web-search|fetch|tool-web|oms-tool-web|oms/tool-web) printf '%s\n' "tool-web" ;;
+    git|commit|tool-git|oms-tool-git|oms/tool-git) printf '%s\n' "tool-git" ;;
+    forge|github|gitlab|tool-forge|oms-tool-forge|oms/tool-forge) printf '%s\n' "tool-forge" ;;
+    ast|ast-grep|ast-edit|tool-ast|oms-tool-ast|oms/tool-ast) printf '%s\n' "tool-ast" ;;
+    docs|markit|tool-docs|oms-tool-docs|oms/tool-docs) printf '%s\n' "tool-docs" ;;
+    eval|tool-eval|oms-tool-eval|oms/tool-eval) printf '%s\n' "tool-eval" ;;
+    interact|ask|todo|notes|tool-interact|oms-tool-interact|oms/tool-interact) printf '%s\n' "tool-interact" ;;
+    async-jobs|jobs|wait|scheduler|schedule|heartbeat|oms-async-jobs|oms/async-jobs) printf '%s\n' "async-jobs" ;;
     mesh|swarm|oms-mesh) printf '%s\n' "mesh" ;;
 
+    worktree|wt|oms-worktree) printf '%s\n' "worktree" ;;
     auth|oms-auth) printf '%s\n' "auth" ;;
+    secrets|oms-secrets) printf '%s\n' "secrets" ;;
     context|context-discovery|oms-context-discovery) printf '%s\n' "context-discovery" ;;
     mnemopi|memory-mnemopi|oms-memory-mnemopi) printf '%s\n' "memory-mnemopi" ;;
     observational|observer-observational|oms-observer-observational) printf '%s\n' "observer-observational" ;;
+    stats|toks|trace|oms-stats) printf '%s\n' "stats" ;;
     middleware|middleware-core|oms-middleware-core) printf '%s\n' "middleware-core" ;;
+    middleware-advanced|advisor|autolearn|auto-thinking|vibe|oms-middleware-advanced) printf '%s\n' "middleware-advanced" ;;
+    session-ops|importers|export-html|anonymize|archive|service-host|updater|skills|oms-session-ops) printf '%s\n' "session-ops" ;;
     tui|frontend-tui|oms-frontend-tui) printf '%s\n' "frontend-tui" ;;
     acp|frontend-acp|oms-frontend-acp) printf '%s\n' "frontend-acp" ;;
+    rpc|frontend-rpc|oms-frontend-rpc) printf '%s\n' "frontend-rpc" ;;
     *)
       printf 'error: unknown module `%s`\n' "$1" >&2
       printf 'Run `./install.sh --help` or `oms-next module list` for valid module names.\n' >&2
@@ -311,24 +337,40 @@ BANNER
   fi
 
   printf '\n4) Middleware:\n' >&2
-  if prompt_yn '   Enable `middleware-core` (plan/explore mode gates)?' 'n'; then
+  if prompt_yn '   Enable `middleware-core` (plan/explore/goal/prewalk mode gates, Shake, TTSR, loop)?' 'n'; then
     picked+=("middleware-core")
+  fi
+  if prompt_yn '   Enable `middleware-advanced` (auto-thinking, advisor, autolearn, vibe)?' 'n'; then
+    picked+=("middleware-advanced")
   fi
 
   printf '\n5) Static Tools (comma-separated, `none`, or `all-tools`):\n' >&2
-  printf '   files, edit, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, desktop, web, mesh\n' >&2
+  printf '   files, edit, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, desktop, web,\n' >&2
+  printf '   git, forge, ast, docs, eval, interact, async-jobs, mesh\n' >&2
   printf '   (Tip: all but mcp and mesh can also be installed dynamically from signed stores without compiling them in.)\n' >&2
   tool_choice="$(prompt_line '   Select static tools' 'none')"
   if [ "$tool_choice" != "none" ]; then
     picked+=("$tool_choice")
   fi
 
-  printf '\n6) Auth & Context Discovery:\n' >&2
+  printf '\n6) Auth, Secrets, Context & Operations:\n' >&2
   if prompt_yn '   Enable encrypted `oms-auth` credential store (`auth`)?' 'n'; then
     picked+=("auth")
   fi
+  if prompt_yn '   Enable reversible `oms-secrets` obfuscator & user vault (`secrets`)?' 'n'; then
+    picked+=("secrets")
+  fi
   if prompt_yn '   Enable VCS-bounded `oms-context-discovery` (`AGENTS.md`, skills, rules)?' 'n'; then
     picked+=("context-discovery")
+  fi
+  if prompt_yn '   Enable `oms-worktree` managed Git/CoW worktrees (`worktree`)?' 'n'; then
+    picked+=("worktree")
+  fi
+  if prompt_yn '   Enable `oms-stats` usage rollups, offline tokenizer & trace (`stats`)?' 'n'; then
+    picked+=("stats")
+  fi
+  if prompt_yn '   Enable `oms-session-ops` import/export-html/anonymize/archive/updater/skills (`session-ops`)?' 'n'; then
+    picked+=("session-ops")
   fi
 
   printf '\n7) Frontends:\n' >&2
@@ -337,6 +379,9 @@ BANNER
   fi
   if prompt_yn '   Enable ACP JSON-RPC 2.0 IDE server (`frontend-acp`)?' 'n'; then
     picked+=("frontend-acp")
+  fi
+  if prompt_yn '   Enable headless JSON-line embedding RPC server (`frontend-rpc`)?' 'n'; then
+    picked+=("frontend-rpc")
   fi
 
   if [ "$RELEASE" -eq 0 ]; then
@@ -538,7 +583,7 @@ cat <<EOF
 Next steps:
   oms-next              # Launch the 1:1 interactive TUI (or CLI summary if headless)
   oms-next doctor       # Inspect Verus kernels, confinement, providers, tools & modules
-  oms-next module list  # View all 30 opt-in modules and add/remove anytime
+  oms-next module list  # View all 43 opt-in modules and add/remove anytime
   oms-next init         # Re-run the interactive module & provider picker
 EOF
 

@@ -22,11 +22,12 @@ Requires Rust 1.100.1. On Windows you also need the C++ build tools of Visual St
 
 ```bash
 for repo in oms-next oms-contracts oms-engine oms-platform \
-  oms-auth oms-context-discovery \
+  oms-auth oms-context-discovery oms-secrets oms-worktree oms-stats oms-session-ops \
   oms-provider-{openai,anthropic,google,bedrock,ollama,azure,vertex,openrouter,xai,copilot} \
-  oms-tool-{files,edit,shell,board,mcp-bridge,lsp,dap,re-disasm,ssh,browser,desktop,web} oms-mesh \
-  oms-memory-mnemopi oms-observer-observational oms-middleware-core \
-  oms-frontend-{tui,acp}; do
+  oms-tool-{files,edit,shell,board,mcp-bridge,lsp,dap,re-disasm,ssh,browser,desktop,web,git,forge,ast,docs,eval,interact} \
+  oms-async-jobs oms-mesh \
+  oms-memory-mnemopi oms-observer-observational oms-middleware-{core,advanced} \
+  oms-frontend-{tui,acp,rpc}; do
   git clone "https://github.com/Oh-My-Soup/$repo"
 done
 cd oms-next
@@ -105,17 +106,30 @@ Use the alias with `oms-next module enable` or the `--modules` option of the ins
 | `dap` | [oms-tool-dap](https://github.com/Oh-My-Soup/oms-tool-dap) | Debugging through the [debug adapters](docs/cli.md#language-servers-and-debug-adapters) in your config |
 | `re-disasm` | [oms-tool-re-disasm](https://github.com/Oh-My-Soup/oms-tool-re-disasm) | Binary analysis and disassembly |
 | `ssh` | [oms-tool-ssh](https://github.com/Oh-My-Soup/oms-tool-ssh) | Remote commands over SSH, on hosts in your `known_hosts` |
-| `browser` | [oms-tool-browser](https://github.com/Oh-My-Soup/oms-tool-browser) | Browser automation, needs `OMS_BROWSER_CDP_URL` |
-| `desktop` | [oms-tool-desktop](https://github.com/Oh-My-Soup/oms-tool-desktop) | Desktop control against an in-memory simulator |
+| `browser` | [oms-tool-browser](https://github.com/Oh-My-Soup/oms-tool-browser) | Browser automation & gated JavaScript evaluation (auto-launch or `OMS_BROWSER_CDP_URL`) |
+| `desktop` | [oms-tool-desktop](https://github.com/Oh-My-Soup/oms-tool-desktop) | Desktop observation & gated computer use |
 | `web` | [oms-tool-web](https://github.com/Oh-My-Soup/oms-tool-web) | SSRF-safe URL fetch and brokered multi-provider web search |
+| `git` | [oms-tool-git](https://github.com/Oh-My-Soup/oms-tool-git) | Workspace-confined Git/Jujutsu VCS tool, selective hunk staging & conventional commits |
+| `forge` | [oms-tool-forge](https://github.com/Oh-My-Soup/oms-tool-forge) | Brokered GitHub & GitLab forge tools (`github`, `gitlab`) |
+| `ast` | [oms-tool-ast](https://github.com/Oh-My-Soup/oms-tool-ast) | Structural AST code search (`ast_grep`) and multi-file rewrite (`ast_edit`) |
+| `docs` | [oms-tool-docs](https://github.com/Oh-My-Soup/oms-tool-docs) | Bounded readers for archives, PDF/Office docs, SQLite, JSON/YAML/TOML & media metadata |
+| `eval` | [oms-tool-eval](https://github.com/Oh-My-Soup/oms-tool-eval) | Confined stateful Python/JavaScript eval kernels and pure-Rust sandboxed expression evaluator |
+| `interact` | [oms-tool-interact](https://github.com/Oh-My-Soup/oms-tool-interact) | Interactive `ask` forms (isolated from approvals), session `todo` checklists & `notes` |
+| `async-jobs` | [oms-async-jobs](https://github.com/Oh-My-Soup/oms-async-jobs) | Cross-turn async job manager, unified `wait` tool, job widgets & crash-safe schedules/heartbeats |
 | `mesh` | [oms-mesh](https://github.com/Oh-My-Soup/oms-mesh) | [Subagents](docs/cli.md#subagents) that work beside the agent and talk to each other, also on [other machines](docs/cli.md#other-machines) |
+| `worktree` | [oms-worktree](https://github.com/Oh-My-Soup/oms-worktree) | Managed Git worktrees & CoW/reflink workspace isolation (`oms-next worktree`/`wt`) |
 | `auth` | [oms-auth](https://github.com/Oh-My-Soup/oms-auth) | Encrypted credential store (`agent.db`) and multi-account OAuth/API-key pool |
+| `secrets` | [oms-secrets](https://github.com/Oh-My-Soup/oms-secrets) | Reversible HMAC secret obfuscation, credential scanners & `@s:<name>` user vault |
 | `context` | [oms-context-discovery](https://github.com/Oh-My-Soup/oms-context-discovery) | VCS-bounded `AGENTS.md`, skills, rules, and cache-split system prompts |
 | `mnemopi` | [oms-memory-mnemopi](https://github.com/Oh-My-Soup/oms-memory-mnemopi) | Local memory with ranked recall |
 | `observational` | [oms-observer-observational](https://github.com/Oh-My-Soup/oms-observer-observational) | Session events over WebSocket, set `OMS_OBSERVER_WS_URL` to a `ws://` address |
-| `middleware` | [oms-middleware-core](https://github.com/Oh-My-Soup/oms-middleware-core) | Tool gating in plan and explore modes |
+| `stats` | [oms-stats](https://github.com/Oh-My-Soup/oms-stats) | Cross-session SQLite usage rollups, USD/AIU tracking, offline tokenizer (`toks`) & `/trace` |
+| `middleware` | [oms-middleware-core](https://github.com/Oh-My-Soup/oms-middleware-core) | Plan/explore/goal/prewalk mode gates, Shake compaction, TTSR rules, loop mode, LSP writethrough & board write-guard |
+| `middleware-advanced` | [oms-middleware-advanced](https://github.com/Oh-My-Soup/oms-middleware-advanced) | Auto-thinking difficulty classifier, advisor reviewer, autolearn skills & vibe director mode |
+| `session-ops` | [oms-session-ops](https://github.com/Oh-My-Soup/oms-session-ops) | Session importers, HTML export, anonymizer, FTS5 archive, service host, self-updater & skills registry |
 | `tui` | [oms-frontend-tui](https://github.com/Oh-My-Soup/oms-frontend-tui) | Terminal UI, enabled by default |
 | `acp` | [oms-frontend-acp](https://github.com/Oh-My-Soup/oms-frontend-acp) | Agent Client Protocol server for editors |
+| `rpc` | [oms-frontend-rpc](https://github.com/Oh-My-Soup/oms-frontend-rpc) | Headless JSON-line embedding RPC server (`--mode rpc`) |
 
 ### Sandboxing and credentials
 

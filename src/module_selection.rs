@@ -93,7 +93,7 @@ fn any_tool_module<'a>(features: impl IntoIterator<Item = &'a str>) -> bool {
         .any(|feature| tool_features.contains(feature))
 }
 
-/// Display all 30 opt-in modules with compiled vs configured status (`oms-next module list`).
+/// Display all 43 opt-in modules with compiled vs configured status (`oms-next module list`).
 pub fn run_module_list(cfg: &OmsNextConfig, json_out: bool) -> OmsResult<()> {
     let configured_vec = normalize_feature_list(&cfg.enabled_modules);
     let configured_set: BTreeSet<&str> = configured_vec.iter().map(String::as_str).collect();
@@ -143,11 +143,12 @@ pub fn run_module_list(cfg: &OmsNextConfig, json_out: bool) -> OmsResult<()> {
             ModuleSlot::Tool,
             "Tools (Slot 3 — static or signed-store confined)",
         ),
-        (ModuleSlot::Auth, "Auth & Credentials (R19)"),
+        (ModuleSlot::Auth, "Auth & Secrets (R19)"),
         (ModuleSlot::Context, "Context & Prompt Discovery"),
         (ModuleSlot::Memory, "Memory (Slot 2)"),
-        (ModuleSlot::Observer, "Observer (Slot 2)"),
+        (ModuleSlot::Observer, "Observer & Telemetry Stats (Slot 2)"),
         (ModuleSlot::Middleware, "Middleware (Slot 4)"),
+        (ModuleSlot::Operations, "Worktrees & Session Operations"),
         (ModuleSlot::Frontend, "Frontends (Slot 6)"),
     ];
 
