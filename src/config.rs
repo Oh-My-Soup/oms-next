@@ -15,7 +15,7 @@
 
 use std::{
     collections::VecDeque,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
     io::ErrorKind,
     path::{self, Component, Path, PathBuf, Prefix},
@@ -613,6 +613,84 @@ fn initial_components(path: &Path) -> Option<VecDeque<OwnedComponent>> {
     Some(pending)
 }
 
+/// Walks the queued components of one path, see [`resolve_path`].
+struct PathWalk<'a> {
+    workspace_root: Option<&'a Path>,
+    pending: VecDeque<OwnedComponent>,
+    resolved: PathBuf,
+    symlink_hops: usize,
+    steps_through_workspace: bool,
+}
+
+impl PathWalk<'_> {
+    fn enter_root(&mut self) {
+        self.resolved.push(Component::RootDir.as_os_str());
+        if let Ok(canonical) = canonicalize(&self.resolved) {
+            self.resolved = canonical;
+        }
+    }
+
+    /// Step into the entry `name`, or queue the target of the symlink that has this name.
+    fn enter(&mut self, name: &OsStr) -> Option<()> {
+        let is_below_workspace = self.workspace_root.is_some_and(|root| {
+            !self.resolved.as_os_str().is_empty() && self.resolved.starts_with(root)
+        });
+        if is_below_workspace {
+            self.steps_through_workspace = true;
+        }
+
+        let candidate = self.resolved.join(name);
+        match fs::read_link(&candidate) {
+            Ok(target) => self.follow_symlink(&target),
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => None,
+            Err(_) => {
+                self.resolved = resolve_entry(candidate, !self.pending.is_empty())?;
+                Some(())
+            }
+        }
+    }
+
+    fn follow_symlink(&mut self, raw_target: &Path) -> Option<()> {
+        if self.symlink_hops >= MAX_SYMLINK_DEPTH || raw_target.as_os_str().is_empty() {
+            return None;
+        }
+        self.symlink_hops = self.symlink_hops.checked_add(1)?;
+
+        let target = shell_path(raw_target);
+        match target.components().next() {
+            Some(Component::Prefix(_)) if !target.has_root() => return None,
+            Some(Component::Prefix(_)) => self.resolved.clear(),
+            Some(Component::RootDir) => self.resolved = path_prefix(&self.resolved),
+            _ => {}
+        }
+        push_front_components(&mut self.pending, &target);
+        Some(())
+    }
+}
+
+/// The Windows prefix of `path`, such as `C:`, or an empty path if it has none.
+fn path_prefix(path: &Path) -> PathBuf {
+    match path.components().next() {
+        Some(Component::Prefix(prefix)) => PathBuf::from(prefix.as_os_str()),
+        _ => PathBuf::new(),
+    }
+}
+
+/// Canonicalize `candidate`, which is no readable symlink, or keep it if it does not exist.
+///
+/// Returns `None` if it cannot be inspected, or if components follow a non-directory.
+fn resolve_entry(candidate: PathBuf, has_more_components: bool) -> Option<PathBuf> {
+    let metadata = match fs::symlink_metadata(&candidate) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Some(candidate),
+        Err(_) => return None,
+    };
+    if metadata.file_type().is_symlink() || (!metadata.is_dir() && has_more_components) {
+        return None;
+    }
+    canonicalize(&candidate).ok()
+}
+
 /// Resolve `path` one component at a time, following every symlink itself up to
 /// [`MAX_SYMLINK_DEPTH`] and checking every traversed directory against `workspace_root`.
 ///
@@ -626,88 +704,29 @@ fn initial_components(path: &Path) -> Option<VecDeque<OwnedComponent>> {
 /// [`MAX_SYMLINK_DEPTH`] (such as a symlink cycle or an excessively deep chain), so callers fail
 /// closed (RFC-0002 CS-34).
 fn resolve_path(path: &Path, workspace_root: Option<&Path>) -> Option<ResolvedPath> {
-    let mut pending = initial_components(path)?;
+    let mut walk = PathWalk {
+        workspace_root,
+        pending: initial_components(path)?,
+        resolved: PathBuf::new(),
+        symlink_hops: 0,
+        steps_through_workspace: false,
+    };
 
-    let mut resolved = PathBuf::new();
-    let mut symlink_hops: usize = 0;
-    let mut steps_through_workspace = false;
-
-    while let Some(component) = pending.pop_front() {
+    while let Some(component) = walk.pending.pop_front() {
         match component {
-            OwnedComponent::Prefix(prefix) => {
-                resolved = PathBuf::from(prefix);
-            }
-            OwnedComponent::RootDir => {
-                resolved.push(Component::RootDir.as_os_str());
-                if let Ok(canon) = canonicalize(&resolved) {
-                    resolved = canon;
-                }
-            }
+            OwnedComponent::Prefix(prefix) => walk.resolved = PathBuf::from(prefix),
+            OwnedComponent::RootDir => walk.enter_root(),
             OwnedComponent::CurDir => {}
             OwnedComponent::ParentDir => {
-                resolved.pop();
+                walk.resolved.pop();
             }
-            OwnedComponent::Normal(name) => {
-                if workspace_root.is_some_and(|root| {
-                    !resolved.as_os_str().is_empty() && resolved.starts_with(root)
-                }) {
-                    steps_through_workspace = true;
-                }
-                let candidate = resolved.join(&name);
-                match fs::read_link(&candidate) {
-                    Ok(raw_target) => {
-                        if symlink_hops >= MAX_SYMLINK_DEPTH || raw_target.as_os_str().is_empty() {
-                            return None;
-                        }
-                        symlink_hops = symlink_hops.checked_add(1)?;
-                        let target = shell_path(&raw_target);
-                        let mut target_components = target.components();
-                        match target_components.next() {
-                            Some(Component::Prefix(_)) => {
-                                if !target.has_root() {
-                                    return None;
-                                }
-                                resolved.clear();
-                            }
-                            Some(Component::RootDir) => {
-                                if let Some(Component::Prefix(prefix)) =
-                                    resolved.components().next()
-                                {
-                                    resolved = PathBuf::from(prefix.as_os_str());
-                                } else {
-                                    resolved.clear();
-                                }
-                            }
-                            _ => {}
-                        }
-                        push_front_components(&mut pending, &target);
-                    }
-                    Err(read_error) if read_error.kind() == ErrorKind::PermissionDenied => {
-                        return None;
-                    }
-                    Err(_) => match fs::symlink_metadata(&candidate) {
-                        Ok(meta) => {
-                            if meta.file_type().is_symlink() {
-                                return None;
-                            }
-                            if !meta.is_dir() && !pending.is_empty() {
-                                return None;
-                            }
-                            resolved = canonicalize(&candidate).ok()?;
-                        }
-                        Err(meta_error) if meta_error.kind() == ErrorKind::NotFound => {
-                            resolved = candidate;
-                        }
-                        Err(_) => return None,
-                    },
-                }
-            }
+            OwnedComponent::Normal(name) => walk.enter(&name)?,
         }
     }
 
     Some(ResolvedPath {
-        path: resolved,
-        steps_through_workspace,
+        path: walk.resolved,
+        steps_through_workspace: walk.steps_through_workspace,
     })
 }
 
