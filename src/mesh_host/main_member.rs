@@ -13,7 +13,7 @@ use oms_security_runtime::StreamingLiteralRedactor;
 use super::{
     agent::Agent,
     swarm::Swarm,
-    turn::{outcome, run_turn},
+    turn::{TurnLimit, outcome, run_turn},
 };
 use crate::config::OmsResult;
 
@@ -62,7 +62,15 @@ impl MainMember {
         self.member.begin_turn().ok();
         self.take_events().await;
         let inbox = self.swarm.inbox();
-        let result = run_turn(&self.member, inbox, coordinator, prompt.to_owned(), cancel).await;
+        let result = run_turn(
+            &self.member,
+            inbox,
+            coordinator,
+            prompt.to_owned(),
+            cancel,
+            TurnLimit::Unlimited,
+        )
+        .await;
         let outcome = outcome(&result, redactor, inbox);
         self.member.finish_turn(outcome).await;
         result

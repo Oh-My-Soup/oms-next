@@ -53,6 +53,19 @@ pub(crate) enum StackRole<'a> {
     Subagent(&'a SubagentSession),
 }
 
+impl StackRole<'_> {
+    /// Whether sessions with this role may load modules from the local store.
+    ///
+    /// Remote-node guest subagents are confined to read-only built-in tools only.
+    pub(super) const fn allow_store_modules(self) -> bool {
+        match self {
+            Self::Main(..) => true,
+            #[cfg(feature = "mesh")]
+            Self::Subagent(session) => !session.is_guest,
+        }
+    }
+}
+
 #[cfg(feature = "tool-board")]
 impl StackRole<'_> {
     /// Who the agent is on the board, if its pack has one. It cannot choose that, so it has one

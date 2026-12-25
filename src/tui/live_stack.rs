@@ -215,9 +215,8 @@ pub(super) async fn launch_live_stack(
 
 /// Returns what the user should know about the closed session.
 pub(super) async fn teardown_live_stack(active: Option<LiveStackHandle>) -> Option<String> {
-    let mut live = active?;
-    let notices = live.stack.shutdown_gracefully().await.notices();
-    drop(live.stack);
+    let live = active?;
+    let notices = Box::pin(live.stack.close()).await.notices();
     // The user sees which subagents have ended with it.
     #[cfg(feature = "mesh")]
     if let Some(news) = live.news {

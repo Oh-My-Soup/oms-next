@@ -3,6 +3,8 @@
 #[cfg(any(feature = "frontend-tui", feature = "tool-dap", feature = "tool-lsp"))]
 mod program_lookup;
 
+#[cfg(feature = "tool-browser")]
+use std::collections::BTreeSet;
 #[cfg(any(feature = "tool-dap", feature = "tool-lsp", feature = "tool-ssh"))]
 use std::env;
 #[cfg(any(
@@ -13,7 +15,18 @@ use std::env;
 ))]
 use std::path::Path;
 
+#[cfg(feature = "tool-browser")]
+use async_trait::async_trait;
+#[cfg(feature = "tool-browser")]
+use oms_contracts::{
+    CapabilitySpec, ConflictFootprint, NetworkProtocol, RedirectPolicy, ToolDescriptor,
+    ToolInvocation, ToolOutput,
+};
+#[cfg(feature = "tool-browser")]
+use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "tool-browser")]
+use serde_json::Value;
 
 #[cfg(any(feature = "frontend-tui", feature = "tool-dap", feature = "tool-lsp"))]
 pub(crate) use self::program_lookup::find_configured_program;
@@ -251,9 +264,13 @@ pub(crate) fn ssh_config(
 
 /// Settings of the `browser` tool.
 ///
+/// Kept module-private (RFC-0002 CS-26) so callers must go through [`browser_tool`], which wraps
+/// the tool in [`GuardedBrowserTool`] and narrows global loopback/private flags back down to the
+/// explicitly listed `browser_origins`.
+///
 /// With `automatic_approval` nobody sees the origin of a call, so only the listed ones are left.
 #[cfg(feature = "tool-browser")]
-pub(crate) fn browser_config(
+fn browser_config(
     cfg: &OmsNextConfig,
     cdp_url: String,
     automatic_approval: bool,
@@ -269,7 +286,9 @@ pub(crate) fn browser_config(
         policy = policy.with_grant_rule(GrantRule::AllowedOrigins);
     }
     for origin in &cfg.browser_origins {
-        // An address on this machine or a private network is blocked until the user lists one.
+        // `BrowserSecurityPolicy` requires its global loopback/private flags to admit a local or
+        // LAN origin at all; `GuardedBrowserTool` below narrows those flags back down strictly to
+        // the explicitly listed origins so unlisted loopback/LAN addresses remain blocked.
         let allowed = policy
             .clone()
             .with_allowed_origin(origin)
@@ -295,6 +314,176 @@ pub(crate) fn browser_config(
         }
     }
     oms_tool_browser::BrowserToolConfig::new(cdp_url).with_policy(policy)
+}
+
+/// Construct the `browser` tool with per-origin SSRF guarding for loopback and private networks.
+#[cfg(feature = "tool-browser")]
+pub(crate) fn browser_tool(
+    cfg: &OmsNextConfig,
+    cdp_url: String,
+    automatic_approval: bool,
+    notices: &mut Vec<String>,
+) -> GuardedBrowserTool {
+    let config = browser_config(cfg, cdp_url, automatic_approval, notices);
+    GuardedBrowserTool::new(config)
+}
+
+/// Maximum nesting depth permitted when inspecting `CapabilitySpec::Delegate` trees.
+#[cfg(feature = "tool-browser")]
+const MAX_CAPABILITY_DELEGATION_DEPTH: usize = 64;
+
+/// Wraps [`oms_tool_browser::BrowserTool`] so listing one loopback or private-network origin in
+/// `browser_origins` admits ONLY that exact normalized origin instead of lifting the SSRF guard
+/// for every other loopback port or LAN address.
+#[cfg(feature = "tool-browser")]
+pub(crate) struct GuardedBrowserTool {
+    inner: oms_tool_browser::BrowserTool,
+    allowed_origins: BTreeSet<oms_tool_browser::NormalizedOrigin>,
+}
+
+#[cfg(feature = "tool-browser")]
+impl GuardedBrowserTool {
+    fn new(config: oms_tool_browser::BrowserToolConfig) -> Self {
+        let allowed_origins = config.policy.allowed_origins.clone();
+        Self {
+            inner: oms_tool_browser::BrowserTool::new(config),
+            allowed_origins,
+        }
+    }
+
+    fn check_url(&self, raw_url: &str) -> Result<(), SdkError> {
+        if matches!(
+            oms_tool_browser::validate_navigation_url(raw_url, false),
+            Ok(Some(_))
+        ) {
+            return Ok(());
+        }
+        let origin =
+            oms_tool_browser::validate_navigation_url_with_options(raw_url, false, true, true)
+                .map_err(SdkError::from)?
+                .ok_or_else(|| {
+                    SdkError::CapabilityDenied(format!("browser URL `{raw_url}` is not permitted"))
+                })?;
+        if self.allowed_origins.contains(&origin) {
+            return Ok(());
+        }
+        Err(SdkError::CapabilityDenied(format!(
+            "non-public origin `{}` is blocked unless explicitly listed in `browser_origins`",
+            origin.as_str()
+        )))
+    }
+
+    fn check_arguments_url(&self, arguments: &Value) -> Result<(), SdkError> {
+        let is_navigation = matches!(
+            arguments.get("action").and_then(Value::as_str),
+            Some("open" | "navigate")
+        );
+        if !is_navigation {
+            return Ok(());
+        }
+        if let Some(url) = arguments
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty() && *url != "about:blank")
+        {
+            self.check_url(url)?;
+        }
+        Ok(())
+    }
+
+    fn check_capabilities(&self, capabilities: &[CapabilitySpec]) -> Result<(), SdkError> {
+        self.check_capabilities_at_depth(capabilities, 0)
+    }
+
+    fn check_connection(
+        &self,
+        origin: &str,
+        protocol: NetworkProtocol,
+        redirect_policy: &RedirectPolicy,
+    ) -> Result<(), SdkError> {
+        match protocol {
+            NetworkProtocol::Http | NetworkProtocol::Https => {}
+            NetworkProtocol::Tcp | NetworkProtocol::Wss => return Ok(()),
+        }
+        self.check_url(origin)?;
+
+        match redirect_policy {
+            RedirectPolicy::DenyAll | RedirectPolicy::SameOriginOnly => Ok(()),
+            RedirectPolicy::AllowListedOrigins { origins } => {
+                origins.iter().try_for_each(|origin| self.check_url(origin))
+            }
+        }
+    }
+
+    fn check_capabilities_at_depth(
+        &self,
+        capabilities: &[CapabilitySpec],
+        depth: usize,
+    ) -> Result<(), SdkError> {
+        for capability in capabilities {
+            match capability {
+                CapabilitySpec::NetworkConnect {
+                    origin,
+                    protocol,
+                    redirect_policy,
+                } => self.check_connection(origin, *protocol, redirect_policy)?,
+                CapabilitySpec::Delegate {
+                    delegatable,
+                    max_depth: _,
+                } => {
+                    let next_depth = depth.checked_add(1).ok_or_else(|| {
+                        SdkError::CapabilityDenied(
+                            "delegated capability nesting depth exceeded".to_owned(),
+                        )
+                    })?;
+                    if next_depth > MAX_CAPABILITY_DELEGATION_DEPTH {
+                        return Err(SdkError::CapabilityDenied(format!(
+                            "delegated capability nesting exceeds maximum depth {MAX_CAPABILITY_DELEGATION_DEPTH}"
+                        )));
+                    }
+                    self.check_capabilities_at_depth(delegatable, next_depth)?;
+                }
+                CapabilitySpec::FsRead { .. }
+                | CapabilitySpec::FsWrite { .. }
+                | CapabilitySpec::ProcessSpawn { .. }
+                | CapabilitySpec::SecretUse { .. }
+                | CapabilitySpec::SessionRead { .. }
+                | CapabilitySpec::SessionAppend { .. }
+                | CapabilitySpec::ArtifactRead { .. } => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "tool-browser")]
+#[async_trait]
+impl Tool for GuardedBrowserTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        self.inner.descriptor()
+    }
+
+    fn invocation_capabilities(&self, arguments: &Value) -> Result<Vec<CapabilitySpec>, SdkError> {
+        let capabilities = self.inner.invocation_capabilities(arguments)?;
+        self.check_arguments_url(arguments)?;
+        self.check_capabilities(&capabilities)?;
+        Ok(capabilities)
+    }
+
+    fn invocation_footprint(&self, arguments: &Value) -> Option<ConflictFootprint> {
+        self.inner.invocation_footprint(arguments)
+    }
+
+    async fn execute(
+        &self,
+        invocation: ToolInvocation,
+        ctx: ToolExecutionContext,
+    ) -> Result<ToolOutput, SdkError> {
+        self.check_arguments_url(&invocation.arguments_json)?;
+        self.check_capabilities(&invocation.granted_capabilities)?;
+        self.inner.execute(invocation, ctx).await
+    }
 }
 
 #[cfg(test)]
@@ -397,15 +586,14 @@ mod tests {
                 ..OmsNextConfig::default()
             };
             let mut notices = Vec::new();
-            let config = super::browser_config(
+            let tool = super::browser_tool(
                 &cfg,
                 "ws://127.0.0.1:9222/devtools/browser".to_owned(),
                 automatic_approval,
                 &mut notices,
             );
             assert_eq!(notices, Vec::<String>::new());
-            oms_tool_browser::BrowserTool::new(config)
-                .invocation_capabilities(&serde_json::json!({ "action": "open", "url": url }))
+            tool.invocation_capabilities(&serde_json::json!({ "action": "open", "url": url }))
                 .is_ok()
         };
         let local = "http://127.0.0.1:3000";
@@ -416,5 +604,269 @@ mod tests {
         assert!(open(&[local], true, local));
         assert!(!open(&[local], true, "http://127.0.0.1:4000"));
         assert!(!open(&[local], false, "http://169.254.169.254/"));
+    }
+
+    #[cfg(feature = "tool-browser")]
+    #[test]
+    fn listing_a_loopback_or_private_origin_does_not_open_other_local_or_lan_origins() {
+        let build_tool = |origins: &[&str], automatic_approval: bool, public_subresources: bool| {
+            let cfg = OmsNextConfig {
+                browser_origins: origins.iter().map(|&origin| origin.to_owned()).collect(),
+                browser_public_subresources: public_subresources,
+                ..OmsNextConfig::default()
+            };
+            let mut notices = Vec::new();
+            let config = super::browser_config(
+                &cfg,
+                "ws://127.0.0.1:9222/devtools/browser".to_owned(),
+                automatic_approval,
+                &mut notices,
+            );
+            assert_eq!(notices, Vec::<String>::new());
+            let policy = config.policy.clone();
+            (policy, super::GuardedBrowserTool::new(config))
+        };
+
+        let local = "http://127.0.0.1:3000";
+        let (local_policy, local_tool) = build_tool(&[local], false, true);
+        let can = |tool: &dyn oms_sdk::Tool, action: &str, url: &str| {
+            tool.invocation_capabilities(&serde_json::json!({ "action": action, "url": url }))
+                .is_ok()
+        };
+        assert!(can(&local_tool, "open", "http://127.0.0.1:3000/app"));
+        assert!(can(&local_tool, "open", "https://docs.example.com/a"));
+        assert!(!can(&local_tool, "open", "http://127.0.0.1:4000"));
+        assert!(!can(&local_tool, "open", "http://127.0.0.1:9222/json/list"));
+        assert!(!can(&local_tool, "navigate", "http://localhost:11434/"));
+        assert!(!can(&local_tool, "open", "http://[::1]:3000/"));
+
+        let doc = oms_tool_browser::NormalizedOrigin::parse("https://docs.example.com").unwrap();
+        assert!(
+            local_policy
+                .authorize_subresource("https://cdn.example.com/app.js", Some(&doc), &[])
+                .is_ok()
+        );
+        assert!(
+            local_policy
+                .authorize_subresource("http://127.0.0.1:3000/api", Some(&doc), &[])
+                .is_ok()
+        );
+        assert!(
+            local_policy
+                .authorize_subresource("http://127.0.0.1:9222/json/list", Some(&doc), &[])
+                .is_err()
+        );
+
+        let lan = "http://10.0.0.5:8080";
+        let (_, lan_tool) = build_tool(&[lan], false, true);
+        assert!(can(&lan_tool, "open", "http://10.0.0.5:8080/dashboard"));
+        assert!(can(&lan_tool, "open", "https://docs.example.com/a"));
+        assert!(!can(&lan_tool, "open", "http://10.0.0.1/admin"));
+        assert!(!can(&lan_tool, "open", "http://192.168.1.1/"));
+        assert!(!can(&lan_tool, "navigate", "http://secret.internal/"));
+        assert!(!can(&lan_tool, "open", "http://[fd00::1]/"));
+        assert!(!can(&lan_tool, "open", "http://127.0.0.1:9222/"));
+    }
+
+    #[cfg(feature = "tool-browser")]
+    #[tokio::test]
+    async fn guarded_browser_execute_rejects_unlisted_loopback_urls_and_grants() {
+        use std::sync::Arc;
+
+        use oms_contracts::{
+            BranchId, CapabilitySpec, LogicalCallId, NetworkProtocol, RedirectPolicy, SessionId,
+            ToolInvocation, TurnId,
+        };
+        use oms_sdk::{
+            CancelSignal, DenyAllHostCapProxy, EarlierSettled, ProgressReporter, SdkError,
+            Tool as _,
+        };
+
+        let cfg = OmsNextConfig {
+            browser_origins: vec!["http://127.0.0.1:3000".to_owned()],
+            ..OmsNextConfig::default()
+        };
+        let mut notices = Vec::new();
+        let tool = super::browser_tool(
+            &cfg,
+            "ws://127.0.0.1:1/devtools/browser".to_owned(),
+            false,
+            &mut notices,
+        );
+        let ctx = |call_id| oms_sdk::ToolExecutionContext {
+            host_caps: Arc::new(DenyAllHostCapProxy::new("test")),
+            cancel: CancelSignal::never(),
+            progress: ProgressReporter::noop(call_id),
+            earlier_settled: EarlierSettled::hidden(),
+        };
+
+        let call_one = LogicalCallId::new(1);
+        let unlisted_open = ToolInvocation {
+            logical_call_id: call_one,
+            tool_id: "browser".to_owned(),
+            arguments_json: serde_json::json!({
+                "action": "open",
+                "url": "http://127.0.0.1:9222/json/list"
+            }),
+            binding: None,
+            granted_capabilities: vec![CapabilitySpec::NetworkConnect {
+                origin: "http://127.0.0.1:9222".to_owned(),
+                protocol: NetworkProtocol::Http,
+                redirect_policy: RedirectPolicy::SameOriginOnly,
+            }],
+            session_id: SessionId::new(1),
+            branch_id: BranchId::new(1),
+            turn_id: TurnId::new(1),
+        };
+        assert!(matches!(
+            tool.execute(unlisted_open, ctx(call_one)).await,
+            Err(SdkError::CapabilityDenied(_))
+        ));
+
+        let call_two = LogicalCallId::new(2);
+        let forged_redirect = ToolInvocation {
+            logical_call_id: call_two,
+            tool_id: "browser".to_owned(),
+            arguments_json: serde_json::json!({
+                "action": "open",
+                "url": "http://127.0.0.1:3000/app"
+            }),
+            binding: None,
+            granted_capabilities: vec![CapabilitySpec::NetworkConnect {
+                origin: "http://127.0.0.1:3000".to_owned(),
+                protocol: NetworkProtocol::Http,
+                redirect_policy: RedirectPolicy::AllowListedOrigins {
+                    origins: vec!["http://10.0.0.1".to_owned()],
+                },
+            }],
+            session_id: SessionId::new(1),
+            branch_id: BranchId::new(1),
+            turn_id: TurnId::new(1),
+        };
+        assert!(matches!(
+            tool.execute(forged_redirect, ctx(call_two)).await,
+            Err(SdkError::CapabilityDenied(_))
+        ));
+    }
+
+    #[cfg(feature = "tool-browser")]
+    #[tokio::test]
+    async fn guarded_browser_rejects_nested_delegated_unlisted_origins_and_excessive_depth() {
+        use std::sync::Arc;
+
+        use oms_contracts::{
+            BranchId, CapabilitySpec, LogicalCallId, NetworkProtocol, RedirectPolicy, SessionId,
+            ToolInvocation, TurnId,
+        };
+        use oms_sdk::{
+            CancelSignal, DenyAllHostCapProxy, EarlierSettled, ProgressReporter, SdkError,
+            Tool as _,
+        };
+
+        let cfg = OmsNextConfig {
+            browser_origins: vec!["http://127.0.0.1:3000".to_owned()],
+            ..OmsNextConfig::default()
+        };
+        let mut notices = Vec::new();
+        let tool = super::browser_tool(
+            &cfg,
+            "ws://127.0.0.1:1/devtools/browser".to_owned(),
+            false,
+            &mut notices,
+        );
+        let wrap_delegates = |leaf: CapabilitySpec, levels: usize| {
+            let mut wrapped = leaf;
+            for _ in 0..levels {
+                wrapped = CapabilitySpec::Delegate {
+                    delegatable: vec![wrapped],
+                    max_depth: 1,
+                };
+            }
+            wrapped
+        };
+
+        // Positive controls: listed loopback origin, public origin, and CDP TCP capabilities pass
+        // even across multiple Delegate nesting levels.
+        let allowed_nested = wrap_delegates(
+            CapabilitySpec::NetworkConnect {
+                origin: "http://127.0.0.1:3000".to_owned(),
+                protocol: NetworkProtocol::Http,
+                redirect_policy: RedirectPolicy::AllowListedOrigins {
+                    origins: vec!["https://docs.example.com".to_owned()],
+                },
+            },
+            3,
+        );
+        let cdp_tcp = CapabilitySpec::NetworkConnect {
+            origin: "http://127.0.0.1:9222".to_owned(),
+            protocol: NetworkProtocol::Tcp,
+            redirect_policy: RedirectPolicy::SameOriginOnly,
+        };
+        assert!(tool.check_capabilities(&[allowed_nested, cdp_tcp]).is_ok());
+
+        // Multi-level nested Delegate smuggling an unlisted loopback origin must be denied.
+        let nested_unlisted_origin = wrap_delegates(
+            CapabilitySpec::NetworkConnect {
+                origin: "http://127.0.0.1:9222".to_owned(),
+                protocol: NetworkProtocol::Http,
+                redirect_policy: RedirectPolicy::SameOriginOnly,
+            },
+            3,
+        );
+        assert!(matches!(
+            tool.check_capabilities(std::slice::from_ref(&nested_unlisted_origin)),
+            Err(SdkError::CapabilityDenied(_))
+        ));
+
+        // Multi-level nested Delegate smuggling an unlisted private redirect target must be denied
+        // through `Tool::execute` as well.
+        let nested_unlisted_redirect = wrap_delegates(
+            CapabilitySpec::NetworkConnect {
+                origin: "http://127.0.0.1:3000".to_owned(),
+                protocol: NetworkProtocol::Http,
+                redirect_policy: RedirectPolicy::AllowListedOrigins {
+                    origins: vec!["http://10.0.0.1".to_owned()],
+                },
+            },
+            3,
+        );
+        let call_id = LogicalCallId::new(3);
+        let invocation = ToolInvocation {
+            logical_call_id: call_id,
+            tool_id: "browser".to_owned(),
+            arguments_json: serde_json::json!({
+                "action": "open",
+                "url": "http://127.0.0.1:3000/app"
+            }),
+            binding: None,
+            granted_capabilities: vec![nested_unlisted_redirect],
+            session_id: SessionId::new(1),
+            branch_id: BranchId::new(1),
+            turn_id: TurnId::new(1),
+        };
+        let ctx = oms_sdk::ToolExecutionContext {
+            host_caps: Arc::new(DenyAllHostCapProxy::new("test")),
+            cancel: CancelSignal::never(),
+            progress: ProgressReporter::noop(call_id),
+            earlier_settled: EarlierSettled::hidden(),
+        };
+        assert!(matches!(
+            tool.execute(invocation, ctx).await,
+            Err(SdkError::CapabilityDenied(_))
+        ));
+
+        // Excessive Delegate nesting must fail closed even when wrapping a public origin.
+        let excessive_nesting = wrap_delegates(
+            CapabilitySpec::NetworkConnect {
+                origin: "https://docs.example.com".to_owned(),
+                protocol: NetworkProtocol::Https,
+                redirect_policy: RedirectPolicy::DenyAll,
+            },
+            super::MAX_CAPABILITY_DELEGATION_DEPTH + 1,
+        );
+        assert!(matches!(
+            tool.check_capabilities(&[excessive_nesting]),
+            Err(SdkError::CapabilityDenied(_))
+        ));
     }
 }

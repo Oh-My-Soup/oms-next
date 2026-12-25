@@ -1,6 +1,6 @@
 //! Binds built-in static tool capabilities that declare the published `workspace-root`
 //! placeholder handle to the host's registered workspace handle (`workspace`), matching what
-//! `oms-store` (`limit_tools`) does for store modules while leaving conflict footprints untouched
+//! `oms-runtime` (`limit_tools`) does for store modules while leaving conflict footprints untouched
 //! so built-in tools and store modules conflict on the same `workspace-root` resource name.
 
 use std::sync::Arc;

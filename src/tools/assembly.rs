@@ -3,7 +3,7 @@
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use oms_contracts::{AuthorizationDomain, ExecutionContextScope, PolicyEpoch};
-use oms_runtime::{ToolHost, ToolRegistry, WasmComponentConfig};
+use oms_runtime::{RuntimeError, ToolHost, ToolRegistry, WasmComponentConfig};
 use oms_sdk::Tool;
 use oms_security_runtime::ConfinedFsCapBroker;
 use oms_store::StoreManager;
@@ -211,6 +211,7 @@ pub(crate) async fn assemble_tools(
     auth_domain: &AuthorizationDomain,
     fs_broker: Arc<ConfinedFsCapBroker>,
     explicit_store_modules: &[String],
+    allow_store_modules: bool,
     #[cfg(feature = "mesh")] swarm_tools: &[Arc<dyn Tool>],
     cfg: &OmsNextConfig,
     automatic_approval: bool,
@@ -352,13 +353,12 @@ pub(crate) async fn assemble_tools(
                     .map(|value| value.trim().to_owned())
                     .filter(|value| !value.is_empty());
                 if let Some(url) = cdp_url {
-                    let browser_tool =
-                        oms_tool_browser::BrowserTool::new(tool_config::browser_config(
-                            cfg,
-                            url,
-                            automatic_approval,
-                            &mut skipped_notices,
-                        ));
+                    let browser_tool = tool_config::browser_tool(
+                        cfg,
+                        url,
+                        automatic_approval,
+                        &mut skipped_notices,
+                    );
                     register(&mut registry, adapt, "browser", Arc::new(browser_tool))?;
                 } else {
                     skipped_notices.push(
@@ -397,70 +397,20 @@ pub(crate) async fn assemble_tools(
         }
     }
 
-    // Load explicit dynamic confined store modules (supports both ConfinedNative RPC and
-    // ConfinedComponent Wasm modules; works even with ZERO static tools compiled).
-    let mut loaded_store_ids = BTreeSet::new();
-    for module_id in explicit_store_modules {
-        let trimmed = module_id.trim();
-        if trimmed.is_empty() || !loaded_store_ids.insert(trimmed.to_owned()) {
-            continue;
-        }
-        if let Err(err) = host
-            .load_active_from_store_any(
-                store_mgr,
-                trimmed,
-                context_scope,
-                policy_epoch,
-                auth_domain,
-                Arc::clone(&fs_broker),
-                WasmComponentConfig::default(),
-                &mut registry,
-            )
-            .await
-        {
-            let shutdown_err = host.shutdown_all().await.err();
-            let mut msg =
-                format!("failed to load verified confined store module `{trimmed}`: {err}");
-            if let Some(se) = shutdown_err {
-                msg.push_str(" (cleanup error: ");
-                msg.push_str(&se.to_string());
-                msg.push(')');
-            }
-            return Err(msg);
-        }
-    }
-
-    // Auto-load any authorized active modules installed in the local store for `context_scope`.
-    let active_modules = match store_mgr.show_profile(context_scope) {
-        Ok(profile) => profile.active_modules,
-        Err(error) => {
-            skipped_notices.push(format!(
-                "Skipped every active store module: the installed profile cannot be read: {error}"
-            ));
-            Vec::new()
-        }
-    };
-    for active in active_modules {
-        let mid = active.identity.module_id.as_str().to_owned();
-        if active.grant_check.is_authorized() && loaded_store_ids.insert(mid.clone()) {
-            if let Err(err) = host
-                .load_active_from_store_any(
-                    store_mgr,
-                    &mid,
-                    context_scope,
-                    policy_epoch,
-                    auth_domain,
-                    Arc::clone(&fs_broker),
-                    WasmComponentConfig::default(),
-                    &mut registry,
-                )
-                .await
-            {
-                skipped_notices.push(format!(
-                    "Skipped auto-loading active store module `{mid}`: {err}"
-                ));
-            }
-        }
+    if allow_store_modules {
+        let modules = SessionStoreModules {
+            store_mgr,
+            context_scope,
+            policy_epoch,
+            auth_domain,
+            fs_broker,
+        };
+        let loaded = modules
+            .load_explicit(explicit_store_modules, &mut host, &mut registry)
+            .await?;
+        modules
+            .load_active(loaded, &mut host, &mut registry, &mut skipped_notices)
+            .await;
     }
 
     let active_tool_ids: Vec<String> = registry
@@ -476,6 +426,98 @@ pub(crate) async fn assemble_tools(
         active_tool_ids,
         skipped_notices,
     })
+}
+
+/// The local store of a session, and the grants that its modules are checked against.
+struct SessionStoreModules<'a> {
+    store_mgr: &'a StoreManager,
+    context_scope: &'a ExecutionContextScope,
+    policy_epoch: PolicyEpoch,
+    auth_domain: &'a AuthorizationDomain,
+    fs_broker: Arc<ConfinedFsCapBroker>,
+}
+
+impl SessionStoreModules<'_> {
+    async fn load(
+        &self,
+        module_id: &str,
+        host: &mut ToolHost,
+        registry: &mut ToolRegistry,
+    ) -> Result<(), RuntimeError> {
+        host.load_active_from_store_any(
+            self.store_mgr,
+            module_id,
+            self.context_scope,
+            self.policy_epoch,
+            self.auth_domain,
+            Arc::clone(&self.fs_broker),
+            WasmComponentConfig::default(),
+            registry,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Load the modules that the user named (`ConfinedNative` RPC and `ConfinedComponent` Wasm),
+    /// and return their IDs. The first one that fails ends all modules of `host`.
+    async fn load_explicit(
+        &self,
+        module_ids: &[String],
+        host: &mut ToolHost,
+        registry: &mut ToolRegistry,
+    ) -> OmsResult<BTreeSet<String>> {
+        let mut loaded = BTreeSet::new();
+        for module_id in module_ids {
+            let module_id = module_id.trim();
+            if module_id.is_empty() || !loaded.insert(module_id.to_owned()) {
+                continue;
+            }
+            let Err(error) = self.load(module_id, host, registry).await else {
+                continue;
+            };
+
+            let cleanup = match host.shutdown_all().await {
+                Ok(()) => String::new(),
+                Err(cleanup_error) => format!(" (cleanup error: {cleanup_error})"),
+            };
+            return Err(format!(
+                "failed to load verified confined store module `{module_id}`: {error}{cleanup}"
+            ));
+        }
+        Ok(loaded)
+    }
+
+    /// Load every authorized active module of the store that is not in `loaded` yet. One that
+    /// fails is left out with a notice.
+    async fn load_active(
+        &self,
+        mut loaded: BTreeSet<String>,
+        host: &mut ToolHost,
+        registry: &mut ToolRegistry,
+        skipped_notices: &mut Vec<String>,
+    ) {
+        let profile = match self.store_mgr.show_profile(self.context_scope) {
+            Ok(profile) => profile,
+            Err(error) => {
+                skipped_notices.push(format!(
+                    "Skipped every active store module: the installed profile cannot be read: {error}"
+                ));
+                return;
+            }
+        };
+
+        for active in profile.active_modules {
+            let module_id = active.identity.module_id.as_str();
+            if !active.grant_check.is_authorized() || !loaded.insert(module_id.to_owned()) {
+                continue;
+            }
+            if let Err(error) = self.load(module_id, host, registry).await {
+                skipped_notices.push(format!(
+                    "Skipped auto-loading active store module `{module_id}`: {error}"
+                ));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -551,6 +593,7 @@ mod tests {
                 &AuthorizationDomain::new("test").unwrap(),
                 Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
                 &modules,
+                true,
                 &swarm_tools,
                 &OmsNextConfig::default(),
                 false,
@@ -589,6 +632,7 @@ mod tests {
                 &AuthorizationDomain::new("test").unwrap(),
                 Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
                 &[],
+                true,
                 #[cfg(feature = "mesh")]
                 &[],
                 &OmsNextConfig::default(),
@@ -610,6 +654,77 @@ mod tests {
         drop(store);
         fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[tokio::test]
+    async fn disabled_store_loading_skips_explicit_and_active_store_modules() {
+        let dir =
+            std::env::temp_dir().join(format!("oms-next-store-disabled-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let store = StoreManager::new(
+            dir.clone(),
+            HostGrantStore::open_for_data_dir(&dir).unwrap(),
+        );
+        let scope = ExecutionContextScope::UserGlobal;
+        let pointer = store.active_pointer_path("oms/tool-files", &scope);
+        fs::create_dir_all(pointer.parent().unwrap()).unwrap();
+        fs::write(pointer, "not json").unwrap();
+
+        let explicit = vec!["test/missing".to_owned()];
+        // Positive control: when store loading is enabled, explicit missing module fails.
+        assert!(
+            assemble_tools(
+                &ToolPackPreset::None,
+                &dir,
+                false,
+                &dir,
+                &store,
+                &scope,
+                PolicyEpoch::initial(),
+                &AuthorizationDomain::new("test").unwrap(),
+                Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
+                &explicit,
+                true,
+                #[cfg(feature = "mesh")]
+                &[],
+                &OmsNextConfig::default(),
+                false,
+                &std::convert::identity,
+            )
+            .await
+            .is_err()
+        );
+
+        // When store loading is disabled (e.g. remote guest subagents), neither explicit nor
+        // profile active modules are touched.
+        let assembled = assemble_tools(
+            &ToolPackPreset::None,
+            &dir,
+            false,
+            &dir,
+            &store,
+            &scope,
+            PolicyEpoch::initial(),
+            &AuthorizationDomain::new("test").unwrap(),
+            Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
+            &explicit,
+            false,
+            #[cfg(feature = "mesh")]
+            &[],
+            &OmsNextConfig::default(),
+            false,
+            &std::convert::identity,
+        )
+        .await
+        .unwrap();
+        assert_eq!(assembled.active_tool_ids, [] as [String; 0]);
+        assert_eq!(assembled.skipped_notices, [] as [String; 0]);
+
+        drop(assembled);
+        drop(store);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[cfg(feature = "tool-files")]
     #[tokio::test]
     async fn static_file_tools_bind_workspace_root_capabilities_to_host_workspace_handle() {
@@ -638,6 +753,7 @@ mod tests {
             &AuthorizationDomain::new("test").unwrap(),
             Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
             &[],
+            false,
             #[cfg(feature = "mesh")]
             &[],
             &OmsNextConfig::default(),
@@ -663,8 +779,8 @@ mod tests {
                 expected.as_str()
             );
             // Conflict footprints must pass through unchanged (matching store modules loaded by
-            // `oms-store::limit_tools`) so built-in tools and store modules conflict on the same
-            // resource name.
+            // `limit_tools` in `oms-runtime`) so built-in tools and store modules conflict on the
+            // same resource name.
             let footprint = descriptor
                 .conflict_footprint
                 .as_ref()
