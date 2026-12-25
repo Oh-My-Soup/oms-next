@@ -1108,7 +1108,6 @@ async fn read_file_png_image_is_sent_on_next_provider_request() {
 
     drop(coordinator);
     drop(assembled.host);
-    drop(assembled.processes);
     drop(store);
     drop(session_store);
     fs::remove_dir_all(&dir).unwrap();
