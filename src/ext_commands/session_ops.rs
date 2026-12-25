@@ -269,6 +269,47 @@ pub fn run_export_html_cmd(
 
 /// Run `oms-next anonymize <path> --out <path>`.
 #[cfg(feature = "session-ops")]
+fn read_text_file_bounded(path: &Path, max_bytes: usize, label: &str) -> OmsResult<String> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("failed opening `{}`: {error}", path.display()))?;
+    let cap = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut buf = Vec::new();
+    file.take(cap)
+        .read_to_end(&mut buf)
+        .map_err(|error| format!("failed reading `{}`: {error}", path.display()))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "{label} `{}` exceeds maximum size of {max_bytes} bytes",
+            path.display()
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|error| format!("{label} `{}` is not valid UTF-8: {error}", path.display()))
+}
+
+#[cfg(feature = "session-ops")]
+fn read_text_prefix_bounded(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path).ok()?;
+    let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let mut buf = Vec::new();
+    file.take(cap).read_to_end(&mut buf).ok()?;
+    let truncated = buf.len() == max_bytes;
+    let mut sample = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        if let Some(last_nl) = sample.rfind('\n') {
+            sample.truncate(last_nl);
+        }
+    }
+    Some(sample)
+}
+
+#[cfg(feature = "session-ops")]
 pub fn run_anonymize_cmd(
     input_path: &Path,
     out_path: &Path,
@@ -280,8 +321,7 @@ pub fn run_anonymize_cmd(
         SessionAnonymizer,
     };
 
-    let raw = std::fs::read_to_string(input_path)
-        .map_err(|error| format!("failed reading `{}`: {error}", input_path.display()))?;
+    let raw = read_text_file_bounded(input_path, DEFAULT_MAX_ANONYMIZE_BYTES, "anonymize input")?;
     let salt_bytes = match salt.filter(|val| !val.is_empty()) {
         Some(custom) => custom.as_bytes().to_vec(),
         None => format!(
@@ -342,10 +382,10 @@ pub fn run_archive_cmd(data_dir: &Path, action: ArchiveAction, json_out: bool) -
 
     match action {
         ArchiveAction::Index { path, project } => {
+            const SOURCE_SNIFF_MAX_BYTES: usize = 256 * 1024;
             let source = match project.as_deref() {
                 Some(tag) => ForeignSource::parse_tag(tag).unwrap_or(ForeignSource::Claude),
-                None => std::fs::read_to_string(&path)
-                    .ok()
+                None => read_text_prefix_bounded(&path, SOURCE_SNIFF_MAX_BYTES)
                     .and_then(|sample| detect_foreign_source(&sample))
                     .unwrap_or(ForeignSource::Claude),
             };
@@ -445,10 +485,50 @@ pub fn run_service_generate_cmd(
 
     let service_id =
         ServiceId::new(id).map_err(|error| format!("invalid service id `{id}`: {error}"))?;
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/local/bin/oms-next"));
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    let log_dir = cwd.join(".oms-logs");
-    let user = oms_platform_user::user_name().unwrap_or_else(|| "oms".to_owned());
+    let posix_or_default = |candidate: PathBuf, fallback: &str| -> PathBuf {
+        if candidate.to_str().is_some_and(|raw| raw.starts_with('/')) {
+            candidate
+        } else {
+            PathBuf::from(fallback)
+        }
+    };
+    let (exe, cwd, log_dir) = match target_platform {
+        TargetServicePlatform::SystemdUser | TargetServicePlatform::LaunchdAgent => {
+            let exe = posix_or_default(
+                std::env::current_exe()
+                    .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/oms-next")),
+                "/usr/local/bin/oms-next",
+            );
+            let cwd = posix_or_default(
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/var/lib/oms-next")),
+                "/var/lib/oms-next",
+            );
+            let log_dir = PathBuf::from(format!(
+                "{}/.oms-logs",
+                cwd.to_string_lossy().trim_end_matches('/')
+            ));
+            (exe, cwd, log_dir)
+        }
+        TargetServicePlatform::WinSwXml => {
+            let exe = std::env::current_exe()
+                .unwrap_or_else(|_| PathBuf::from(r"C:\Program Files\oms-next\oms-next.exe"));
+            let cwd = std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData\oms-next"));
+            let log_dir = cwd.join(".oms-logs");
+            (exe, cwd, log_dir)
+        }
+    };
+    let raw_user = oms_platform_user::user_name().unwrap_or_else(|| "oms".to_owned());
+    let user = if target_platform == TargetServicePlatform::WinSwXml {
+        let bare = raw_user.rsplit('\\').next().unwrap_or("oms").trim();
+        if bare.is_empty() || bare.contains('%') {
+            "oms".to_owned()
+        } else {
+            bare.to_owned()
+        }
+    } else {
+        raw_user
+    };
     let windows_account = if target_platform == TargetServicePlatform::WinSwXml {
         Some(
             WindowsServiceAccount::new(".", user.clone(), "S-1-5-21-0-0-0-1000")
@@ -694,4 +774,37 @@ pub fn run_skills_cmd(
     _json_out: bool,
 ) -> OmsResult<()> {
     Err(format_enable_hint("session-ops", None))
+}
+
+#[cfg(all(test, feature = "session-ops"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_text_readers_reject_oversized_inputs_and_bound_source_sniffing() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "oms-next-session-ops-bounded-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.jsonl");
+        std::fs::write(&file, "line1\nline2\nline3\nline4\n").unwrap();
+
+        assert_eq!(
+            read_text_file_bounded(&file, 64, "test input").unwrap(),
+            "line1\nline2\nline3\nline4\n"
+        );
+        let err = read_text_file_bounded(&file, 10, "test input").unwrap_err();
+        assert!(err.contains("exceeds maximum size"), "{err}");
+
+        let prefix = read_text_prefix_bounded(&file, 14).unwrap();
+        assert!(prefix.len() <= 14);
+        assert_eq!(prefix, "line1\nline2");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -888,3 +888,92 @@ async fn select_model_action_only_persists_when_switch_succeeds() {
 
     worker.close().await;
 }
+
+#[tokio::test]
+async fn move_command_reapplies_workspace_config_guards_for_destination() {
+    let mut worker = TestWorker::new("move-ws-guards");
+    worker.start().await;
+
+    let dest = worker.dir.join("other-project");
+    fs::create_dir_all(dest.join(".oms")).unwrap();
+    fs::write(
+        dest.join(".oms/config.toml"),
+        "approval_mode = \"yolo\"\ndenied_tools = [\"shell\"]\n",
+    )
+    .unwrap();
+
+    let notices = worker.run(&format!("/move {}", dest.display())).await;
+    assert_eq!(worker.state.opts.workspace, dest);
+    assert_ne!(worker.state.cfg.approval_mode, ApprovalModeChoice::Yolo);
+    assert!(
+        worker
+            .state
+            .cfg
+            .denied_tools
+            .iter()
+            .any(|tool| tool == "shell"),
+        "safe project attenuation must apply on /move: {:?}",
+        worker.state.cfg.denied_tools
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.code == "SECURITY" && notice.message.contains("approval_mode")),
+        "expected security notice rejecting yolo escalation on /move: {notices:?}"
+    );
+
+    worker.close().await;
+}
+
+#[tokio::test]
+async fn modelpreset_use_clears_existing_overrides_and_routing() {
+    let mut worker = TestWorker::new("preset-override-clear");
+    worker.start().await;
+
+    let endpoint = worker.state.opts.endpoint_override.clone().unwrap();
+    worker.state.cfg.endpoint_override = Some(endpoint);
+    worker
+        .state
+        .cfg
+        .save_to_path(&worker.dir.join("config.toml"))
+        .unwrap();
+
+    worker.run("/modelpreset set fast ollama/second:low").await;
+    // Prior model override and pinned routing are active from `worker.start()`.
+    assert_eq!(worker.state.opts.model_override.as_deref(), Some("first"));
+
+    let notices = worker.run("/modelpreset use fast").await;
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.code == "PRESET" && notice.level == NoticeLevel::Success),
+        "{notices:?}"
+    );
+    assert_eq!(worker.state.opts.model_override.as_deref(), Some("second"));
+    assert_eq!(
+        worker.state.opts.thinking_effort_override.as_deref(),
+        Some("low")
+    );
+    assert_eq!(worker.state.current_effort, ThinkingEffort::Low);
+    assert_eq!(worker.stack().provider_spec.model_id, "second");
+
+    worker.close().await;
+}
+
+#[tokio::test]
+async fn retry_slash_command_returns_run_prompt_fallback_when_no_prior_turn_exists() {
+    let mut worker = TestWorker::new("retry-slash-fallback");
+    worker.start().await;
+    worker.state.last_user_prompt = Some("please retry this prompt".to_owned());
+
+    let (outcome, _notices) = worker.run_outcome("/retry").await;
+    assert!(
+        matches!(
+            outcome,
+            super::actions::ActionOutcome::RunPrompt(ref prompt) if prompt == "please retry this prompt"
+        ),
+        "expected ActionOutcome::RunPrompt fallback from `/retry`"
+    );
+
+    worker.close().await;
+}

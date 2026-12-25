@@ -1,6 +1,6 @@
 //! [`RpcRuntimeHost`] trait implementation bridging [`LiveRpcHost`] to `oms-next` sessions.
 
-use std::sync::{PoisonError, atomic::Ordering};
+use std::sync::{Arc, PoisonError, atomic::Ordering};
 
 use async_trait::async_trait;
 use oms_contracts::{BranchId, CompactionMode, LeaseEpoch, SessionId};
@@ -24,8 +24,12 @@ use oms_frontend_rpc::{
 use oms_runtime::{CompactionRequest, RuntimeError};
 use oms_sdk::CancelSignal;
 use oms_storage_sqlite::SqliteSessionStore;
+use tokio::sync::oneshot;
 
-use super::{LiveRpcHost, close_rpc_session, current_run_and_turn, run_live_rpc_turn};
+use super::{
+    CancelSlotGuard, LiveRpcHost, close_rpc_session, current_run_and_turn, forward_rpc_events,
+    run_live_rpc_turn,
+};
 use crate::runtime_stack::{allocate_next_session_id, scrub_with_redactor};
 
 pub(super) const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 128_000;
@@ -127,15 +131,35 @@ impl RpcRuntimeHost for LiveRpcHost {
             .cancel_slot
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(cancel_tx);
+        let cancel_guard = CancelSlotGuard {
+            meta: Arc::clone(&session.meta),
+        };
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let forwarder = tokio::spawn(forward_rpc_events(
+            stack.coordinator.subscribe_events(),
+            done_rx,
+            ctx.clone(),
+            stack.redactor.clone(),
+        ));
         let summary = stack
             .coordinator
             .retry_last_turn_cancellable(cancel_signal)
             .await;
-        *session
-            .meta
-            .cancel_slot
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
+        session.meta.lease_epoch.store(
+            stack.coordinator.writer_lease_epoch().as_u64(),
+            Ordering::Release,
+        );
+        drop(cancel_guard);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a closed receiver means the event forwarder already exited"
+        )]
+        let _ = done_tx.send(());
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "join errors on forwarder teardown do not override the retry outcome"
+        )]
+        let _ = forwarder.await;
 
         match summary {
             Ok(summary) => {
@@ -183,11 +207,17 @@ impl RpcRuntimeHost for LiveRpcHost {
                 force_below_hysteresis: true,
             })
             .await
-            .map_err(|error| RpcError::internal(format!("compaction failed: {error}")))?;
+            .map_err(|error| {
+                let clean = scrub_with_redactor(&stack.redactor, &error.to_string());
+                RpcError::internal(ctx.redact_str(&format!("compaction failed: {clean}")))
+            })?;
         Ok(CompactResult {
             session_id: session.meta.session_id,
             strategy,
-            summary: report.summary_text.map(|text| ctx.redact_str(&text)),
+            summary: report.summary_text.map(|text| {
+                let clean = scrub_with_redactor(&stack.redactor, &text);
+                ctx.redact_str(&clean)
+            }),
             tokens_before: report.before_tokens,
             tokens_after: report.after_tokens,
         })
@@ -211,7 +241,10 @@ impl RpcRuntimeHost for LiveRpcHost {
                 force_below_hysteresis: true,
             })
             .await
-            .map_err(|error| RpcError::internal(format!("shake failed: {error}")))?;
+            .map_err(|error| {
+                let clean = scrub_with_redactor(&stack.redactor, &error.to_string());
+                RpcError::internal(ctx.redact_str(&format!("shake failed: {clean}")))
+            })?;
         Ok(ShakeResult {
             session_id: session.meta.session_id,
             removed_entries: report.messages_before.saturating_sub(report.messages_after),

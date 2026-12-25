@@ -1113,3 +1113,76 @@ async fn read_file_png_image_is_sent_on_next_provider_request() {
     drop(session_store);
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[cfg(feature = "middleware-advanced")]
+#[tokio::test]
+async fn middleware_advanced_pack_registers_via_custom_and_full_presets() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "oms-next-mw-adv-pack-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let session_store = open_test_session_store(&dir);
+    let store = StoreManager::new(
+        dir.clone(),
+        HostGrantStore::open_for_data_dir(&dir).unwrap(),
+    );
+    let epochs = LiveEpochFence::initial();
+    let redactor = test_redactor();
+    let assembled = assemble_tools(
+        &ToolPackPreset::parse("middleware-advanced"),
+        &dir,
+        true,
+        &dir,
+        &session_store,
+        SessionId::new(1),
+        &store,
+        &ExecutionContextScope::UserGlobal,
+        PolicyEpoch::initial(),
+        &AuthorizationDomain::new("test").unwrap(),
+        CapabilitySet::unbounded(),
+        Arc::new(ConfinedFsCapBroker::new(epochs.clone())),
+        &epochs,
+        &redactor,
+        #[cfg(all(feature = "context-discovery", feature = "tool-files"))]
+        None,
+        &[],
+        false,
+        #[cfg(feature = "mesh")]
+        &[],
+        &OmsNextConfig::default(),
+        false,
+        &std::convert::identity,
+    )
+    .await
+    .unwrap();
+
+    for expected in [
+        oms_middleware_advanced::ADVISE_TOOL_ID,
+        oms_middleware_advanced::LEARN_TOOL_ID,
+        oms_middleware_advanced::MANAGE_SKILL_TOOL_ID,
+        oms_middleware_advanced::VIBE_ASSIGN_TOOL_ID,
+        oms_middleware_advanced::VIBE_STATUS_TOOL_ID,
+        oms_middleware_advanced::VIBE_REVIEW_TOOL_ID,
+    ] {
+        assert!(
+            assembled.active_tool_ids.iter().any(|id| id == expected),
+            "missing `{expected}` in {:?}",
+            assembled.active_tool_ids
+        );
+    }
+    let mut dummy_notices = Vec::new();
+    assert!(
+        requested_tool_packs(&ToolPackPreset::Full, &mut dummy_notices)
+            .contains(&"middleware-advanced")
+    );
+
+    drop(assembled);
+    drop(store);
+    drop(session_store);
+    fs::remove_dir_all(&dir).unwrap();
+}

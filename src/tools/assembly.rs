@@ -357,6 +357,7 @@ fn requested_tool_packs(
             "interact",
             "async-jobs",
             "a2a",
+            "middleware-advanced",
         ],
         ToolPackPreset::Custom(items) => {
             let mut seen = BTreeSet::new();

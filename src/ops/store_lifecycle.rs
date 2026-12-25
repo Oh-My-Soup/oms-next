@@ -305,7 +305,13 @@ pub async fn run_store_upgrade(
         })?;
 
     let current_ver = active.identity.version.clone();
-    if newest.version <= current_ver && newest.artifact_digest == active.identity.artifact_digest {
+    if newest.version < current_ver {
+        return Err(format!(
+            "refusing downgrade of `{trimmed_id}` from v{current_ver} to v{} (R20 anti-rollback)",
+            newest.version
+        ));
+    }
+    if newest.version == current_ver && newest.artifact_digest == active.identity.artifact_digest {
         let out = StoreUpgradeOutput {
             module_id: trimmed_id.to_owned(),
             context_key: execution_context_key(&scope),
@@ -368,17 +374,41 @@ fn open_verified_root(
     let root_id = StoreTrustRootId::new(trust_root.trim())
         .map_err(|error| format!("invalid --trust-root `{trust_root}`: {error}"))?;
     let key_hex = load_pubkey_hex(pubkey)?;
-    TrustedStoreRoot::new(root_id, store_root.trim(), key_hex)
+    TrustedStoreRoot::new(root_id, key_hex, store_root.trim())
         .map_err(|error| format!("invalid store root configuration: {error}"))
 }
 
 fn load_pubkey_hex(raw: &str) -> OmsResult<String> {
+    use std::io::Read as _;
+
+    const MAX_PUBKEY_FILE_BYTES: u64 = 4096;
     let trimmed = raw.trim();
     let candidate = Path::new(trimmed);
     if candidate.is_file() {
-        let content = fs::read_to_string(candidate).map_err(|error| {
+        let file = fs::File::open(candidate).map_err(|error| {
             format!(
-                "failed reading pubkey file `{}`: {error}",
+                "failed opening pubkey file `{}`: {error}",
+                candidate.display()
+            )
+        })?;
+        let mut buf = Vec::new();
+        file.take(MAX_PUBKEY_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|error| {
+                format!(
+                    "failed reading pubkey file `{}`: {error}",
+                    candidate.display()
+                )
+            })?;
+        if buf.len() as u64 > MAX_PUBKEY_FILE_BYTES {
+            return Err(format!(
+                "pubkey file `{}` exceeds maximum size of {MAX_PUBKEY_FILE_BYTES} bytes",
+                candidate.display()
+            ));
+        }
+        let content = String::from_utf8(buf).map_err(|error| {
+            format!(
+                "pubkey file `{}` is not valid UTF-8: {error}",
                 candidate.display()
             )
         })?;
@@ -391,4 +421,120 @@ fn target_compatible_with_host(target: &SignedTargetEntry, host: &TargetTriple) 
     &target.target_triple == host
         || (target.transport == oms_contracts::ModuleTransport::WasmComponent
             && target.target_triple.as_str() == "wasm32-wasip2")
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_contracts::{
+        ArtifactDigest, ContentDigest, ExecutionContextScope, ModuleId, ModuleIdentity,
+        ModuleTransport, PolicyEpoch, PublisherId, RelativeResourcePath, TrustClass,
+    };
+    use oms_store::ActiveModulePointer;
+
+    use super::*;
+    use crate::ops::{run_store_init_dev, run_store_publish_dev};
+
+    #[tokio::test]
+    async fn store_upgrade_refuses_downgrade_to_lower_version_with_different_digest() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "oms-next-store-downgrade-{}-{nanos}",
+            std::process::id()
+        ));
+        let data_dir = dir.join("data");
+        let store_v1 = dir.join("store-v1");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        // Seed an active v2.0.0 module pointer in `data_dir`.
+        let grant_store = HostGrantStore::open_for_data_dir(&data_dir).unwrap();
+        let store_mgr = StoreManager::new(data_dir.clone(), grant_store);
+        let pointer_path =
+            store_mgr.active_pointer_path("acme/demo-tool", &ExecutionContextScope::UserGlobal);
+        fs::create_dir_all(pointer_path.parent().unwrap()).unwrap();
+        let active_v2 = ActiveModulePointer {
+            identity: ModuleIdentity {
+                store_trust_root_id: StoreTrustRootId::new("test-root").unwrap(),
+                publisher_id: PublisherId::new("acme-dev").unwrap(),
+                module_id: ModuleId::new("acme/demo-tool").unwrap(),
+                version: semver::Version::new(2, 0, 0),
+                target_triple: TargetTriple::new("wasm32-wasip2").unwrap(),
+                transport: ModuleTransport::WasmComponent,
+                artifact_digest: ArtifactDigest::sha256_of(b"v2-active-artifact-bytes"),
+            },
+            trust_class: TrustClass::ConfinedComponent,
+            entrypoint_rel_path: RelativeResourcePath::parse("demo.wasm").unwrap(),
+            manifest_sha256: ContentDigest::sha256_of(b"v2-manifest"),
+            requested_capabilities: Vec::new(),
+            discovered_tools: Vec::new(),
+            policy_epoch: PolicyEpoch::initial(),
+            activated_at_unix_secs: 1_700_000_000,
+        };
+        fs::write(
+            &pointer_path,
+            serde_json::to_string_pretty(&active_v2).unwrap(),
+        )
+        .unwrap();
+
+        // Build a cryptographically signed verified store containing only older v1.0.0 with a
+        // different artifact digest.
+        let key_v1 = dir.join("key-v1.hex");
+        let pub_v1 = dir.join("pub-v1.hex");
+        run_store_init_dev(&store_v1, &key_v1, &pub_v1, "test-root", false).unwrap();
+        let manifest_v1 = dir.join("manifest-v1.toml");
+        let bin_v1 = dir.join("mod-v1.wasm");
+        fs::write(&bin_v1, b"\x00asm\x0d\x00\x01\x00v1-older").unwrap();
+        fs::write(
+            &manifest_v1,
+            r#"manifest_schema_version = "0.1.0"
+module_id = "acme/demo-tool"
+publisher_id = "acme-dev"
+module_package_version = "1.0.0"
+rust_sdk_version = "0.1.0"
+target_triple = "wasm32-wasip2"
+transport = "wasm_component"
+trust_class = "confined_component"
+entrypoint = "demo.wasm"
+description = "Test module for downgrade refusal"
+
+[[interfaces]]
+slot = "tool"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = []
+"#,
+        )
+        .unwrap();
+        run_store_publish_dev(
+            &store_v1,
+            &key_v1,
+            "test-root",
+            &manifest_v1,
+            &bin_v1,
+            Some("wasm32-wasip2"),
+            false,
+        )
+        .unwrap();
+
+        let err = run_store_upgrade(
+            "acme/demo-tool",
+            &data_dir,
+            &store_v1.to_string_lossy(),
+            &pub_v1.to_string_lossy(),
+            "test-root",
+            "user",
+            true,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("refusing downgrade"),
+            "expected R20 downgrade refusal, got: {err}"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

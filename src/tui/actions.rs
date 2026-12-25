@@ -864,13 +864,13 @@ mod tests {
             updates
         });
 
-        let ending = crate::tui::commands::handle_runtime_command(
+        let outcome = crate::tui::commands::handle_runtime_command(
             &mut state,
             "/ask Enter label",
             &mut shutdown_rx,
         )
         .await;
-        assert!(!ending);
+        assert!(matches!(outcome, ActionOutcome::Continue));
         let mut updates = responder.await.unwrap();
         let seen = notices(std::iter::from_fn(|| updates.try_recv().ok()).collect());
         assert!(

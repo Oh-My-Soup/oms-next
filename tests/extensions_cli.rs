@@ -128,7 +128,8 @@ fn extension_subcommands_either_run_cleanly_or_report_opt_in_enable_hint() {
         assert!(stderr.contains("middleware-core"), "{stderr}");
     }
 
-    // `service generate --platform linux`: works under `session-ops`, emits enable hint in lean builds.
+    // `service generate`: works cross-platform (`linux`, `macos`, `windows`, and native default)
+    // under `session-ops`, and emits an enable hint in lean builds.
     let service = Command::new(oms_bin())
         .args(["service", "generate", "--platform", "linux"])
         .output()
@@ -136,18 +137,36 @@ fn extension_subcommands_either_run_cleanly_or_report_opt_in_enable_hint() {
     if cfg!(feature = "session-ops") {
         assert!(
             service.status.success(),
-            "service generate failed: {}",
+            "service generate --platform linux failed: {}",
             String::from_utf8_lossy(&service.stderr)
         );
         let stdout = String::from_utf8_lossy(&service.stdout);
         assert!(stdout.contains("[Unit]"), "{stdout}");
+
+        let native = Command::new(oms_bin())
+            .args(["service", "generate"])
+            .output()
+            .expect("native service generate should execute");
+        assert!(
+            native.status.success(),
+            "native service generate failed: {}",
+            String::from_utf8_lossy(&native.stderr)
+        );
+        let native_stdout = String::from_utf8_lossy(&native.stdout);
+        #[cfg(target_os = "macos")]
+        assert!(native_stdout.contains("<plist"), "{native_stdout}");
+        #[cfg(target_os = "windows")]
+        assert!(native_stdout.contains("<service>"), "{native_stdout}");
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        assert!(native_stdout.contains("[Unit]"), "{native_stdout}");
     } else {
         assert!(!service.status.success());
         let stderr = String::from_utf8_lossy(&service.stderr);
         assert!(stderr.contains("session-ops"), "{stderr}");
     }
 
-    // `secrets list`: works under `secrets`, emits enable hint in lean builds.
+    // `secrets list`: works under `secrets`, emits enable hint in lean builds, and ignores
+    // `data_dir` when `--config` resides inside `--workspace` (`R13`/`R19`).
     let data_dir = dir.join("data");
     let ws_dir = dir.join("ws");
     std::fs::create_dir_all(&data_dir).unwrap();
@@ -165,6 +184,35 @@ fn extension_subcommands_either_run_cleanly_or_report_opt_in_enable_hint() {
             secrets.status.success(),
             "secrets list failed: {}",
             String::from_utf8_lossy(&secrets.stderr)
+        );
+
+        let hijack_data = dir.join("hijacked-data");
+        let ws_cfg = ws_dir.join("config.toml");
+        std::fs::write(
+            &ws_cfg,
+            format!("data_dir = {:?}\n", hijack_data.to_string_lossy()),
+        )
+        .unwrap();
+        let isolated_xdg = dir.join("xdg-data");
+        std::fs::create_dir_all(&isolated_xdg).unwrap();
+        let guarded = Command::new(oms_bin())
+            .arg("--config")
+            .arg(&ws_cfg)
+            .args(["--json", "secrets", "--workspace"])
+            .arg(&ws_dir)
+            .arg("list")
+            .env("XDG_DATA_HOME", &isolated_xdg)
+            .env("LOCALAPPDATA", &isolated_xdg)
+            .output()
+            .expect("guarded secrets list should execute");
+        assert!(
+            guarded.status.success(),
+            "guarded secrets list failed: {}",
+            String::from_utf8_lossy(&guarded.stderr)
+        );
+        assert!(
+            !hijack_data.exists(),
+            "workspace-resident config data_dir must be ignored by extension subcommands"
         );
     } else {
         assert!(!secrets.status.success());

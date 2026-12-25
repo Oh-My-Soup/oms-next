@@ -345,3 +345,38 @@ observer = "off"
 
     fs::remove_dir_all(&ws).unwrap();
 }
+
+#[test]
+fn project_config_rejects_goal_mode_escalation_from_normal_but_allows_narrowing_from_goal() {
+    let ws = temp_workspace("goal-mode-escalation");
+    fs::write(ws.join(".oms/config.toml"), "mode = \"goal\"\n").unwrap();
+
+    let mut normal_cfg = OmsNextConfig {
+        mode: ExecutionModeChoice::Normal,
+        ..OmsNextConfig::default()
+    };
+    let report = normal_cfg.apply_project_config(&ws).unwrap();
+    assert_eq!(normal_cfg.mode, ExecutionModeChoice::Normal);
+    assert!(
+        report
+            .rejected_escalations
+            .iter()
+            .any(|item| item.field == "mode"),
+        "expected Goal escalation from Normal to be rejected: {report:?}"
+    );
+
+    // Narrowing from Goal -> Normal IS permitted.
+    fs::write(ws.join(".oms/config.toml"), "mode = \"normal\"\n").unwrap();
+    let mut goal_cfg = OmsNextConfig {
+        mode: ExecutionModeChoice::Goal,
+        ..OmsNextConfig::default()
+    };
+    let narrow_report = goal_cfg.apply_project_config(&ws).unwrap();
+    assert!(
+        narrow_report.rejected_escalations.is_empty(),
+        "{narrow_report:?}"
+    );
+    assert_eq!(goal_cfg.mode, ExecutionModeChoice::Normal);
+
+    fs::remove_dir_all(&ws).unwrap();
+}

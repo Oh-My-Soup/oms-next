@@ -127,8 +127,14 @@ pub(super) fn build_lsp_writethrough_middleware(
     Arc::new(LspWritethroughMiddleware::new(
         module_identity,
         hook,
-        LspWritethroughConfig::default(),
+        lsp_writethrough_config(),
     ))
+}
+
+fn lsp_writethrough_config() -> LspWritethroughConfig {
+    let mut config = LspWritethroughConfig::default();
+    config.edit_tool_ids.insert("ast_edit".to_owned());
+    config
 }
 
 /// Tool decorator triggering [`LspWritethroughMiddleware::after_tool_completed`] after mutating
@@ -188,5 +194,18 @@ impl Tool for PostEditWritethroughTool {
             }
         }
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lsp_writethrough_config_includes_ast_edit_and_standard_edit_tools() {
+        let cfg = lsp_writethrough_config();
+        assert!(cfg.edit_tool_ids.contains("ast_edit"));
+        assert!(cfg.edit_tool_ids.contains("edit"));
+        assert!(cfg.edit_tool_ids.contains("write_file"));
     }
 }

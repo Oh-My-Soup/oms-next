@@ -69,16 +69,35 @@ pub(super) async fn run_worker(
                 .await
             }
             Work::Request(WorkerRequest::Command(command)) => {
-                let is_ending = Box::pin(handle_runtime_command(
+                match Box::pin(handle_runtime_command(
                     &mut state,
                     &command,
                     &mut shutdown_rx,
                 ))
-                .await;
-                if std::mem::take(&mut state.missed_session) {
-                    take_back_requests(&state.ui, &mut waiting, &mut requests).await;
+                .await
+                {
+                    ActionOutcome::Continue => {
+                        if std::mem::take(&mut state.missed_session) {
+                            take_back_requests(&state.ui, &mut waiting, &mut requests).await;
+                        }
+                        false
+                    }
+                    ActionOutcome::RunPrompt(prompt) => {
+                        state.own_turns.user_is_here();
+                        if !prompt.trim().is_empty() {
+                            state.last_user_prompt = Some(prompt.clone());
+                        }
+                        run_turn(
+                            &mut state,
+                            prompt,
+                            &mut requests,
+                            &mut waiting,
+                            &mut shutdown_rx,
+                        )
+                        .await
+                    }
+                    ActionOutcome::Ending => true,
                 }
-                is_ending
             }
             Work::Request(WorkerRequest::Action(action)) => {
                 match Box::pin(handle_tui_action(&mut state, action, &mut shutdown_rx)).await {

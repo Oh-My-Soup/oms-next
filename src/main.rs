@@ -705,38 +705,77 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             run_usage_cmd(&dir, provider.as_deref(), json_out)
         }
         Some(Commands::Worktree(args)) => {
-            dispatch_worktree(args, &cfg, active_profile.as_deref(), json_out).await
+            dispatch_worktree(
+                args,
+                &cfg,
+                config_override.as_deref(),
+                active_profile.as_deref(),
+                json_out,
+            )
+            .await
         }
         Some(Commands::Commit(args)) => dispatch_commit(args, json_out).await,
-        Some(Commands::Jobs(args)) => {
-            dispatch_jobs(args, &cfg, active_profile.as_deref(), json_out)
-        }
-        Some(Commands::Schedule(args)) => {
-            dispatch_schedule(args, &cfg, active_profile.as_deref(), json_out)
-        }
-        Some(Commands::Secrets(args)) => {
-            dispatch_secrets(args, &cfg, active_profile.as_deref(), json_out)
-        }
-        Some(Commands::Stats(args)) => {
-            dispatch_stats(args, &cfg, active_profile.as_deref(), json_out)
-        }
+        Some(Commands::Jobs(args)) => dispatch_jobs(
+            args,
+            &cfg,
+            config_override.as_deref(),
+            active_profile.as_deref(),
+            json_out,
+        ),
+        Some(Commands::Schedule(args)) => dispatch_schedule(
+            args,
+            &cfg,
+            config_override.as_deref(),
+            active_profile.as_deref(),
+            json_out,
+        ),
+        Some(Commands::Secrets(args)) => dispatch_secrets(
+            args,
+            &cfg,
+            config_override.as_deref(),
+            active_profile.as_deref(),
+            json_out,
+        ),
+        Some(Commands::Stats(args)) => dispatch_stats(
+            args,
+            &cfg,
+            config_override.as_deref(),
+            active_profile.as_deref(),
+            json_out,
+        ),
         Some(Commands::Toks(args)) => dispatch_toks(&args, json_out),
-        Some(Commands::Ttsr(args)) => {
-            dispatch_ttsr(args, &cfg, active_profile.as_deref(), json_out)
-        }
+        Some(Commands::Ttsr(args)) => dispatch_ttsr(
+            args,
+            &cfg,
+            config_override.as_deref(),
+            active_profile.as_deref(),
+            json_out,
+        ),
         Some(Commands::Import(args)) => dispatch_import(&args, json_out),
-        Some(Commands::ExportHtml(args)) => {
-            dispatch_export_html(args, &cfg, active_profile.as_deref(), json_out)
-        }
+        Some(Commands::ExportHtml(args)) => dispatch_export_html(
+            args,
+            &cfg,
+            config_override.as_deref(),
+            active_profile.as_deref(),
+            json_out,
+        ),
         Some(Commands::Anonymize(args)) => dispatch_anonymize(&args, json_out),
-        Some(Commands::Archive(args)) => {
-            dispatch_archive(args, &cfg, active_profile.as_deref(), json_out)
-        }
+        Some(Commands::Archive(args)) => dispatch_archive(
+            args,
+            &cfg,
+            config_override.as_deref(),
+            active_profile.as_deref(),
+            json_out,
+        ),
         Some(Commands::Service(args)) => dispatch_service(args, json_out),
         Some(Commands::Update(args)) => dispatch_update(args, json_out).await,
-        Some(Commands::Skills(args)) => {
-            dispatch_skills(args, &cfg, active_profile.as_deref(), json_out)
-        }
+        Some(Commands::Skills(args)) => dispatch_skills(
+            args,
+            &cfg,
+            config_override.as_deref(),
+            active_profile.as_deref(),
+            json_out,
+        ),
         Some(Commands::A2a(args)) => dispatch_a2a(args).await,
     }
 }

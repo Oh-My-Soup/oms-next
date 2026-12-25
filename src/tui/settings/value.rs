@@ -101,7 +101,7 @@ impl SettingValue {
     }
 
     /// Set the value in a config.
-    pub(super) fn write_to(&self, cfg: &mut OmsNextConfig) {
+    pub(in crate::tui) fn write_to(&self, cfg: &mut OmsNextConfig) {
         match self {
             Self::ApprovalMode(mode) => cfg.approval_mode = *mode,
             Self::ShellSandbox(sandbox) => cfg.shell_sandbox = *sandbox,

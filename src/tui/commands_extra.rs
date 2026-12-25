@@ -11,10 +11,12 @@ use std::{
 };
 
 use oms_contracts::{SessionNote, SessionNoteId};
+use oms_frontend_tui::ThinkingEffort;
 use tokio::sync::watch;
 
 use super::{
     TuiWorkerState,
+    actions::ActionOutcome,
     actions_extra::handle_retry_action,
     commands::NO_RUNTIME,
     settings::config_path,
@@ -24,6 +26,7 @@ use crate::{
     config::{ExecutionModeChoice, OmsNextConfig},
     model_presets::{apply_preset_to_launch, parse_preset_spec, validate_preset_name},
     modules::format_enable_hint,
+    providers::Routing,
     runtime_stack::scrub_with_redactor,
 };
 
@@ -33,6 +36,8 @@ pub(super) enum ExtraCommandResult {
     Unknown,
     /// Command was handled; inner bool indicates whether the TUI is shutting down.
     Handled(bool),
+    /// Command requested running a user prompt turn (e.g. `/retry` fallback).
+    RunPrompt(String),
 }
 
 /// Dispatch extended slash commands cleanly outside `src/tui/commands.rs`.
@@ -43,10 +48,11 @@ pub(super) async fn handle_extra_command(
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> ExtraCommandResult {
     match name {
-        "/retry" => {
-            let _ = handle_retry_action(state).await;
-            ExtraCommandResult::Handled(false)
-        }
+        "/retry" => match handle_retry_action(state).await {
+            ActionOutcome::Continue => ExtraCommandResult::Handled(false),
+            ActionOutcome::RunPrompt(prompt) => ExtraCommandResult::RunPrompt(prompt),
+            ActionOutcome::Ending => ExtraCommandResult::Handled(true),
+        },
         "/restart" => {
             ExtraCommandResult::Handled(Box::pin(handle_restart_command(state, shutdown_rx)).await)
         }
@@ -360,7 +366,51 @@ async fn handle_move_command(
             .await;
         return false;
     }
+
+    // Reload clean base config and re-enforce `R13`/`R19` workspace trust boundaries for the new
+    // destination so prior workspace rules do not bleed over and the destination's `.oms/config.toml`
+    // is applied strictly through the non-escalation sanitizer.
+    let cfg_path = config_path(state);
+    let mut cfg = match cfg_path.as_ref() {
+        Some(path) if path.exists() => match OmsNextConfig::load_from_path(path) {
+            Ok(loaded) => loaded,
+            Err(problem) => {
+                state
+                    .ui
+                    .error(
+                        CODE,
+                        format!("Could not reload base config before moving workspace: {problem}"),
+                    )
+                    .await;
+                return false;
+            }
+        },
+        _ => OmsNextConfig::default(),
+    };
+    state.launch.apply_look(&mut cfg);
+    for value in &state.unsaved {
+        value.write_to(&mut cfg);
+    }
+    let mut security_notices = cfg.sanitize_workspace_config(cfg_path.as_deref(), &target_dir);
+    match cfg.apply_project_config(&target_dir) {
+        Ok(report) => security_notices.extend(report.notices()),
+        Err(problem) => {
+            state
+                .ui
+                .error(
+                    CODE,
+                    format!(
+                        "Refused switching workspace to `{}` due to invalid project config: {problem}",
+                        target_dir.display()
+                    ),
+                )
+                .await;
+            return false;
+        }
+    }
+
     let mut change = StackChange::none(state);
+    change.cfg = cfg;
     change.opts.workspace = target_dir.clone();
     if state.active.is_some() {
         match hot_swap_stack(state, change, CODE, shutdown_rx).await {
@@ -369,8 +419,12 @@ async fn handle_move_command(
             StackStart::ShuttingDown => return true,
         }
     } else {
+        state.cfg = change.cfg;
         state.opts.workspace.clone_from(&target_dir);
         show_no_runtime(state).await;
+    }
+    for notice in security_notices {
+        state.ui.warning("SECURITY", notice).await;
     }
     state
         .ui
@@ -492,10 +546,19 @@ async fn handle_modelpreset_command(
 
     let preset_name = trimmed.strip_prefix("use ").unwrap_or(trimmed).trim();
     let mut change = StackChange::none(state);
-    if let Err(error) = apply_preset_to_launch(preset_name, &state.cfg, &mut change.opts) {
-        state.ui.warning(CODE, error).await;
-        return false;
-    }
+    change.opts.provider_override = None;
+    change.opts.model_override = None;
+    change.opts.endpoint_override = None;
+    change.opts.thinking_effort_override = None;
+    change.opts.routing = Routing::default();
+    let preset = match apply_preset_to_launch(preset_name, &state.cfg, &mut change.opts) {
+        Ok(preset) => preset,
+        Err(error) => {
+            state.ui.warning(CODE, error).await;
+            return false;
+        }
+    };
+    change.effort = preset.effort.as_deref().and_then(ThinkingEffort::parse);
     if state.active.is_some() {
         match hot_swap_stack(state, change, CODE, shutdown_rx).await {
             StackStart::Running => {}
@@ -504,6 +567,7 @@ async fn handle_modelpreset_command(
         }
     } else {
         state.opts = change.opts;
+        state.current_effort = change.effort.unwrap_or_else(|| state.configured_effort());
         show_no_runtime(state).await;
     }
     state
@@ -734,7 +798,10 @@ async fn handle_ttsr_command(state: &TuiWorkerState) {
             state.ui.warning(CODE, NO_RUNTIME).await;
             return;
         };
-        let ids = live.stack.ttsr_engine.ordered_rule_ids();
+        let mut ids: Vec<&str> = live.stack.ttsr_engine.ordered_rule_ids();
+        if let Some(ws_engine) = &live.stack.workspace_ttsr_engine {
+            ids.extend(ws_engine.ordered_rule_ids());
+        }
         if ids.is_empty() {
             state
                 .ui

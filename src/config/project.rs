@@ -357,10 +357,11 @@ const fn approval_strictness(mode: ApprovalModeChoice) -> u8 {
 
 const fn mode_strictness(mode: ExecutionModeChoice) -> u8 {
     match mode {
-        ExecutionModeChoice::Normal | ExecutionModeChoice::Goal => 0,
-        ExecutionModeChoice::Prewalk => 1,
-        ExecutionModeChoice::Plan => 2,
-        ExecutionModeChoice::Explore => 3,
+        ExecutionModeChoice::Goal => 0,
+        ExecutionModeChoice::Normal => 1,
+        ExecutionModeChoice::Prewalk => 2,
+        ExecutionModeChoice::Plan => 3,
+        ExecutionModeChoice::Explore => 4,
     }
 }
 

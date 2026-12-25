@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod config_notes;
+mod event_scrub;
 mod handlers;
 
 use std::{
@@ -24,6 +25,7 @@ use oms_contracts::{EffortPolicy, ModelPresetName, RunId, SessionId, ThinkingEff
 use oms_frontend_rpc::{RpcContext, RpcError, RpcExecutionMode, RpcServer, RpcTodoItem};
 use oms_runtime::{AutoApproveTrustedChannel, RuntimeError, TurnSummary};
 use oms_sdk::{CancelSignal, TrustedApprovalChannel};
+use oms_security_runtime::StreamingLiteralRedactor;
 use tokio::{
     sync::{Mutex, broadcast, oneshot, watch},
     task::JoinSet,
@@ -379,24 +381,35 @@ async fn forward_rpc_events(
     mut events: broadcast::Receiver<oms_contracts::EngineEvent>,
     mut done: oneshot::Receiver<()>,
     ctx: RpcContext,
+    redactor: StreamingLiteralRedactor,
 ) {
+    let mut scrubber = event_scrub::RpcStreamEventScrubber::new(redactor);
     loop {
         tokio::select! {
             biased;
             received = events.recv() => match received {
                 Ok(event) => {
-                    if ctx.emit_engine_event(&event).await.is_err() {
-                        return;
+                    for safe in scrubber.process(event) {
+                        if ctx.emit_engine_event(&safe).await.is_err() {
+                            return;
+                        }
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => return,
+                Err(broadcast::error::RecvError::Closed) => break,
             },
             _ = &mut done => break,
         }
     }
     while let Ok(event) = events.try_recv() {
-        if ctx.emit_engine_event(&event).await.is_err() {
+        for safe in scrubber.process(event) {
+            if ctx.emit_engine_event(&safe).await.is_err() {
+                return;
+            }
+        }
+    }
+    for safe in scrubber.finish() {
+        if ctx.emit_engine_event(&safe).await.is_err() {
             return;
         }
     }
@@ -430,6 +443,7 @@ async fn run_live_rpc_turn(
         stack.coordinator.subscribe_events(),
         done_rx,
         ctx.clone(),
+        stack.redactor.clone(),
     ));
 
     let result = stack.run_turn(&effective_prompt, cancel_signal).await;
@@ -797,5 +811,36 @@ mod tests {
         serve_task.await.unwrap();
         host.shutdown_all().await;
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rpc_cancel_slot_guard_clears_streaming_state_on_drop() {
+        let meta = Arc::new(RpcSessionMeta {
+            session_id: SessionId::new(1),
+            branch_id: AtomicU64::new(1),
+            lease_epoch: AtomicU64::new(1),
+            cancel_slot: StdMutex::new(None),
+            steering: StdMutex::new(VecDeque::new()),
+            follow_ups: StdMutex::new(VecDeque::new()),
+            last_run_id: AtomicU64::new(0),
+            last_turn_id: AtomicU64::new(0),
+            retry_attempts: AtomicU32::new(0),
+            mode: StdMutex::new(RpcExecutionMode::Default),
+            model: StdMutex::new("test-model".to_owned()),
+            effort: StdMutex::new(EffortPolicy::Auto),
+            active_preset: StdMutex::new(None),
+            label: StdMutex::new(None),
+            pinned: AtomicBool::new(false),
+            todos: StdMutex::new(Vec::new()),
+        });
+        assert!(!meta.is_streaming());
+        let (tx, _rx) = CancelSignal::channel();
+        *meta.cancel_slot.lock().unwrap() = Some(tx);
+        let guard = CancelSlotGuard {
+            meta: Arc::clone(&meta),
+        };
+        assert!(meta.is_streaming());
+        drop(guard);
+        assert!(!meta.is_streaming());
     }
 }

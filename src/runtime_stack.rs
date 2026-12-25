@@ -216,6 +216,12 @@ pub(crate) struct ActiveRuntimeStack {
         not(feature = "frontend-tui"),
         expect(dead_code, reason = "read by interactive terminal UI commands")
     )]
+    pub workspace_ttsr_engine: Option<Arc<oms_middleware_core::TtsrRuleEngine>>,
+    #[cfg(feature = "middleware-core")]
+    #[cfg_attr(
+        not(feature = "frontend-tui"),
+        expect(dead_code, reason = "read by interactive terminal UI commands")
+    )]
     pub goal_controller: Option<oms_middleware_core::GoalController>,
     /// The place of the main agent in its swarm.
     #[cfg(feature = "mesh")]
@@ -749,7 +755,7 @@ async fn try_build_runtime_stack(
     let builder = memory.builder;
 
     #[cfg(feature = "middleware-core")]
-    let (builder, mode_gate, ttsr_engine) = connect_core_middlewares(
+    let connected_mw = connect_core_middlewares(
         builder,
         mode,
         &active_descriptors,
@@ -761,6 +767,8 @@ async fn try_build_runtime_stack(
         board_guard.clone(),
         &mut assembled.skipped_notices,
     )?;
+    #[cfg(feature = "middleware-core")]
+    let builder = connected_mw.builder;
     #[cfg(not(feature = "middleware-core"))]
     if matches!(
         mode,
@@ -776,10 +784,12 @@ async fn try_build_runtime_stack(
     let composite_loader: Arc<dyn ContributionBlobLoader> =
         Arc::new(CompositeContributionBlobLoader {
             #[cfg(feature = "middleware-core")]
-            mode_gate: Some(mode_gate),
+            mode_gate: Some(connected_mw.mode_gate),
             inner: memory.blob_loader,
             #[cfg(feature = "middleware-core")]
             middleware_blobs: MiddlewareBlobResolvers {
+                ttsr_blobs: connected_mw.ttsr_blobs,
+                prewalk: connected_mw.prewalk,
                 #[cfg(feature = "tool-lsp")]
                 lsp_writethrough,
                 #[cfg(feature = "tool-board")]
@@ -872,7 +882,9 @@ async fn try_build_runtime_stack(
         branch_id,
         data_dir: opts.data_dir.clone(),
         #[cfg(feature = "middleware-core")]
-        ttsr_engine,
+        ttsr_engine: connected_mw.ttsr_engine,
+        #[cfg(feature = "middleware-core")]
+        workspace_ttsr_engine: connected_mw.workspace_ttsr_engine,
         #[cfg(feature = "middleware-core")]
         goal_controller,
         #[cfg(feature = "mesh")]

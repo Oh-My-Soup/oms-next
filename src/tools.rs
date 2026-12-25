@@ -295,6 +295,9 @@ fn normalize_tool_pack_name(raw: &str) -> Option<&'static str> {
         }
         "async-jobs" | "jobs" | "wait" | "scheduler" | "oms/async-jobs" => Some("async-jobs"),
         "a2a" | "agent2agent" | "oms-a2a" => Some("a2a"),
+        "middleware-advanced" | "advisor" | "autolearn" | "vibe" | "oms-middleware-advanced" => {
+            Some("middleware-advanced")
+        }
         "mesh" | "swarm" | "oms-mesh" => Some("mesh"),
         _ => None,
     }
@@ -417,6 +420,23 @@ mod tests {
                 .find(|entry| entry.feature == info.feature)
                 .unwrap();
             assert_eq!(info.store_module_id, module.store_module_id);
+        }
+    }
+
+    #[test]
+    fn middleware_advanced_pack_aliases_normalize_cleanly() {
+        for alias in [
+            "middleware-advanced",
+            "advisor",
+            "autolearn",
+            "vibe",
+            "oms-middleware-advanced",
+        ] {
+            assert_eq!(
+                normalize_tool_pack_name(alias),
+                Some("middleware-advanced"),
+                "alias `{alias}` should resolve to middleware-advanced"
+            );
         }
     }
 }

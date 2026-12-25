@@ -437,19 +437,15 @@ pub fn run_ttsr_cmd(
 ) -> OmsResult<()> {
     use oms_contracts::ExecutionContextScope;
 
-    use crate::runtime_stack::middleware::{build_ttsr_engine, core_middleware_identity};
+    use crate::runtime_stack::middleware::{build_ttsr_engines, core_middleware_identity};
 
     let (_, identity) = core_middleware_identity()?;
     let mut notices = Vec::new();
-    let engine = build_ttsr_engine(identity, data_dir, Some(workspace), &mut notices);
+    let engines = build_ttsr_engines(identity, data_dir, Some(workspace), &mut notices)?;
 
     match action {
         TtsrAction::List => {
-            let rule_ids: Vec<String> = engine
-                .ordered_rule_ids()
-                .into_iter()
-                .map(ToOwned::to_owned)
-                .collect();
+            let rule_ids = engines.all_rule_ids();
             if json_out {
                 return print_json(&serde_json::json!({
                     "rule_count": rule_ids.len(),
@@ -467,23 +463,23 @@ pub fn run_ttsr_cmd(
             Ok(())
         }
         TtsrAction::Test { snippet, tool } => {
-            let eval = engine.evaluate_text(
+            let (matched_rule_ids, input_truncated) = engines.evaluate_text(
                 &snippet,
                 tool.as_deref(),
                 &ExecutionContextScope::UserGlobal,
             );
             if json_out {
                 return print_json(&serde_json::json!({
-                    "matched_count": eval.matched_rule_ids.len(),
-                    "matched_rule_ids": eval.matched_rule_ids,
-                    "truncated": eval.input_truncated,
+                    "matched_count": matched_rule_ids.len(),
+                    "matched_rule_ids": matched_rule_ids,
+                    "truncated": input_truncated,
                 }));
             }
-            if eval.matched_rule_ids.is_empty() {
+            if matched_rule_ids.is_empty() {
                 println!("No TTSR rules matched the snippet.");
             } else {
-                println!("Matched {} TTSR rule(s):", eval.matched_rule_ids.len());
-                for rule_id in &eval.matched_rule_ids {
+                println!("Matched {} TTSR rule(s):", matched_rule_ids.len());
+                for rule_id in &matched_rule_ids {
                     println!("  - {rule_id}");
                 }
             }

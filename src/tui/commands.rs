@@ -7,7 +7,7 @@ use tokio::sync::watch;
 
 use super::{
     APPROVAL_LIMIT, TuiWorkerState,
-    actions::{send_rewind_entries, send_tree_nodes},
+    actions::{ActionOutcome, send_rewind_entries, send_tree_nodes},
     commands_extra::{ExtraCommandResult, handle_extra_command},
     export::handle_export_command,
     live_stack::LiveStackHandle,
@@ -41,31 +41,27 @@ pub(super) fn split_command(command: &str) -> (String, &str) {
     (name.to_ascii_lowercase(), arg.trim())
 }
 
-/// Run one command. Returns whether the program is ending.
+/// Run one command. Returns whether to continue, run a fallback prompt, or end the program.
 pub(super) async fn handle_runtime_command(
     state: &mut TuiWorkerState,
     raw_cmd: &str,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> bool {
+) -> ActionOutcome {
     if SideCommands::include(raw_cmd) {
         SideCommands::of(state).run(raw_cmd).await;
-        return false;
+        return ActionOutcome::Continue;
     }
     let (name, arg) = split_command(raw_cmd);
-    match name.as_str() {
-        "/model" => {
-            return matches!(
-                Box::pin(handle_model_command(state, arg, shutdown_rx)).await,
-                ModelCommandOutcome::Ending
-            );
-        }
+    let ending = match name.as_str() {
+        "/model" => matches!(
+            Box::pin(handle_model_command(state, arg, shutdown_rx)).await,
+            ModelCommandOutcome::Ending
+        ),
         "/provider" | "/providers" => {
-            return Box::pin(handle_provider_command(state, arg, shutdown_rx)).await;
+            Box::pin(handle_provider_command(state, arg, shutdown_rx)).await
         }
-        "/effort" | "/think" => {
-            return Box::pin(handle_effort_command(state, arg, shutdown_rx)).await;
-        }
-        "/mode" => return Box::pin(handle_mode_command(state, arg, shutdown_rx)).await,
+        "/effort" | "/think" => Box::pin(handle_effort_command(state, arg, shutdown_rx)).await,
+        "/mode" => Box::pin(handle_mode_command(state, arg, shutdown_rx)).await,
         "/plan" => {
             let next_mode = match state.mode() {
                 ExecutionModeChoice::Plan => ExecutionModeChoice::Normal,
@@ -74,45 +70,94 @@ pub(super) async fn handle_runtime_command(
                 | ExecutionModeChoice::Goal
                 | ExecutionModeChoice::Prewalk => ExecutionModeChoice::Plan,
             };
-            return Box::pin(switch_mode(state, next_mode, shutdown_rx)).await;
+            Box::pin(switch_mode(state, next_mode, shutdown_rx)).await
         }
-        "/goal" => return Box::pin(handle_goal_command(state, arg, shutdown_rx)).await,
-        "/ask" => return handle_ask_command(state, arg, shutdown_rx).await,
-        "/btw" => return handle_btw_command(state, arg, shutdown_rx).await,
-        "/resume" => return Box::pin(handle_resume_command(state, arg, shutdown_rx)).await,
-        "/new" | "/fresh" => return Box::pin(handle_new_command(state, shutdown_rx)).await,
-        "/branch" => return Box::pin(handle_branch_command(state, arg, shutdown_rx)).await,
-        "/fork" => return Box::pin(handle_fork_command(state, arg, shutdown_rx)).await,
-        "/reload" => return Box::pin(handle_reload_command(state, shutdown_rx)).await,
-        "/rename" => handle_rename_command(state, arg).await,
+        "/goal" => Box::pin(handle_goal_command(state, arg, shutdown_rx)).await,
+        "/ask" => handle_ask_command(state, arg, shutdown_rx).await,
+        "/btw" => handle_btw_command(state, arg, shutdown_rx).await,
+        "/resume" => Box::pin(handle_resume_command(state, arg, shutdown_rx)).await,
+        "/new" | "/fresh" => Box::pin(handle_new_command(state, shutdown_rx)).await,
+        "/branch" => Box::pin(handle_branch_command(state, arg, shutdown_rx)).await,
+        "/fork" => Box::pin(handle_fork_command(state, arg, shutdown_rx)).await,
+        "/reload" => Box::pin(handle_reload_command(state, shutdown_rx)).await,
+        "/rename" => {
+            handle_rename_command(state, arg).await;
+            false
+        }
         "/tree" => {
             handle_tree_command(state).await;
             send_tree_nodes(state).await;
+            false
         }
-        "/rewind" => send_rewind_entries(state).await,
-        "/session" => handle_session_command(state).await,
-        "/export" => handle_export_command(state, arg).await,
-        "/context" => handle_context_command(state).await,
-        "/usage" | "/stats" => handle_usage_command(state).await,
-        "/security" | "/permissions" => handle_security_command(state).await,
-        "/tools" => handle_tools_command(state).await,
-        "/memory" => handle_memory_command(state, arg).await,
-        "/beads" => handle_beads_command(state).await,
-        "/board" => handle_board_command(state).await,
-        "/compact" => handle_compact_command(state).await,
-        "/doctor" => handle_doctor_command(state).await,
-        "/status" => handle_status_command(state).await,
+        "/rewind" => {
+            send_rewind_entries(state).await;
+            false
+        }
+        "/session" => {
+            handle_session_command(state).await;
+            false
+        }
+        "/export" => {
+            handle_export_command(state, arg).await;
+            false
+        }
+        "/context" => {
+            handle_context_command(state).await;
+            false
+        }
+        "/usage" | "/stats" => {
+            handle_usage_command(state).await;
+            false
+        }
+        "/security" | "/permissions" => {
+            handle_security_command(state).await;
+            false
+        }
+        "/tools" => {
+            handle_tools_command(state).await;
+            false
+        }
+        "/memory" => {
+            handle_memory_command(state, arg).await;
+            false
+        }
+        "/beads" => {
+            handle_beads_command(state).await;
+            false
+        }
+        "/board" => {
+            handle_board_command(state).await;
+            false
+        }
+        "/compact" => {
+            handle_compact_command(state).await;
+            false
+        }
+        "/doctor" => {
+            handle_doctor_command(state).await;
+            false
+        }
+        "/status" => {
+            handle_status_command(state).await;
+            false
+        }
         _ => match Box::pin(handle_extra_command(state, &name, arg, shutdown_rx)).await {
-            ExtraCommandResult::Handled(ending) => return ending,
+            ExtraCommandResult::Handled(ending) => ending,
+            ExtraCommandResult::RunPrompt(prompt) => return ActionOutcome::RunPrompt(prompt),
             ExtraCommandResult::Unknown => {
                 state
                     .ui
                     .warning("CMD", format!("There is no command `{name}`. See `/help`."))
                     .await;
+                false
             }
         },
+    };
+    if ending {
+        ActionOutcome::Ending
+    } else {
+        ActionOutcome::Continue
     }
-    false
 }
 
 async fn handle_mode_command(

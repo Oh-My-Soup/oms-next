@@ -23,6 +23,7 @@ pub(super) use self::ollama::ANSWER;
 use self::ollama::serve_answers;
 use super::{
     HostUiBroker, HostUiPort, LaunchFlags, TuiWorkerState,
+    actions::ActionOutcome,
     commands::handle_runtime_command,
     live_stack::teardown_live_stack,
     own_turns::OwnTurns,
@@ -167,11 +168,20 @@ impl TestWorker {
         command: &str,
         updates: &mut Vec<InteractiveRuntimeUpdate>,
     ) -> Vec<SeenNotice> {
-        let is_ending =
-            handle_runtime_command(&mut self.state, command, &mut self.shutdown_rx).await;
-        assert!(!is_ending, "{command}");
+        let outcome = handle_runtime_command(&mut self.state, command, &mut self.shutdown_rx).await;
+        assert!(
+            !matches!(outcome, ActionOutcome::Ending),
+            "{command}: unexpected shutdown"
+        );
         updates.extend(self.updates());
         notices(updates.clone())
+    }
+
+    /// Run a command and return its raw [`ActionOutcome`] alongside emitted notices.
+    pub(super) async fn run_outcome(&mut self, command: &str) -> (ActionOutcome, Vec<SeenNotice>) {
+        self.updates();
+        let outcome = handle_runtime_command(&mut self.state, command, &mut self.shutdown_rx).await;
+        (outcome, self.notices())
     }
 
     /// Run a command that has one notice, and return its text.

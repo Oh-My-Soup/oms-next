@@ -27,7 +27,10 @@ use super::{
     LiveRpcHost, choice_from_rpc_mode,
     handlers::{DEFAULT_CONTEXT_WINDOW_TOKENS, count_session_messages},
 };
-use crate::providers::ProviderKind;
+use crate::{
+    providers::{ProviderKind, Routing},
+    runtime_stack::scrub_with_redactor,
+};
 
 fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -94,6 +97,7 @@ impl LiveRpcHost {
             next_opts.provider_override = Some(provider.as_str().to_owned());
         }
         next_opts.model_override = Some(params.model_id.clone());
+        next_opts.routing = Routing::default();
 
         let rebuilt = self
             .replace_session(
@@ -197,11 +201,10 @@ impl LiveRpcHost {
         next_opts.session_id = Some(existing.meta.session_id.as_u64());
         next_opts.branch_id = Some(existing.meta.branch_id.load(Ordering::Acquire));
         next_opts.require_existing_session = true;
-        if let Some(provider) = &stored.provider {
-            next_opts.provider_override = Some(provider.clone());
-        }
+        next_opts.provider_override = stored.provider.clone();
         next_opts.model_override = Some(stored.model.clone());
         next_opts.thinking_effort_override = stored.effort.clone();
+        next_opts.routing = Routing::default();
         let effort = stored
             .effort
             .as_deref()
@@ -335,10 +338,14 @@ impl LiveRpcHost {
         let Some(stack) = guard.as_ref() else {
             return Err(RpcError::session_not_found("session is closed"));
         };
-        let notes = stack
-            .coordinator
-            .list_session_notes()
-            .map_err(|error| RpcError::internal(format!("list_session_notes failed: {error}")))?;
+        let mut notes = stack.coordinator.list_session_notes().map_err(|error| {
+            let clean = scrub_with_redactor(&stack.redactor, &error.to_string());
+            RpcError::internal(ctx.redact_str(&format!("list_session_notes failed: {clean}")))
+        })?;
+        for note in &mut notes {
+            let clean = scrub_with_redactor(&stack.redactor, &note.body);
+            note.body = ctx.redact_str(&clean);
+        }
         Ok(NotesListResult {
             session_id: session.meta.session_id,
             notes,
@@ -355,9 +362,10 @@ impl LiveRpcHost {
         let Some(stack) = guard.as_mut() else {
             return Err(RpcError::session_not_found("session is closed"));
         };
+        let clean_body = scrub_with_redactor(&stack.redactor, &params.body);
         let note = SessionNote {
             id: params.id,
-            body: ctx.redact_str(&params.body),
+            body: ctx.redact_str(&clean_body),
             created_at_unix_ms: now_unix_ms(),
             pinned: params.pinned,
         };
@@ -365,7 +373,10 @@ impl LiveRpcHost {
             .coordinator
             .add_session_note(note)
             .await
-            .map_err(|error| RpcError::internal(format!("add_session_note failed: {error}")))?;
+            .map_err(|error| {
+                let clean = scrub_with_redactor(&stack.redactor, &error.to_string());
+                RpcError::internal(ctx.redact_str(&format!("add_session_note failed: {clean}")))
+            })?;
         Ok(NotesAddResult {
             session_id: session.meta.session_id,
             note: stored,

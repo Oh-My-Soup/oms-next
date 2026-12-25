@@ -4,10 +4,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use oms_next::{
-    config::{OmsNextConfig, OmsResult, default_data_dir},
+    config::{OmsNextConfig, OmsResult},
     ext_commands::{
         ArchiveAction, ScheduleAction, SecretsAction, SkillsAction, TtsrAction, WorktreeAction,
         run_a2a_cmd, run_anonymize_cmd, run_archive_cmd, run_commit_cmd, run_export_html_cmd,
@@ -15,7 +15,6 @@ use oms_next::{
         run_skills_cmd, run_stats_cmd, run_toks_cmd, run_ttsr_cmd, run_update_cmd,
         run_worktree_cmd,
     },
-    profiles::profile_data_dir,
 };
 
 use crate::{
@@ -26,38 +25,28 @@ use crate::{
         TtsrArgs, TtsrSubcommands, UpdateArgs, WorktreeArgs, WorktreeSubcommands,
     },
     default_workspace,
+    dispatch_frontends::safe_data_dir_for_workspace,
 };
 
 fn resolve_ext_data_dir(
     explicit: Option<PathBuf>,
     cfg: &OmsNextConfig,
+    config_path: Option<&Path>,
+    workspace: &Path,
     profile: Option<&str>,
 ) -> OmsResult<PathBuf> {
-    if let Some(dir) = explicit {
-        return Ok(dir);
-    }
-    if let Some(configured) = cfg
-        .data_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        return Ok(PathBuf::from(configured));
-    }
-    if let Some(name) = profile {
-        return profile_data_dir(name);
-    }
-    default_data_dir()
+    safe_data_dir_for_workspace(explicit, cfg, config_path, workspace, profile)
 }
 
 pub(crate) async fn dispatch_worktree(
     args: WorktreeArgs,
     cfg: &OmsNextConfig,
+    config_path: Option<&Path>,
     profile: Option<&str>,
     json_out: bool,
 ) -> OmsResult<()> {
     let workspace = args.workspace.unwrap_or_else(default_workspace);
-    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, profile)?;
+    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, config_path, &workspace, profile)?;
     let action = match args.command {
         WorktreeSubcommands::List => WorktreeAction::List,
         WorktreeSubcommands::Add { branch } => WorktreeAction::Add { branch },
@@ -90,20 +79,24 @@ pub(crate) async fn dispatch_commit(args: CommitArgs, json_out: bool) -> OmsResu
 pub(crate) fn dispatch_jobs(
     args: JobsArgs,
     cfg: &OmsNextConfig,
+    config_path: Option<&Path>,
     profile: Option<&str>,
     json_out: bool,
 ) -> OmsResult<()> {
-    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, profile)?;
+    let workspace = default_workspace();
+    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, config_path, &workspace, profile)?;
     run_jobs_cmd(&data_dir, &args.action, json_out)
 }
 
 pub(crate) fn dispatch_schedule(
     args: ScheduleArgs,
     cfg: &OmsNextConfig,
+    config_path: Option<&Path>,
     profile: Option<&str>,
     json_out: bool,
 ) -> OmsResult<()> {
-    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, profile)?;
+    let workspace = default_workspace();
+    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, config_path, &workspace, profile)?;
     let action = match args.command {
         ScheduleSubcommands::List { session_id } => ScheduleAction::List { session_id },
         ScheduleSubcommands::Cancel { id } => ScheduleAction::Cancel { id },
@@ -114,11 +107,12 @@ pub(crate) fn dispatch_schedule(
 pub(crate) fn dispatch_secrets(
     args: SecretsArgs,
     cfg: &OmsNextConfig,
+    config_path: Option<&Path>,
     profile: Option<&str>,
     json_out: bool,
 ) -> OmsResult<()> {
     let workspace = args.workspace.unwrap_or_else(default_workspace);
-    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, profile)?;
+    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, config_path, &workspace, profile)?;
     let action = match args.command {
         SecretsSubcommands::List => SecretsAction::List,
         SecretsSubcommands::Set {
@@ -151,10 +145,12 @@ pub(crate) fn dispatch_secrets(
 pub(crate) fn dispatch_stats(
     args: StatsArgs,
     cfg: &OmsNextConfig,
+    config_path: Option<&Path>,
     profile: Option<&str>,
     json_out: bool,
 ) -> OmsResult<()> {
-    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, profile)?;
+    let workspace = default_workspace();
+    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, config_path, &workspace, profile)?;
     run_stats_cmd(
         &data_dir,
         args.provider.as_deref(),
@@ -170,11 +166,12 @@ pub(crate) fn dispatch_toks(args: &ToksArgs, json_out: bool) -> OmsResult<()> {
 pub(crate) fn dispatch_ttsr(
     args: TtsrArgs,
     cfg: &OmsNextConfig,
+    config_path: Option<&Path>,
     profile: Option<&str>,
     json_out: bool,
 ) -> OmsResult<()> {
     let workspace = args.workspace.unwrap_or_else(default_workspace);
-    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, profile)?;
+    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, config_path, &workspace, profile)?;
     let action = match args.command {
         TtsrSubcommands::List => TtsrAction::List,
         TtsrSubcommands::Test { snippet, tool } => TtsrAction::Test { snippet, tool },
@@ -189,10 +186,12 @@ pub(crate) fn dispatch_import(args: &ImportArgs, json_out: bool) -> OmsResult<()
 pub(crate) fn dispatch_export_html(
     args: ExportHtmlArgs,
     cfg: &OmsNextConfig,
+    config_path: Option<&Path>,
     profile: Option<&str>,
     json_out: bool,
 ) -> OmsResult<()> {
-    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, profile)?;
+    let workspace = default_workspace();
+    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, config_path, &workspace, profile)?;
     run_export_html_cmd(&data_dir, args.session_id, &args.out, &args.theme, json_out)
 }
 
@@ -203,10 +202,12 @@ pub(crate) fn dispatch_anonymize(args: &AnonymizeArgs, json_out: bool) -> OmsRes
 pub(crate) fn dispatch_archive(
     args: ArchiveArgs,
     cfg: &OmsNextConfig,
+    config_path: Option<&Path>,
     profile: Option<&str>,
     json_out: bool,
 ) -> OmsResult<()> {
-    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, profile)?;
+    let workspace = default_workspace();
+    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, config_path, &workspace, profile)?;
     let action = match args.command {
         ArchiveSubcommands::Index { path, project } => ArchiveAction::Index { path, project },
         ArchiveSubcommands::Search { query, limit } => ArchiveAction::Search { query, limit },
@@ -230,12 +231,15 @@ pub(crate) async fn dispatch_update(args: UpdateArgs, json_out: bool) -> OmsResu
 pub(crate) fn dispatch_skills(
     args: SkillsArgs,
     cfg: &OmsNextConfig,
+    config_path: Option<&Path>,
     profile: Option<&str>,
     json_out: bool,
 ) -> OmsResult<()> {
+    let workspace = default_workspace();
     let skills_root = match args.skills_dir {
         Some(dir) => dir,
-        None => resolve_ext_data_dir(args.data_dir, cfg, profile)?.join("skills"),
+        None => resolve_ext_data_dir(args.data_dir, cfg, config_path, &workspace, profile)?
+            .join("skills"),
     };
     let action = match args.command {
         SkillsSubcommands::List => SkillsAction::List,

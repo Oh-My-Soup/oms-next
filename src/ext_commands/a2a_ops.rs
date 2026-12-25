@@ -34,7 +34,8 @@ pub async fn run_a2a_cmd(args: &[String]) -> OmsResult<()> {
             }
         };
 
-        let mut stdout = io::stdout().lock();
+        // Pass unlocked `io::Stdout` (locks per `write`/`flush`) so no stdout mutex is held across `.await`.
+        let mut stdout = io::stdout();
         Box::pin(oms_a2a::cli::execute_cli(cli, &mut stdout))
             .await
             .map_err(|err| err.public_message())
