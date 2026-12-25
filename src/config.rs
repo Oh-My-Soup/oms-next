@@ -14,15 +14,17 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    collections::VecDeque,
+    ffi::OsString,
     fs,
     io::ErrorKind,
-    path::{self, Path, PathBuf},
+    path::{self, Component, Path, PathBuf},
 };
 
 pub use oms_admin::{git_status::detect_git_status, private_file::write_private_file};
 use oms_contracts::ExecutionContextScope;
 use oms_kernel::ApprovalMode;
-use oms_platform_user::{canonicalize, config_home, home_dir};
+use oms_platform_user::{canonicalize, config_home, home_dir, shell_path};
 use oms_store::project_context_scope;
 use serde::{Deserialize, Serialize};
 
@@ -521,134 +523,166 @@ fn resolve_config_dir(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Maximum symlink hops followed while resolving non-existent paths for containment checks.
+/// Maximum symlink hops followed while resolving paths for containment checks.
 ///
 /// Set above NTFS's `MAX_REPARSE_POINTS` (63) as well as POSIX `SYMLOOP_MAX` / Linux's
 /// `MAXSYMLINKS` (40) so legitimate chains resolve instead of failing closed early.
 const MAX_SYMLINK_DEPTH: usize = 64;
 
-/// Maximum resolution loop iterations for [`resolve_for_containment`].
-///
-/// Each symlink hop can be followed by at most one lexical `..` collapse pass before the next
-/// symlink hop or termination, so `MAX_SYMLINK_DEPTH * 2 + 2` strictly bounds all work.
-const MAX_RESOLUTION_STEPS: usize = MAX_SYMLINK_DEPTH * 2 + 2;
+/// Owned path component queued for component-by-component symlink resolution.
+enum OwnedComponent {
+    Prefix(OsString),
+    RootDir,
+    CurDir,
+    ParentDir,
+    Normal(OsString),
+}
 
-/// Resolve `path` for workspace-containment checks even when `path` or trailing components of it
-/// do not exist yet.
+/// Result of resolving a path component by component for workspace containment checks.
+struct ResolvedPath {
+    /// Resolved path (canonical through existing components, lexically normalized beyond).
+    path: PathBuf,
+    /// Whether resolution stepped into a normal entry beneath the checked workspace root,
+    /// including through intermediate folders inside symlink targets.
+    steps_through_workspace: bool,
+}
+
+impl ResolvedPath {
+    fn is_inside_workspace(&self, canonical_ws: &Path) -> bool {
+        self.steps_through_workspace || self.path.starts_with(canonical_ws)
+    }
+}
+
+fn push_front_components(pending: &mut VecDeque<OwnedComponent>, path: &Path) {
+    for component in path.components().rev() {
+        let owned = match component {
+            Component::Prefix(prefix) => OwnedComponent::Prefix(prefix.as_os_str().to_os_string()),
+            Component::RootDir => OwnedComponent::RootDir,
+            Component::CurDir => OwnedComponent::CurDir,
+            Component::ParentDir => OwnedComponent::ParentDir,
+            Component::Normal(name) => OwnedComponent::Normal(name.to_os_string()),
+        };
+        pending.push_front(owned);
+    }
+}
+
+/// Resolve `path` one component at a time, following every symlink itself up to
+/// [`MAX_SYMLINK_DEPTH`] and checking every traversed directory against `workspace_root`.
 ///
-/// Converts relative paths to absolute paths, follows existing and dangling symlinks up to
-/// [`MAX_SYMLINK_DEPTH`], canonicalizes the deepest existing ancestor so symlinked prefixes
-/// (such as `/tmp -> /private/tmp` on macOS) match canonical workspace roots, and lexically
+/// Converts relative paths to absolute paths, canonicalizes existing non-symlink components so
+/// symlinked ancestors (such as `/tmp -> /private/tmp` on macOS) and case-insensitive filesystems
+/// match canonical workspace roots, follows existing and dangling symlinks directly, and lexically
 /// normalizes remaining non-existent `.` / `..` components.
 ///
-/// Returns `None` if `path` cannot be absolutized or if symlink resolution exceeds
+/// Returns `None` if `path` cannot be absolutized, if a component cannot be inspected (such as
+/// permission denied or traversing beneath a non-directory), or if symlink resolution exceeds
 /// [`MAX_SYMLINK_DEPTH`] (such as a symlink cycle or an excessively deep chain), so callers fail
 /// closed (RFC-0002 CS-34).
-fn resolve_for_containment(path: &Path) -> Option<PathBuf> {
-    let mut current = path::absolute(path).ok()?;
+fn resolve_path(path: &Path, workspace_root: Option<&Path>) -> Option<ResolvedPath> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let absolute = path::absolute(path).ok()?;
+    let mut pending = VecDeque::new();
+    push_front_components(&mut pending, &absolute);
+
+    let mut resolved = PathBuf::new();
     let mut symlink_hops: usize = 0;
-    for _ in 0..MAX_RESOLUTION_STEPS {
-        if let Ok(resolved) = canonicalize(&current) {
-            return Some(resolved);
-        }
-        let mut base: Option<(PathBuf, PathBuf)> = None;
-        let mut symlink_target: Option<(PathBuf, PathBuf)> = None;
-        for ancestor in current.ancestors() {
-            if let Ok(resolved) = canonicalize(ancestor) {
-                if let Ok(suffix) = current.strip_prefix(ancestor) {
-                    base = Some((resolved, suffix.to_path_buf()));
-                }
-                break;
-            }
-            if let Ok(target) = fs::read_link(ancestor) {
-                let target_path = if target.is_absolute() {
-                    target
-                } else if let Some(parent) = ancestor.parent() {
-                    parent.join(target)
-                } else {
-                    target
-                };
-                if let Ok(suffix) = current.strip_prefix(ancestor) {
-                    symlink_target = Some((target_path, suffix.to_path_buf()));
-                }
-                break;
-            }
-        }
+    let mut steps_through_workspace = false;
 
-        if let Some((mut target_path, suffix)) = symlink_target {
-            if symlink_hops >= MAX_SYMLINK_DEPTH {
-                return None;
+    while let Some(component) = pending.pop_front() {
+        match component {
+            OwnedComponent::Prefix(prefix) => {
+                resolved = PathBuf::from(prefix);
             }
-            symlink_hops = symlink_hops.checked_add(1)?;
-            if !suffix.as_os_str().is_empty() {
-                target_path.push(suffix);
-            }
-            current = path::absolute(&target_path).ok()?;
-            continue;
-        }
-
-        let (mut resolved, tail) = base.unwrap_or_else(|| (PathBuf::new(), current.clone()));
-        let mut collapsed_parent = false;
-        for component in tail.components() {
-            match component {
-                path::Component::CurDir => {}
-                path::Component::ParentDir => {
-                    resolved.pop();
-                    collapsed_parent = true;
+            OwnedComponent::RootDir => {
+                resolved.push(Component::RootDir.as_os_str());
+                if let Ok(canon) = canonicalize(&resolved) {
+                    resolved = canon;
                 }
-                path::Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
-                path::Component::RootDir => resolved.push(component.as_os_str()),
-                path::Component::Normal(part) => resolved.push(part),
+            }
+            OwnedComponent::CurDir => {}
+            OwnedComponent::ParentDir => {
+                resolved.pop();
+            }
+            OwnedComponent::Normal(name) => {
+                if workspace_root.is_some_and(|root| {
+                    !resolved.as_os_str().is_empty() && resolved.starts_with(root)
+                }) {
+                    steps_through_workspace = true;
+                }
+                let candidate = resolved.join(&name);
+                match fs::read_link(&candidate) {
+                    Ok(raw_target) => {
+                        if symlink_hops >= MAX_SYMLINK_DEPTH || raw_target.as_os_str().is_empty() {
+                            return None;
+                        }
+                        symlink_hops = symlink_hops.checked_add(1)?;
+                        let target = shell_path(&raw_target);
+                        let mut target_components = target.components();
+                        match target_components.next() {
+                            Some(Component::Prefix(_)) => {
+                                if !target.has_root() {
+                                    return None;
+                                }
+                                resolved.clear();
+                            }
+                            Some(Component::RootDir) => {
+                                if let Some(Component::Prefix(prefix)) =
+                                    resolved.components().next()
+                                {
+                                    resolved = PathBuf::from(prefix.as_os_str());
+                                } else {
+                                    resolved.clear();
+                                }
+                            }
+                            _ => {}
+                        }
+                        push_front_components(&mut pending, &target);
+                    }
+                    Err(read_error) if read_error.kind() == ErrorKind::PermissionDenied => {
+                        return None;
+                    }
+                    Err(_) => match fs::symlink_metadata(&candidate) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                return None;
+                            }
+                            if !meta.is_dir() && !pending.is_empty() {
+                                return None;
+                            }
+                            resolved = canonicalize(&candidate).ok()?;
+                        }
+                        Err(meta_error) if meta_error.kind() == ErrorKind::NotFound => {
+                            resolved = candidate;
+                        }
+                        Err(_) => return None,
+                    },
+                }
             }
         }
-        if !collapsed_parent || resolved == current {
-            return Some(resolved);
-        }
-        current = resolved;
     }
-    None
-}
 
-/// Whether `path` steps through a normal entry inside `canonical_ws` (such as a symlink inside the
-/// workspace that leads out of it), failing closed when a prefix cannot be resolved.
-fn path_steps_through_workspace(path: &Path, canonical_ws: &Path) -> bool {
-    let Ok(abs) = path::absolute(path) else {
-        return true;
-    };
-    let mut prefix = PathBuf::new();
-    for component in abs.components() {
-        if matches!(component, path::Component::Normal(_))
-            && !prefix.as_os_str().is_empty()
-            && resolve_for_containment(&prefix)
-                .is_none_or(|resolved_prefix| resolved_prefix.starts_with(canonical_ws))
-        {
-            return true;
-        }
-        prefix.push(component.as_os_str());
-    }
-    false
-}
-
-/// Whether `path` resolves inside `canonical_ws`, steps through a normal entry inside
-/// `canonical_ws`, or cannot be resolved (failing closed per RFC-0002 CS-34).
-fn path_is_inside_workspace(path: &Path, canonical_ws: &Path) -> bool {
-    resolve_for_containment(path).is_none_or(|resolved| resolved.starts_with(canonical_ws))
-        || path_steps_through_workspace(path, canonical_ws)
+    Some(ResolvedPath {
+        path: resolved,
+        steps_through_workspace,
+    })
 }
 
 /// Whether tools that work in `workspace` can write the file at `path`, or put another one there.
 fn is_in_workspace(path: &Path, workspace: &Path) -> bool {
-    let Some(workspace) = resolve_for_containment(workspace) else {
+    let Some(workspace) = resolve_path(workspace, None) else {
         return true;
     };
     // Tools never get the home directory, see `resolve_workspace_policy`.
     if home_dir()
-        .and_then(|home| resolve_for_containment(&home))
-        .is_some_and(|home| home == workspace)
+        .and_then(|home| resolve_path(&home, None))
+        .is_some_and(|home| home.path == workspace.path)
     {
         return false;
     }
-    path_is_inside_workspace(path, &workspace)
+    resolve_path(path, Some(&workspace.path))
+        .is_none_or(|resolved| resolved.is_inside_workspace(&workspace.path))
 }
 
 /// Default config file path (`$XDG_CONFIG_HOME/oms-next/config.toml` or
@@ -678,28 +712,31 @@ pub fn resolve_workspace_policy(
     data_dir: &Path,
     explicit_data_dir: bool,
 ) -> OmsResult<(ExecutionContextScope, bool)> {
-    let canonical_ws = resolve_for_containment(workspace).ok_or_else(|| {
-        format!(
-            "cannot resolve workspace `{}` for containment check (symlink depth limit exceeded or path invalid)",
-            workspace.display()
-        )
-    })?;
-    let resolved_data_dir = resolve_for_containment(data_dir).ok_or_else(|| {
+    let canonical_ws = resolve_path(workspace, None)
+        .ok_or_else(|| {
+            format!(
+                "cannot resolve workspace `{}` for containment check (symlink depth limit exceeded or path invalid)",
+                workspace.display()
+            )
+        })?
+        .path;
+    let resolved_data_dir = resolve_path(data_dir, Some(&canonical_ws)).ok_or_else(|| {
         format!(
             "cannot resolve OMS data directory `{}` for containment check (symlink depth limit exceeded or path invalid)",
             data_dir.display()
         )
     })?;
-    let data_inside_ws = resolved_data_dir.starts_with(&canonical_ws)
-        || path_steps_through_workspace(data_dir, &canonical_ws);
+    let data_inside_ws = resolved_data_dir.is_inside_workspace(&canonical_ws);
 
     let home = match home_dir() {
-        Some(raw_home) => Some(resolve_for_containment(&raw_home).ok_or_else(|| {
-            format!(
-                "cannot resolve home directory `{}` for containment check (symlink depth limit exceeded or path invalid)",
-                raw_home.display()
-            )
-        })?),
+        Some(raw_home) => Some(
+            resolve_path(&raw_home, Some(&canonical_ws)).ok_or_else(|| {
+                format!(
+                    "cannot resolve home directory `{}` for containment check (symlink depth limit exceeded or path invalid)",
+                    raw_home.display()
+                )
+            })?,
+        ),
         None => None,
     };
 
@@ -710,7 +747,7 @@ pub fn resolve_workspace_policy(
             workspace.display()
         ));
     }
-    if home.as_ref() == Some(&canonical_ws) {
+    if home.as_ref().is_some_and(|home| home.path == canonical_ws) {
         return Ok((ExecutionContextScope::UserGlobal, false));
     }
     if data_inside_ws {
@@ -720,11 +757,11 @@ pub fn resolve_workspace_policy(
             workspace.display()
         ));
     }
-    if let Some(home) = home.filter(|home| home.starts_with(&canonical_ws)) {
+    if let Some(home) = home.filter(|home| home.is_inside_workspace(&canonical_ws)) {
         return Err(format!(
             "workspace `{}` contains the home directory `{}`, so tools could read OMS credentials; choose a project directory",
             workspace.display(),
-            home.display()
+            home.path.display()
         ));
     }
     Ok((project_context_scope(&canonical_ws), true))
@@ -1027,7 +1064,7 @@ mod tests {
     fn deep_and_cyclic_symlink_chains_resolve_past_ntfs_limit_and_fail_closed_when_exhausted() {
         use std::os::unix::fs::symlink;
 
-        let dir = temp_dir("symlink-depth");
+        let dir = canonicalize(&temp_dir("symlink-depth")).unwrap();
         let workspace = dir.join("workspace");
         let outside = dir.join("outside");
         fs::create_dir_all(&workspace).unwrap();
@@ -1084,7 +1121,7 @@ mod tests {
         let exhausted_hops = MAX_SYMLINK_DEPTH + 1;
         let exhausted_outside =
             make_chain("exhausted-out", exhausted_hops, outside.join("future-data"));
-        assert!(resolve_for_containment(&exhausted_outside).is_none());
+        assert!(resolve_path(&exhausted_outside, None).is_none());
         assert!(
             resolve_workspace_policy(&workspace, &exhausted_outside, true).is_err(),
             "depth-exhausted explicit --data-dir must fail closed"
@@ -1113,13 +1150,185 @@ mod tests {
         let cycle_beta = dir.join("cycle-beta");
         symlink(&cycle_beta, &cycle_alpha).unwrap();
         symlink(&cycle_alpha, &cycle_beta).unwrap();
-        assert!(resolve_for_containment(&cycle_alpha).is_none());
+        assert!(resolve_path(&cycle_alpha, None).is_none());
         assert!(resolve_workspace_policy(&workspace, &cycle_alpha, true).is_err());
         assert!(resolve_workspace_policy(&cycle_alpha, &outside, true).is_err());
         assert_eq!(
             check_yolo(&cycle_alpha, &workspace),
             (ApprovalModeChoice::Default, true)
         );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_targets_stepping_through_workspace_links_are_treated_as_inside_workspace() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir("symlink-target-ws");
+        let workspace = dir.join("dotfiles");
+        let outside = dir.join("outside");
+        let other_dotfiles = dir.join("dotfiles-outside");
+        let config_dir = dir.join(".config/oms-next");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(outside.join("data")).unwrap();
+        fs::create_dir_all(&other_dotfiles).unwrap();
+        fs::create_dir_all(&config_dir).unwrap();
+
+        let outside_cfg = outside.join("config.toml");
+        fs::write(&outside_cfg, "approval_mode = \"yolo\"\n").unwrap();
+
+        // `result` lives inside the workspace and leads back outside it; the agent can swap it.
+        symlink(&outside, workspace.join("result")).unwrap();
+        // Indirect symlink outside the workspace pointing to the workspace itself.
+        let indirect_ws = dir.join("indirect-dotfiles");
+        symlink(&workspace, &indirect_ws).unwrap();
+
+        // Direct, relative, and indirect symlinks outside the workspace whose targets traverse
+        // `dotfiles/result` inside the workspace.
+        let linked_config = config_dir.join("config.toml");
+        symlink(workspace.join("result/config.toml"), &linked_config).unwrap();
+        let relative_config = config_dir.join("relative.toml");
+        symlink("../../dotfiles/result/config.toml", &relative_config).unwrap();
+        let indirect_config = config_dir.join("indirect.toml");
+        symlink(indirect_ws.join("result/config.toml"), &indirect_config).unwrap();
+
+        let load_yolo = |path: &Path| {
+            let mut config = OmsNextConfig::load_from_path(path).unwrap();
+            let notice = config.ignore_project_yolo(Some(path), &workspace);
+            (config.approval_mode, notice.is_some())
+        };
+
+        for path in [&linked_config, &relative_config, &indirect_config] {
+            assert_eq!(
+                load_yolo(path),
+                (ApprovalModeChoice::Default, true),
+                "yolo config reached via workspace symlink target must be refused: {}",
+                path.display()
+            );
+        }
+
+        // `--data-dir` (existing and non-existent) through the same symlink chain must also fail
+        // closed.
+        let linked_existing_data = dir.join("linked-existing-data");
+        symlink(workspace.join("result/data"), &linked_existing_data).unwrap();
+        let linked_future_data = dir.join("linked-future-data");
+        symlink(workspace.join("result/future-data"), &linked_future_data).unwrap();
+        let indirect_data = dir.join("indirect-data");
+        symlink(indirect_ws.join("result/future-data"), &indirect_data).unwrap();
+
+        for data_path in [&linked_existing_data, &linked_future_data, &indirect_data] {
+            assert!(
+                resolve_workspace_policy(&workspace, data_path, true).is_err(),
+                "explicit --data-dir traversing workspace symlink target must fail closed: {}",
+                data_path.display()
+            );
+            assert!(
+                resolve_workspace_policy(&workspace, data_path, false).is_err(),
+                "implicit data_dir traversing workspace symlink target must fail closed: {}",
+                data_path.display()
+            );
+        }
+
+        // Positive controls: legitimate multi-hop symlinks completely outside the workspace
+        // (including a sibling whose name shares a string prefix with the workspace) remain
+        // allowed for both config and `--data-dir`.
+        symlink(&outside, other_dotfiles.join("result")).unwrap();
+        let outside_linked_config = config_dir.join("outside.toml");
+        symlink(
+            other_dotfiles.join("result/config.toml"),
+            &outside_linked_config,
+        )
+        .unwrap();
+        assert_eq!(
+            load_yolo(&outside_linked_config),
+            (ApprovalModeChoice::Yolo, false),
+            "legitimate symlink chain completely outside workspace must preserve yolo"
+        );
+
+        let outside_linked_data = dir.join("outside-linked-data");
+        symlink(
+            other_dotfiles.join("result/future-data"),
+            &outside_linked_data,
+        )
+        .unwrap();
+        assert!(
+            resolve_workspace_policy(&workspace, &outside_linked_data, true).is_ok(),
+            "legitimate symlinked --data-dir completely outside workspace must be allowed"
+        );
+        assert!(
+            resolve_workspace_policy(&workspace, &outside_linked_data, false).is_ok(),
+            "legitimate implicit symlinked data_dir completely outside workspace must be allowed"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_or_non_directory_path_components_fail_closed_for_containment() {
+        let dir = temp_dir("unreadable-containment");
+        let workspace = dir.join("workspace");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let regular_file = outside.join("file");
+        fs::write(&regular_file, "").unwrap();
+        let beneath_file = regular_file.join("config.toml");
+        let parent_of_file_child = regular_file.join("../outside-data");
+
+        for invalid in [Path::new(""), &beneath_file, &parent_of_file_child] {
+            assert!(
+                resolve_path(invalid, None).is_none(),
+                "empty path or path traversing through a regular file must fail closed: {}",
+                invalid.display()
+            );
+            assert!(
+                resolve_workspace_policy(&workspace, invalid, true).is_err(),
+                "invalid --data-dir must fail closed: {}",
+                invalid.display()
+            );
+            let mut config = OmsNextConfig {
+                approval_mode: ApprovalModeChoice::Yolo,
+                ..OmsNextConfig::default()
+            };
+            assert!(
+                config
+                    .ignore_project_yolo(Some(invalid), &workspace)
+                    .is_some()
+            );
+            assert_eq!(config.approval_mode, ApprovalModeChoice::Default);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let locked = outside.join("locked");
+            fs::create_dir_all(&locked).unwrap();
+            let locked_child = locked.join("config.toml");
+            fs::write(&locked_child, "approval_mode = \"yolo\"\n").unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+            // Skip only when running with privileges (such as root) that bypass mode bits.
+            if fs::symlink_metadata(&locked_child).is_err() {
+                assert!(resolve_path(&locked_child, None).is_none());
+                assert!(resolve_workspace_policy(&workspace, &locked_child, true).is_err());
+                let mut config = OmsNextConfig {
+                    approval_mode: ApprovalModeChoice::Yolo,
+                    ..OmsNextConfig::default()
+                };
+                assert!(
+                    config
+                        .ignore_project_yolo(Some(&locked_child), &workspace)
+                        .is_some()
+                );
+                assert_eq!(config.approval_mode, ApprovalModeChoice::Default);
+            }
+
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        }
 
         fs::remove_dir_all(&dir).unwrap();
     }
