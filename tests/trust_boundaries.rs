@@ -324,7 +324,9 @@ fn auth_list_cli_exposes_metadata_only_and_never_leaks_secret_value() {
 #[test]
 fn context_discovery_respects_vcs_root_boundary_and_does_not_leak_parent_agents_md() {
     let dir = temp_dir("ctx-boundary");
+    let fake_home = dir.join("isolated-home");
     let agent_dir = dir.join("isolated-agent");
+    fs::create_dir_all(&fake_home).unwrap();
     fs::create_dir_all(&agent_dir).unwrap();
     let parent_agents = dir.join("AGENTS.md");
     fs::write(&parent_agents, "OUTSIDE_REPO_SECRET_SENTINEL\n").unwrap();
@@ -335,6 +337,7 @@ fn context_discovery_respects_vcs_root_boundary_and_does_not_leak_parent_agents_
 
     let discovered = oms_next::context_discovery::build_workspace_system_prompt(
         &repo,
+        Some(&fake_home),
         Some(&agent_dir),
         "claude-sonnet-4-6",
         &["read_file".to_owned()],

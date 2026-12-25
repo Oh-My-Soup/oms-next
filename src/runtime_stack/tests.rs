@@ -49,6 +49,7 @@ fn observed_session(
         approval_mode_override: None,
         explicit_store_modules: Vec::new(),
         oms_agent_dir: None,
+        context_home_dir: Some(dir.join("home")),
         mesh: MeshOptions::default(),
     };
     (dir, cfg, opts)

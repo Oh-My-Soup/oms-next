@@ -36,6 +36,7 @@ fn launch_options(dir: &Path, address: &str) -> RuntimeLaunchOptions {
         approval_mode_override: None,
         explicit_store_modules: Vec::new(),
         oms_agent_dir: None,
+        context_home_dir: Some(dir.join("home")),
         mesh: MeshOptions::default(),
     }
 }

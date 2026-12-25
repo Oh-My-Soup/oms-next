@@ -28,7 +28,7 @@ use url::Url;
 
 use super::{
     BrokeredAuthRequest,
-    commands::{add_api_key_credential, login_with_engine},
+    commands::{add_api_key_credential, login_with_engine, run_auth_login_cmd},
     has_stored_credential, inspect_auth_store, list_stored_credentials, open_credential_store,
     refresh_broker::select_and_register_for_provider_id_with_transport,
     run_auth_remove_cmd, select_and_register_provider_credential,
@@ -541,6 +541,417 @@ async fn oauth_broker_refreshes_expiring_token_at_startup_and_mid_session() {
             format!("t1={startup_refreshed_token} t2={mid_session_refreshed_token}").as_bytes()
         ),
         b"t1=[REDACTED] t2=[REDACTED]"
+    );
+
+    drop(registered);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn auth_login_refuses_google_and_auth_add_rejects_unsupported_providers() {
+    let dir = temp_dir("provider-guards");
+    let data = dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+
+    for raw in ["google", "gemini"] {
+        let err = run_auth_login_cmd(&data, raw, None, false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("OAuth login for `google` is not yet available")
+                && err.contains("GEMINI_API_KEY")
+                && err.contains("oms-next auth add google"),
+            "unexpected google login error for `{raw}`: {err}"
+        );
+    }
+
+    for unsupported in ["azure", "antropic", "github-copilot"] {
+        let err = add_api_key_credential(
+            &data,
+            unsupported,
+            "sk-unsupported-test-key-0123456789".to_owned(),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("does not read API keys from `agent.db`")
+                && err.contains("openai")
+                && err.contains("anthropic")
+                && err.contains("google")
+                && err.contains("openrouter")
+                && err.contains("xai"),
+            "unexpected auth add error for `{unsupported}`: {err}"
+        );
+    }
+
+    let google_meta = add_api_key_credential(
+        &data,
+        "gemini",
+        "AIzaSy-test-supported-google-key-012345".to_owned(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(google_meta.provider, ProviderId::google());
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Mock OAuth token server enforcing strict single-use refresh tokens (like `OpenAI` Codex):
+/// accepting each refresh token at most once and returning `400 invalid_grant` on any reuse.
+struct SingleUseRefreshTransport {
+    state: Mutex<(String, u64, usize)>,
+}
+
+impl SingleUseRefreshTransport {
+    fn new(initial_refresh_token: &str) -> Self {
+        Self {
+            state: Mutex::new((initial_refresh_token.to_owned(), 1, 0)),
+        }
+    }
+
+    fn request_count(&self) -> usize {
+        self.state.lock().unwrap().2
+    }
+}
+
+#[async_trait]
+impl OAuthHttpTransport for SingleUseRefreshTransport {
+    async fn send(&self, request: OAuthHttpRequest) -> Result<OAuthHttpResponse, AuthError> {
+        let body = String::from_utf8_lossy(request.body.as_slice()).into_owned();
+        // Yield briefly to maximize overlap if callers fail to serialize before calling `send`.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let mut guard = self.state.lock().unwrap();
+        guard.2 += 1;
+        let (expected_refresh, generation, _) = &mut *guard;
+        let submitted_matches = body.contains(expected_refresh.as_str());
+        if !submitted_matches {
+            let err_json = serde_json::json!({
+                "error": "invalid_grant",
+                "error_description": "refresh token has already been used"
+            });
+            return Ok(OAuthHttpResponse {
+                status: 400,
+                headers: BTreeMap::from([(
+                    "content-type".to_owned(),
+                    "application/json".to_owned(),
+                )]),
+                body: ZeroizingBytes::new(err_json.to_string().into_bytes()),
+            });
+        }
+        let gen = *generation;
+        *generation += 1;
+        let next_refresh = format!("single-use-refresh-gen-{gen}");
+        *expected_refresh = next_refresh.clone();
+        let ok_json = serde_json::json!({
+            "access_token": format!("fresh-access-token-gen-{gen}-000000"),
+            "refresh_token": next_refresh,
+            "expires_in": 3600
+        });
+        Ok(OAuthHttpResponse {
+            status: 200,
+            headers: BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]),
+            body: ZeroizingBytes::new(ok_json.to_string().into_bytes()),
+        })
+    }
+}
+
+#[tokio::test]
+async fn concurrent_sessions_serialize_single_use_oauth_refresh_with_file_lock() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let endpoint = format!("http://{addr}/v1/messages");
+
+    let server = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 8192 {
+                let read = socket.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..read]);
+            }
+            let raw = String::from_utf8_lossy(&buf);
+            let auth = raw
+                .lines()
+                .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            seen.push(auth);
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        }
+        seen
+    });
+
+    let dir = temp_dir("single-use-lock");
+    let ws = dir.join("workspace");
+    let data = dir.join("data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&data).unwrap();
+
+    let store = open_credential_store(&data, Some(&ws)).unwrap();
+    let initial = OAuthTokenSecret::new(SecretString::new("expired-access-000000").unwrap())
+        .with_refresh_token(SecretString::new("single-use-refresh-gen-0").unwrap())
+        .with_expires_at_unix_ms(1);
+    let meta = store
+        .upsert_credential(
+            &ProviderId::anthropic(),
+            &CredentialSecret::oauth(initial),
+            false,
+        )
+        .unwrap();
+    drop(store);
+
+    let transport = Arc::new(SingleUseRefreshTransport::new("single-use-refresh-gen-0"));
+    let origin = canonical_origin(&Url::parse(&endpoint).unwrap()).unwrap();
+    let make_spec = || {
+        BrokerRegistrationSpec::bearer("oms/provider-anthropic", vec![origin.clone()])
+            .with_allowed_path_prefixes(vec!["/v1/messages".to_owned()])
+            .with_allowed_methods(vec!["POST".to_owned()])
+            .with_max_redirect_policy(RedirectPolicy::DenyAll)
+            .with_oauth_header("authorization", Some("Bearer "))
+    };
+
+    // 1. Startup race: 3 independent sessions open separate stores & coordinators concurrently.
+    let mut startup_futs = Vec::new();
+    let mut epochs_list = Vec::new();
+    for idx in 1..=3_u64 {
+        let epochs = LiveEpochFence::initial();
+        let scoped = Arc::new(ScopedHttpCredentialBroker::new(epochs.clone()).unwrap());
+        epochs_list.push(epochs);
+        let data_c = data.clone();
+        let ws_c = ws.clone();
+        let spec = make_spec();
+        let transport_c = Arc::clone(&transport) as Arc<dyn OAuthHttpTransport>;
+        startup_futs.push(tokio::spawn(async move {
+            select_and_register_for_provider_id_with_transport(
+                &data_c,
+                Some(&ws_c),
+                &ProviderId::anthropic(),
+                SessionId::new(idx),
+                "claude-sonnet-4-6",
+                spec,
+                scoped,
+                Some(transport_c),
+            )
+            .await
+            .unwrap()
+            .expect("expected registered credential")
+        }));
+    }
+    let mut sessions = Vec::new();
+    for handle in startup_futs {
+        sessions.push(handle.await.unwrap());
+    }
+    assert_eq!(
+        transport.request_count(),
+        1,
+        "all 3 concurrent sessions must serialize into a single startup refresh exchange"
+    );
+
+    // 2. Mid-session race: expire the stored token and fire all 3 sessions concurrently.
+    let store2 = open_credential_store(&data, Some(&ws)).unwrap();
+    let expiring =
+        OAuthTokenSecret::new(SecretString::new("fresh-access-token-gen-1-000000").unwrap())
+            .with_refresh_token(SecretString::new("single-use-refresh-gen-1").unwrap())
+            .with_expires_at_unix_ms(1);
+    store2
+        .update_credential_secret(meta.id, &CredentialSecret::oauth(expiring))
+        .unwrap();
+    drop(store2);
+
+    let mut req_futs = Vec::new();
+    for (registered, epochs) in sessions.into_iter().zip(epochs_list.into_iter()) {
+        let endpoint_c = endpoint.clone();
+        req_futs.push(tokio::spawn(async move {
+            let current = epochs.current();
+            let req = HttpBrokerRequest {
+                method: "POST".to_owned(),
+                url: endpoint_c,
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+                secret_handle: Some(registered.handle.secret_handle.clone()),
+                credential_header: Some("authorization".to_owned()),
+                credential_prefix: Some("Bearer ".to_owned()),
+                credential_scope: Some(CredentialScope {
+                    provider_instance: "oms/provider-anthropic".to_owned(),
+                    account: registered.handle.account_affinity.clone(),
+                }),
+                redirect_policy: RedirectPolicy::DenyAll,
+                timeout_ms: 5_000,
+                lease_epoch: current.lease_epoch,
+                policy_epoch: current.policy_epoch,
+                capability_epoch: current.capability_epoch,
+            };
+            let resp = registered.broker.execute_http(req).await.unwrap();
+            assert_eq!(resp.status, 200);
+            drop(registered);
+        }));
+    }
+    for fut in req_futs {
+        fut.await.unwrap();
+    }
+
+    assert_eq!(
+        transport.request_count(),
+        2,
+        "all 3 concurrent mid-session calls must serialize into a single refresh exchange"
+    );
+    let headers = server.await.unwrap();
+    assert_eq!(headers.len(), 3);
+    for header in headers {
+        assert!(
+            header.contains("fresh-access-token-gen-2-000000"),
+            "every concurrent session must send the newly rotated token: {header}"
+        );
+    }
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn proactive_oauth_refresh_503_keeps_using_unexpired_token_while_revoked_grant_fails() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let endpoint = format!("http://{addr}/v1/messages");
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 8192 {
+            let read = socket.read(&mut chunk).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..read]);
+        }
+        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        socket.write_all(resp.as_bytes()).await.unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let dir = temp_dir("proactive-503");
+    let ws = dir.join("workspace");
+    let data = dir.join("data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&data).unwrap();
+
+    // Expire 2 minutes from now: inside Anthropic's 5-minute proactive refresh window, yet valid.
+    let now_ms = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let valid_token = "tok-still-valid-proactive-window-999999";
+    let store = open_credential_store(&data, Some(&ws)).unwrap();
+    let oauth = OAuthTokenSecret::new(SecretString::new(valid_token).unwrap())
+        .with_refresh_token(SecretString::new("refresh-tok-503").unwrap())
+        .with_expires_at_unix_ms(now_ms.saturating_add(120_000));
+    store
+        .upsert_credential(
+            &ProviderId::anthropic(),
+            &CredentialSecret::oauth(oauth),
+            false,
+        )
+        .unwrap();
+    drop(store);
+
+    let mock_oauth = Arc::new(MockOAuthTransport::new(vec![
+        // 1. Startup proactive refresh gets transient 503 -> must keep using still-valid token.
+        OAuthHttpResponse {
+            status: 503,
+            headers: BTreeMap::new(),
+            body: ZeroizingBytes::new(b"service unavailable".to_vec()),
+        },
+        // 2. Mid-session proactive refresh also gets 503 -> must still complete request.
+        OAuthHttpResponse {
+            status: 503,
+            headers: BTreeMap::new(),
+            body: ZeroizingBytes::new(b"service unavailable".to_vec()),
+        },
+        // 3. Revoked grant (`invalid_grant`) MUST fail closed even before expiry.
+        OAuthHttpResponse {
+            status: 400,
+            headers: BTreeMap::from([("content-type".to_owned(), "application/json".to_owned())]),
+            body: ZeroizingBytes::new(
+                serde_json::json!({
+                    "error": "invalid_grant",
+                    "error_description": "token revoked"
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+        },
+    ]));
+
+    let epochs = LiveEpochFence::initial();
+    let scoped = Arc::new(ScopedHttpCredentialBroker::new(epochs.clone()).unwrap());
+    let origin = canonical_origin(&Url::parse(&endpoint).unwrap()).unwrap();
+    let spec = BrokerRegistrationSpec::bearer("oms/provider-anthropic", vec![origin])
+        .with_allowed_path_prefixes(vec!["/v1/messages".to_owned()])
+        .with_allowed_methods(vec!["POST".to_owned()])
+        .with_max_redirect_policy(RedirectPolicy::DenyAll)
+        .with_oauth_header("authorization", Some("Bearer "));
+
+    let registered = select_and_register_for_provider_id_with_transport(
+        &data,
+        Some(&ws),
+        &ProviderId::anthropic(),
+        SessionId::new(11),
+        "claude-sonnet-4-6",
+        spec,
+        scoped,
+        Some(mock_oauth.clone()),
+    )
+    .await
+    .unwrap()
+    .expect("transient 503 must not block startup while token is still valid");
+
+    let current = epochs.current();
+    let make_req = || HttpBrokerRequest {
+        method: "POST".to_owned(),
+        url: endpoint.clone(),
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+        secret_handle: Some(registered.handle.secret_handle.clone()),
+        credential_header: Some("authorization".to_owned()),
+        credential_prefix: Some("Bearer ".to_owned()),
+        credential_scope: Some(CredentialScope {
+            provider_instance: "oms/provider-anthropic".to_owned(),
+            account: registered.handle.account_affinity.clone(),
+        }),
+        redirect_policy: RedirectPolicy::DenyAll,
+        timeout_ms: 5_000,
+        lease_epoch: current.lease_epoch,
+        policy_epoch: current.policy_epoch,
+        capability_epoch: current.capability_epoch,
+    };
+
+    let resp = registered.broker.execute_http(make_req()).await.unwrap();
+    assert_eq!(resp.status, 200);
+    let wire = server.await.unwrap();
+    assert!(
+        wire.contains(valid_token),
+        "expected still-valid token on wire:\n{wire}"
+    );
+
+    // Third call hits `invalid_grant` -> MUST fail closed!
+    let err = registered
+        .broker
+        .execute_http(make_req())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("invalid_grant") || err.to_string().contains("revoked"),
+        "revoked grant must fail closed: {err}"
     );
 
     drop(registered);

@@ -131,6 +131,11 @@ only_mcp = ["docs"]
 | `enable_project_config` | `false` (default) skips workspace-local `.mcp.json`, `mcp.json`, and `.oms/mcp.json` files fail-closed. Must be set in your user `config.toml` (never honored from a workspace-resident config) |
 | `only_mcp` | Optional allowlist of MCP server names permitted to connect; an empty list allows zero servers |
 
+Notes on MCP transport limits:
+- User `mcp.json` is skipped with a notice if the user config directory itself lies inside the active workspace.
+- Stdio MCP servers always run under a strict confinement policy (no network access, no subprocess spawning, read-only workspace access). Servers started via wrappers such as `npx`, `uvx`, or `docker` — and stdio servers on Windows when workspace paths are attached — cannot run inside this sandbox and are skipped with a notice.
+- HTTP/SSE MCP servers currently support at most one brokered header; servers configured with multiple headers are skipped with a notice naming the configured headers so none are dropped silently.
+
 ### Language servers and debug adapters
 
 The `lsp` and `debug` tools start programs that you install and list in `config.toml`. TOML tables must come after all other keys.
@@ -260,8 +265,8 @@ oms-next auth remove 1
 | --- | --- |
 | `auth status` | Show encrypted store path, initialization state, key fingerprint, and credential count (secret-free) |
 | `auth list` | List non-secret metadata for active credentials; accepts `--provider <id>` |
-| `auth login <provider>` | Run the OAuth 2.0 PKCE or Device-Code login flow (`anthropic`, `openai-codex`/`codex`, `github-copilot`/`copilot`, `google`, `openrouter`, `xai`); accepts `--callback-port <port>` |
-| `auth add <provider>` | Store an encrypted API key read from `--api-key-env <VAR>` or stdin (never as a CLI argument); accepts `--label <text>` |
+| `auth login <provider>` | Run the OAuth 2.0 PKCE or Device-Code login flow (`anthropic`, `openai-codex`/`codex`, `github-copilot`/`copilot`, `openrouter`, `xai`); accepts `--callback-port <port>` |
+| `auth add <provider>` | Store an encrypted API key for `openai`, `anthropic` (`claude`), `google` (`gemini`), `openrouter`, or `xai`, read from `--api-key-env <VAR>` or stdin (never as a CLI argument); accepts `--label <text>` |
 | `auth remove <id>` | Permanently remove credential `#<id>` from `agent.db` |
 
 All `auth` commands accept `--data-dir <dir>` (falling back to `data_dir` in `config.toml`, then the default data directory).

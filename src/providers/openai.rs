@@ -294,6 +294,40 @@ pub(super) async fn build_openai_provider(
         Vec::new()
     };
 
+    // Codex Responses targets the ChatGPT backend and uses ONLY stored `openai-codex` OAuth
+    // credentials — never an `OPENAI_API_KEY` from the environment.
+    if api_kind == OpenAiApiKind::CodexResponses {
+        #[cfg(feature = "auth")]
+        {
+            if let Some(built) = build_codex_provider_from_auth(
+                spec,
+                epochs,
+                store,
+                session_id,
+                data_dir,
+                exposed_workspace,
+                system_instructions,
+                &resolved_endpoint,
+            )
+            .await?
+            {
+                return Ok(built);
+            }
+            return Err(
+                "missing credentials for OpenAI Codex endpoint: authenticate with `oms-next auth login openai-codex` (Codex Responses uses stored OAuth login rather than OPENAI_API_KEY)"
+                    .to_owned(),
+            );
+        }
+        #[cfg(not(feature = "auth"))]
+        {
+            let _ = (data_dir, exposed_workspace, allowed_paths);
+            return Err(
+                "OpenAI Codex Responses endpoint requires the `auth` module and a stored `openai-codex` OAuth login"
+                    .to_owned(),
+            );
+        }
+    }
+
     let (redactor, secret_handle, affinity, broker): (
         _,
         SecretHandleId,
@@ -320,23 +354,6 @@ pub(super) async fn build_openai_provider(
     } else {
         #[cfg(feature = "auth")]
         {
-            if api_kind == OpenAiApiKind::CodexResponses {
-                if let Some(built) = build_codex_provider_from_auth(
-                    spec,
-                    epochs.clone(),
-                    store.clone(),
-                    session_id,
-                    data_dir,
-                    exposed_workspace,
-                    system_instructions.clone(),
-                    &resolved_endpoint,
-                )
-                .await?
-                {
-                    return Ok(built);
-                }
-            }
-
             let redactor = build_redactor_for_secrets(&[])?;
             let scoped = build_http_broker(epochs.clone(), &redactor, None)?;
             if let Some(registered) = crate::auth::select_and_register_provider_credential(
@@ -410,27 +427,10 @@ pub(super) async fn build_openai_provider(
 
     let any_provider = match api_kind {
         OpenAiApiKind::CodexResponses => {
-            let mut cfg = CodexResponsesConfig::with_endpoint(
-                resolved_endpoint,
-                spec.model_id.clone(),
-                affinity,
-                secret_handle,
-            )
-            .with_redirect_policy(RedirectPolicy::DenyAll);
-            cfg.instructions_override = system_instructions;
-            if !spec.thinking_effort.eq_ignore_ascii_case("off")
-                && !spec.thinking_effort.eq_ignore_ascii_case("none")
-                && !spec.thinking_effort.trim().is_empty()
-            {
-                cfg.reasoning_effort = Some(spec.thinking_effort.trim().to_owned());
-            }
-            let provider = CodexResponsesProvider::new(cfg, broker)
-                .map_err(|error| format!("failed to construct CodexResponsesProvider: {error}"))?
-                .with_epoch_provider(epoch_provider)
-                .with_replay_store(replay_store)
-                .with_contribution_resolver(contributions)
-                .with_image_resolver(image_resolver);
-            AnyOpenAiProvider::CodexResponses(provider)
+            return Err(
+                "OpenAI Codex Responses endpoint requires a stored `openai-codex` OAuth login"
+                    .to_owned(),
+            );
         }
         OpenAiApiKind::ChatCompletions => {
             let mut cfg = OpenAiChatCompletionsConfig::new(
@@ -512,6 +512,24 @@ async fn build_codex_provider_from_auth(
     system_instructions: Option<String>,
     codex_endpoint: &str,
 ) -> OmsResult<Option<BuiltProvider>> {
+    // Check whether an `openai-codex` credential exists BEFORE validating `codex_endpoint`, so a
+    // user targeting a local `OPENAI_BASE_URL` without a key sees a missing-key error rather than
+    // a Codex-endpoint refusal.
+    let Some(existing) = crate::auth::open_existing_credential_store(data_dir, exposed_workspace)?
+    else {
+        return Ok(None);
+    };
+    let has_codex = !existing
+        .list_metadata(Some(&ProviderId::openai_codex()))
+        .map_err(|error| {
+            format!("failed querying `openai-codex` credentials in agent.db: {error}")
+        })?
+        .is_empty();
+    drop(existing);
+    if !has_codex {
+        return Ok(None);
+    }
+
     let redactor = build_redactor_for_secrets(&[])?;
     let scoped = build_http_broker(epochs.clone(), &redactor, None)?;
     let broker_spec = codex_broker_registration_spec(codex_endpoint)?;
@@ -868,6 +886,179 @@ mod tests {
             .args([
                 "--exact",
                 "providers::openai::tests::openai_and_codex_oms_auth_build_providers_and_auto_redact_secrets",
+                "--nocapture",
+            ])
+            .env(PROBE_ENV, "1")
+            .env_remove("OPENAI_API_KEY")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "stdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn codex_endpoint_uses_codex_login_over_openai_api_key_and_local_url_reports_missing_key() {
+        const PROBE_ENV: &str = "OMS_NEXT_TEST_CODEX_VS_OPENAI_ENV";
+
+        if std::env::var_os(PROBE_ENV).is_some() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let dir = std::env::temp_dir()
+                    .join(format!("oms-next-codex-env-{}-{nanos}", std::process::id()));
+                let ws = dir.join("workspace");
+                let data_codex = dir.join("data-codex");
+                let data_empty = dir.join("data-empty");
+                std::fs::create_dir_all(&ws).unwrap();
+                std::fs::create_dir_all(&data_codex).unwrap();
+                std::fs::create_dir_all(&data_empty).unwrap();
+
+                // 1. Even with OPENAI_API_KEY set in env, targeting Codex endpoint MUST use the
+                //    stored `openai-codex` OAuth login instead of sending OPENAI_API_KEY.
+                let raw_codex = "eyJhbGciOiJSUzI1NiJ9.codex-wins-over-api-key-112233.sig";
+                let auth_store =
+                    crate::auth::open_credential_store(&data_codex, Some(&ws)).unwrap();
+                let secret = oms_auth::CredentialSecret::oauth(
+                    oms_auth::OAuthTokenSecret::new(
+                        oms_auth::SecretString::new(raw_codex).unwrap(),
+                    )
+                    .with_account_id("acct-codex-override"),
+                );
+                auth_store
+                    .upsert_credential(&ProviderId::openai_codex(), &secret, false)
+                    .unwrap();
+                drop(auth_store);
+
+                let store = SqliteSessionStore::open(data_codex.join("sessions.sqlite")).unwrap();
+                let codex_spec = ResolvedProviderSpec {
+                    kind: super::super::ProviderKind::OpenAi,
+                    provider_id: "openai".to_owned(),
+                    model_id: "gpt-5-codex".to_owned(),
+                    display_name: "openai/gpt-5-codex".to_owned(),
+                    endpoint_url: DEFAULT_CODEX_RESPONSES_ENDPOINT.to_owned(),
+                    thinking_effort: "off".to_owned(),
+                    context_window_tokens: 256_000,
+                    source: "oms-auth:agent.db".to_owned(),
+                    from_oms_catalog: false,
+                };
+                let built = build_openai_provider(
+                    &codex_spec,
+                    LiveEpochFence::initial(),
+                    store,
+                    SessionId::new(1),
+                    &data_codex,
+                    Some(&ws),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    built
+                        .redactor
+                        .redact_bytes(format!("codex={raw_codex}").as_bytes()),
+                    b"codex=[REDACTED]"
+                );
+                drop(built);
+
+                std::fs::remove_dir_all(&dir).unwrap();
+            });
+            return;
+        }
+
+        // Sub-case A: OPENAI_API_KEY present + Codex endpoint -> uses stored Codex login.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "providers::openai::tests::codex_endpoint_uses_codex_login_over_openai_api_key_and_local_url_reports_missing_key",
+                "--nocapture",
+            ])
+            .env(PROBE_ENV, "1")
+            .env("OPENAI_API_KEY", "sk-should-not-go-to-chatgpt-com-999999")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "stdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn local_openai_endpoint_without_key_or_codex_login_reports_missing_credentials() {
+        const PROBE_ENV: &str = "OMS_NEXT_TEST_LOCAL_OPENAI_MISSING_KEY";
+
+        if std::env::var_os(PROBE_ENV).is_some() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let dir = std::env::temp_dir().join(format!(
+                    "oms-next-local-openai-{}-{nanos}",
+                    std::process::id()
+                ));
+                let ws = dir.join("workspace");
+                let data = dir.join("data");
+                std::fs::create_dir_all(&ws).unwrap();
+                std::fs::create_dir_all(&data).unwrap();
+
+                let store = SqliteSessionStore::open(data.join("sessions.sqlite")).unwrap();
+                let local_spec = ResolvedProviderSpec {
+                    kind: super::super::ProviderKind::OpenAi,
+                    provider_id: "openai".to_owned(),
+                    model_id: "local-model".to_owned(),
+                    display_name: "openai/local-model".to_owned(),
+                    endpoint_url: "http://127.0.0.1:18080/v1/responses".to_owned(),
+                    thinking_effort: "off".to_owned(),
+                    context_window_tokens: 128_000,
+                    source: "env:OPENAI_BASE_URL".to_owned(),
+                    from_oms_catalog: false,
+                };
+                let Err(err) = build_openai_provider(
+                    &local_spec,
+                    LiveEpochFence::initial(),
+                    store,
+                    SessionId::new(1),
+                    &data,
+                    Some(&ws),
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                else {
+                    panic!("expected missing credentials error for local OpenAI endpoint");
+                };
+                assert!(
+                    err.contains("missing credentials for `openai` provider"),
+                    "must report missing credentials rather than Codex endpoint refusal: {err}"
+                );
+                std::fs::remove_dir_all(&dir).unwrap();
+            });
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "providers::openai::tests::local_openai_endpoint_without_key_or_codex_login_reports_missing_credentials",
                 "--nocapture",
             ])
             .env(PROBE_ENV, "1")

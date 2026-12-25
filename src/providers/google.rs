@@ -126,7 +126,7 @@ pub(super) async fn build_google_provider(
             .await?
             else {
                 return Err(
-                    "missing credentials for `google` provider: set GEMINI_API_KEY, GOOGLE_API_KEY, or GOOGLE_OAUTH_ACCESS_TOKEN (or authenticate with `oms-next auth login google` / `oms-next auth add google`)"
+                    "missing credentials for `google` provider: set GEMINI_API_KEY, GOOGLE_API_KEY, or GOOGLE_OAUTH_ACCESS_TOKEN (or store an API key with `oms-next auth add google`)"
                         .to_owned(),
                 );
             };

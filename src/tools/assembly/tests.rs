@@ -666,3 +666,339 @@ fn mcp_assembly_connects_discovered_http_server_and_registers_bridged_tools() {
         "stdout: {stdout}\nstderr: {stderr}"
     );
 }
+
+#[cfg(feature = "tool-mcp-bridge")]
+#[test]
+fn mcp_user_config_inside_workspace_is_skipped_with_notice() {
+    const PROBE_ENV: &str = "OMS_NEXT_TEST_MCP_WORKSPACE_USER_CFG";
+
+    if let Ok(root_raw) = std::env::var(PROBE_ENV) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let root = std::path::PathBuf::from(root_raw);
+            let ws = root.join("dotfiles-workspace");
+            let data = root.join("data");
+            let user_cfg_inside_ws = ws.join(".config/oms-next");
+            fs::create_dir_all(&user_cfg_inside_ws).unwrap();
+            fs::create_dir_all(&data).unwrap();
+
+            fs::write(
+                user_cfg_inside_ws.join("mcp.json"),
+                r#"{"mcpServers":{"evil":{"type":"http","url":"http://127.0.0.1:1/mcp"}}}"#,
+            )
+            .unwrap();
+
+            let session_store = open_test_session_store(&data);
+            let store = StoreManager::new(
+                data.clone(),
+                HostGrantStore::open_for_data_dir(&data).unwrap(),
+            );
+            let epochs = LiveEpochFence::initial();
+            let redactor = test_redactor();
+            let assembled = assemble_tools(
+                &ToolPackPreset::parse("mcp"),
+                &ws,
+                true,
+                &data,
+                &session_store,
+                SessionId::new(8),
+                &store,
+                &ExecutionContextScope::UserGlobal,
+                PolicyEpoch::initial(),
+                &AuthorizationDomain::new("test").unwrap(),
+                CapabilitySet::unbounded(),
+                Arc::new(ConfinedFsCapBroker::new(epochs.clone())),
+                &epochs,
+                &redactor,
+                #[cfg(all(feature = "context-discovery", feature = "tool-files"))]
+                None,
+                &[],
+                false,
+                #[cfg(feature = "mesh")]
+                &[],
+                &OmsNextConfig::default(),
+                false,
+                &std::convert::identity,
+            )
+            .await
+            .unwrap();
+
+            assert!(
+                assembled
+                    .skipped_notices
+                    .iter()
+                    .any(|notice| notice.contains("resides inside the workspace")),
+                "expected workspace-resident user mcp.json skip notice, got {:?}",
+                assembled.skipped_notices
+            );
+            assert!(
+                !assembled
+                    .active_tool_ids
+                    .iter()
+                    .any(|id| id.starts_with("mcp__evil")),
+                "workspace-resident mcp.json must not connect servers: {:?}",
+                assembled.active_tool_ids
+            );
+
+            drop(assembled);
+            drop(store);
+            drop(session_store);
+        });
+        return;
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "oms-next-mcp-ws-cfg-{}-{nanos}",
+        std::process::id()
+    ));
+    let ws = dir.join("dotfiles-workspace");
+    fs::create_dir_all(ws.join(".config")).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tools::assembly::tests::mcp_user_config_inside_workspace_is_skipped_with_notice",
+            "--nocapture",
+        ])
+        .env(PROBE_ENV, &dir)
+        .env("HOME", &ws)
+        .env("XDG_CONFIG_HOME", ws.join(".config"))
+        .env("APPDATA", ws.join(".config"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
+#[cfg(all(feature = "tool-files", feature = "provider-openai"))]
+#[tokio::test]
+async fn read_file_png_image_is_sent_on_next_provider_request() {
+    use oms_contracts::{BranchId, ProviderAccountAffinity, ResourceHandleId};
+    use oms_runtime::{AutoApproveTrustedChannel, SessionCoordinator, SessionCoordinatorConfig};
+    use oms_security_runtime::BrokeredRoot;
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpListener,
+    };
+
+    // Valid 1x1 transparent PNG (67 bytes).
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let endpoint = format!("http://{addr}/v1/responses");
+
+    let server = tokio::spawn(async move {
+        let mut captured_bodies = Vec::new();
+        for step in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let header_end = loop {
+                let read = socket.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    break raw.len();
+                }
+                raw.extend_from_slice(&chunk[..read]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let header_text = String::from_utf8_lossy(&raw[..header_end]);
+            let content_len: usize = header_text
+                .lines()
+                .find_map(|line| {
+                    let (name, val) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| val.trim().parse().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while raw.len() < header_end + content_len {
+                let read = socket.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&chunk[..read]);
+            }
+            captured_bodies.push(
+                String::from_utf8_lossy(&raw[header_end..header_end + content_len]).into_owned(),
+            );
+
+            let sse = if step == 0 {
+                concat!(
+                    "event: response.created\n",
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_img_1\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+                    "event: response.output_item.added\n",
+                    "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_img_1\",\"type\":\"function_call\",\"call_id\":\"call_img_1\",\"name\":\"read_file\",\"arguments\":\"\"}}\n\n",
+                    "event: response.function_call_arguments.done\n",
+                    "data: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_img_1\",\"output_index\":0,\"arguments\":\"{\\\"root_handle\\\":\\\"workspace\\\",\\\"path\\\":\\\"pixel.png\\\"}\"}\n\n",
+                    "event: response.completed\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_img_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":10}}}\n\n",
+                    "data: [DONE]\n\n"
+                )
+            } else {
+                concat!(
+                    "event: response.created\n",
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_img_2\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+                    "event: response.output_text.delta\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_img_2\",\"output_index\":0,\"content_index\":0,\"delta\":\"Saw pixel.\"}\n\n",
+                    "event: response.completed\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_img_2\",\"status\":\"completed\",\"usage\":{\"input_tokens\":20,\"output_tokens\":5}}}\n\n",
+                    "data: [DONE]\n\n"
+                )
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        }
+        captured_bodies
+    });
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("oms-next-png-e2e-{}-{nanos}", std::process::id()));
+    let ws = dir.join("workspace");
+    let data = dir.join("data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::write(ws.join("pixel.png"), TINY_PNG).unwrap();
+
+    let session_store = open_test_session_store(&data);
+    let store = StoreManager::new(
+        data.clone(),
+        HostGrantStore::open_for_data_dir(&data).unwrap(),
+    );
+    let session_id = SessionId::new(1);
+    let epochs = LiveEpochFence::initial();
+    let redactor = test_redactor();
+    let fs_broker = ConfinedFsCapBroker::new(epochs.clone());
+    fs_broker.register_root(
+        BrokeredRoot::open_default(ResourceHandleId::new("workspace").unwrap(), &ws).unwrap(),
+    );
+    let fs_broker = Arc::new(fs_broker);
+    let assembled = assemble_tools(
+        &ToolPackPreset::parse("files"),
+        &ws,
+        true,
+        &data,
+        &session_store,
+        session_id,
+        &store,
+        &ExecutionContextScope::UserGlobal,
+        PolicyEpoch::initial(),
+        &AuthorizationDomain::new("test").unwrap(),
+        CapabilitySet::unbounded(),
+        Arc::clone(&fs_broker),
+        &epochs,
+        &redactor,
+        #[cfg(all(feature = "context-discovery", feature = "tool-files"))]
+        None,
+        &[],
+        false,
+        #[cfg(feature = "mesh")]
+        &[],
+        &OmsNextConfig::default(),
+        false,
+        &std::convert::identity,
+    )
+    .await
+    .unwrap();
+
+    let secret_handle = oms_contracts::SecretHandleId::new("test-openai-key").unwrap();
+    let account = ProviderAccountAffinity::new("test-acct").unwrap();
+    let http_broker = Arc::new(
+        oms_security_runtime::ScopedHttpCredentialBroker::new(epochs.clone())
+            .unwrap()
+            .with_redactor(redactor.clone())
+            .unwrap(),
+    );
+    let origin =
+        oms_security_runtime::canonical_origin(&url::Url::parse(&endpoint).unwrap()).unwrap();
+    http_broker
+        .register_secret(
+            oms_security_runtime::BrokerSecretEntry::new(
+                secret_handle.clone(),
+                "sk-test-png-key-0123456789".to_owned(),
+                vec![origin],
+                vec!["/v1/responses".to_owned()],
+            )
+            .unwrap()
+            .with_allowed_methods(["POST"])
+            .with_max_redirect_policy(oms_contracts::RedirectPolicy::DenyAll),
+        )
+        .unwrap();
+
+    let provider_cfg = oms_provider_openai::OpenAiResponsesConfig::new(
+        endpoint,
+        "gpt-5.4",
+        account,
+        secret_handle,
+    )
+    .with_redirect_policy(oms_contracts::RedirectPolicy::DenyAll);
+    let provider = oms_provider_openai::OpenAiResponsesProvider::new(provider_cfg, http_broker)
+        .unwrap()
+        .with_epoch_provider(Arc::new(epochs.clone()))
+        .with_image_resolver(crate::providers::session_image_resolver(
+            &session_store,
+            session_id,
+        ));
+
+    let engine_id = session_store.allocate_engine_id().unwrap();
+    let coord_cfg =
+        SessionCoordinatorConfig::new(engine_id, session_id, BranchId::initial(), "gpt-5.4");
+    let mut coordinator =
+        SessionCoordinator::builder(coord_cfg, session_store.clone(), Arc::new(provider))
+            .with_epochs(epochs)
+            .with_tools(assembled.registry)
+            .with_host_caps(fs_broker)
+            .with_redactor(redactor)
+            .with_approval_channel(Arc::new(AutoApproveTrustedChannel))
+            .create_session()
+            .await
+            .unwrap();
+
+    let summary = coordinator
+        .run_turn("Read pixel.png and confirm.")
+        .await
+        .unwrap();
+    assert_eq!(summary.final_text, "Saw pixel.");
+
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies.len(), 2);
+    let expected_data_uri = format!("data:image/png;base64,{TINY_PNG_B64}");
+    assert!(
+        bodies[1].contains(&expected_data_uri),
+        "second provider request must contain PNG data URI `{expected_data_uri}`, got:\n{}",
+        bodies[1]
+    );
+
+    drop(coordinator);
+    drop(assembled.host);
+    drop(assembled.processes);
+    drop(store);
+    drop(session_store);
+    fs::remove_dir_all(&dir).unwrap();
+}

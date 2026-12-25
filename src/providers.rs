@@ -79,6 +79,8 @@ use oms_storage_sqlite::SqliteSessionStore;
 pub(crate) use self::discovery::{aws_credential_process_allowed, non_empty_env};
 #[cfg(feature = "observer-observational")]
 pub(crate) use self::endpoints::hide_url_secrets;
+#[cfg(all(test, feature = "tool-files", feature = "provider-openai"))]
+pub(crate) use self::replay::session_image_resolver;
 pub(crate) use self::resolution::{ResolvedProviderSpec, ResolvedTarget, resolve_target};
 #[cfg(any(feature = "frontend-tui", feature = "mesh"))]
 pub(crate) use self::switch::choose_model;

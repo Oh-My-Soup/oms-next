@@ -96,6 +96,7 @@ impl TestWorker {
             approval_mode_override: None,
             explicit_store_modules: Vec::new(),
             oms_agent_dir: Some(dir.clone()),
+            context_home_dir: Some(dir.join("home")),
             mesh: MeshOptions::default(),
         };
         let (update_tx, updates) = mpsc::channel(1024);
