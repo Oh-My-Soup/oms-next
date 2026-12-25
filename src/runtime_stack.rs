@@ -51,9 +51,14 @@ use tokio::sync::broadcast;
 pub use self::launch_options::{
     GoalLaunchBudget, RuntimeLaunchOptions, parse_duration_ms_flag, parse_usd_micros_flag,
 };
+#[cfg(all(
+    feature = "middleware-core",
+    any(feature = "tool-lsp", feature = "tool-board")
+))]
+use self::middleware::core_middleware_identity;
 #[cfg(feature = "middleware-core")]
 use self::middleware::{
-    MiddlewareBlobResolvers, build_goal_tool, connect_core_middlewares, core_middleware_identity,
+    CompanionMiddlewares, MiddlewareBlobResolvers, build_goal_tool, connect_core_middlewares,
 };
 #[cfg(any(
     feature = "frontend-acp",
@@ -761,10 +766,12 @@ async fn try_build_runtime_stack(
         &active_descriptors,
         &opts.data_dir,
         expose_workspace_root.then_some(opts.workspace.as_path()),
-        #[cfg(feature = "tool-lsp")]
-        lsp_writethrough.clone(),
-        #[cfg(feature = "tool-board")]
-        board_guard.clone(),
+        &CompanionMiddlewares {
+            #[cfg(feature = "tool-lsp")]
+            lsp_writethrough: lsp_writethrough.clone(),
+            #[cfg(feature = "tool-board")]
+            board_guard: board_guard.clone(),
+        },
         &mut assembled.skipped_notices,
     )?;
     #[cfg(feature = "middleware-core")]

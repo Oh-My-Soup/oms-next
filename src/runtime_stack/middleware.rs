@@ -433,26 +433,27 @@ pub(super) struct ConnectedCoreMiddlewares {
     pub(super) prewalk: Option<Arc<PrewalkController>>,
 }
 
+/// Optional companion Slot 5 middlewares wired alongside `ModeGateMiddleware` / `TtsrRuleEngine`.
+#[derive(Default)]
+pub(super) struct CompanionMiddlewares {
+    #[cfg(feature = "tool-lsp")]
+    pub(super) lsp_writethrough: Option<Arc<oms_middleware_core::LspWritethroughMiddleware>>,
+    #[cfg(feature = "tool-board")]
+    pub(super) board_guard: Option<Arc<oms_middleware_core::BoardWriteGuardMiddleware>>,
+}
+
 /// Attach `ModeGateMiddleware`, user + workspace `TtsrRuleEngine`s, optional `PrewalkController`,
 /// optional `LspWritethroughMiddleware`, and optional `BoardWriteGuardMiddleware` to `builder`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal assembly helper taking optional companion middleware handles"
-)]
 pub(super) fn connect_core_middlewares(
     mut builder: SessionCoordinatorBuilder,
     mode: ExecutionModeChoice,
     active_descriptors: &[ToolDescriptor],
     data_dir: &Path,
     workspace: Option<&Path>,
-    #[cfg(feature = "tool-lsp")] lsp_writethrough: Option<
-        Arc<oms_middleware_core::LspWritethroughMiddleware>,
-    >,
-    #[cfg(feature = "tool-board")] board_guard: Option<
-        Arc<oms_middleware_core::BoardWriteGuardMiddleware>,
-    >,
+    companions: &CompanionMiddlewares,
     notices: &mut Vec<String>,
 ) -> OmsResult<ConnectedCoreMiddlewares> {
+    let _ = companions;
     let (mw_module_id, mw_identity) = core_middleware_identity()?;
     let agent_mode = match mode {
         ExecutionModeChoice::Normal => AgentMode::Normal,
@@ -490,12 +491,12 @@ pub(super) fn connect_core_middlewares(
     };
 
     #[cfg(feature = "tool-lsp")]
-    if let Some(lsp_mw) = lsp_writethrough {
-        builder = builder.with_middleware(lsp_mw as Arc<dyn Middleware>);
+    if let Some(lsp_mw) = &companions.lsp_writethrough {
+        builder = builder.with_middleware(Arc::clone(lsp_mw) as Arc<dyn Middleware>);
     }
     #[cfg(feature = "tool-board")]
-    if let Some(board_mw) = board_guard {
-        builder = builder.with_middleware(board_mw as Arc<dyn Middleware>);
+    if let Some(board_mw) = &companions.board_guard {
+        builder = builder.with_middleware(Arc::clone(board_mw) as Arc<dyn Middleware>);
     }
 
     Ok(ConnectedCoreMiddlewares {

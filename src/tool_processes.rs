@@ -65,13 +65,23 @@ impl ToolProcesses {
     /// If a process could not be killed. All others are still stopped.
     #[cfg_attr(
         not(any(
-            feature = "tool-browser",
             feature = "tool-dap",
             feature = "tool-lsp",
             feature = "tool-mcp-bridge"
         )),
         expect(
             unused_variables,
+            reason = "only lsp, dap, and mcp-bridge track per-session handles"
+        )
+    )]
+    #[cfg_attr(
+        not(any(
+            feature = "tool-browser",
+            feature = "tool-dap",
+            feature = "tool-lsp",
+            feature = "tool-mcp-bridge"
+        )),
+        expect(
             clippy::unused_async,
             clippy::unused_async_trait_impl,
             reason = "without these tools there is nothing to stop"

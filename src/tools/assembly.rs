@@ -143,14 +143,18 @@ use serde_json::Value;
 #[cfg(feature = "context-discovery")]
 use super::assembly_ext::append_planned_ext_tool_ids;
 #[cfg(feature = "tool-files")]
-use super::assembly_ext::register_files_pack;
+use super::assembly_ext::{FilesPackContext, register_files_pack};
 #[cfg(feature = "tool-board")]
 use super::board_database;
 #[cfg(feature = "tool-mcp-bridge")]
 use super::mcp;
 #[cfg(feature = "tool-web")]
 use super::web;
-use super::{all_tool_infos, assembly_ext::register_extension_pack, normalize_tool_pack_name};
+use super::{
+    all_tool_infos,
+    assembly_ext::{ExtensionPackContext, register_extension_pack},
+    normalize_tool_pack_name,
+};
 #[cfg(any(
     feature = "a2a",
     feature = "async-jobs",
@@ -218,32 +222,6 @@ pub(crate) fn has_tool_pack(preset: &ToolPackPreset, pack: &str) -> bool {
 /// Compute expected static tool IDs for `preset` without side effects so workspace context
 /// discovery can render `# Tool Inventory` before provider construction.
 #[cfg(feature = "context-discovery")]
-#[cfg_attr(
-    not(any(
-        feature = "a2a",
-        feature = "async-jobs",
-        feature = "mesh",
-        feature = "middleware-advanced",
-        feature = "tool-ast",
-        feature = "tool-board",
-        feature = "tool-browser",
-        feature = "tool-dap",
-        feature = "tool-desktop",
-        feature = "tool-docs",
-        feature = "tool-edit",
-        feature = "tool-eval",
-        feature = "tool-files",
-        feature = "tool-forge",
-        feature = "tool-git",
-        feature = "tool-interact",
-        feature = "tool-lsp",
-        feature = "tool-re-disasm",
-        feature = "tool-shell",
-        feature = "tool-ssh",
-        feature = "tool-web"
-    )),
-    expect(unused_mut, reason = "no static tool packs are compiled in this build")
-)]
 pub(crate) fn planned_tool_ids(
     preset: &ToolPackPreset,
     expose_workspace_root: bool,
@@ -693,16 +671,18 @@ pub(crate) async fn assemble_tools(
                 register_files_pack(
                     &mut registry,
                     adapt,
-                    session_store,
-                    session_id,
-                    #[cfg(feature = "context-discovery")]
-                    context_uri_resolver.as_ref(),
-                    #[cfg(feature = "tool-edit")]
-                    edit_requested,
-                    #[cfg(feature = "tool-edit")]
-                    &edit_store,
-                    #[cfg(feature = "tool-ssh")]
-                    shared_ssh_tool.as_ref(),
+                    &FilesPackContext {
+                        session_store,
+                        session_id,
+                        #[cfg(feature = "context-discovery")]
+                        context_uri_resolver: context_uri_resolver.as_ref(),
+                        #[cfg(feature = "tool-edit")]
+                        edit_requested,
+                        #[cfg(feature = "tool-edit")]
+                        edit_store: &edit_store,
+                        #[cfg(feature = "tool-ssh")]
+                        ssh_tool: shared_ssh_tool.as_ref(),
+                    },
                 )?;
             }
             #[cfg(feature = "tool-edit")]
@@ -863,12 +843,14 @@ pub(crate) async fn assemble_tools(
                 other,
                 &mut registry,
                 adapt,
-                workspace,
-                data_dir,
-                auth_domain,
-                epochs,
-                redactor,
-                &mut skipped_notices,
+                ExtensionPackContext {
+                    workspace,
+                    data_dir,
+                    auth_domain,
+                    epochs,
+                    redactor,
+                    skipped_notices: &mut skipped_notices,
+                },
             )?,
         }
     }

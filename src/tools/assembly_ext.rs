@@ -119,30 +119,34 @@ pub(super) fn append_planned_ext_tool_ids(pack: &str, ids: &mut BTreeSet<String>
     }
 }
 
+/// Session context passed to [`register_files_pack`].
+#[cfg(feature = "tool-files")]
+pub(super) struct FilesPackContext<'a> {
+    pub(super) session_store: &'a SqliteSessionStore,
+    pub(super) session_id: SessionId,
+    #[cfg(feature = "context-discovery")]
+    pub(super) context_uri_resolver: Option<&'a Arc<dyn oms_tool_files::InternalUriResolver>>,
+    #[cfg(feature = "tool-edit")]
+    pub(super) edit_requested: bool,
+    #[cfg(feature = "tool-edit")]
+    pub(super) edit_store: &'a oms_tool_edit::EditStore,
+    #[cfg(feature = "tool-ssh")]
+    pub(super) ssh_tool: Option<&'a Arc<oms_tool_ssh::SshTool>>,
+}
+
 /// Register the read-only `oms-tool-files` suite (`read_file`, `list_dir`, `grep`, `glob`,
 /// `tree`), wiring image blob recording, internal URI resolution, `EditStore` provenance, and
 /// `ssh://`/TRAMP remote URI support when those companion features are compiled.
 #[cfg(feature = "tool-files")]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal assembly helper receiving session context from assemble_tools"
-)]
 pub(super) fn register_files_pack(
     registry: &mut ToolRegistry,
     adapt: Adapt<'_>,
-    session_store: &SqliteSessionStore,
-    session_id: SessionId,
-    #[cfg(feature = "context-discovery")] context_uri_resolver: Option<
-        &Arc<dyn oms_tool_files::InternalUriResolver>,
-    >,
-    #[cfg(feature = "tool-edit")] edit_requested: bool,
-    #[cfg(feature = "tool-edit")] edit_store: &oms_tool_edit::EditStore,
-    #[cfg(feature = "tool-ssh")] ssh_tool: Option<&Arc<oms_tool_ssh::SshTool>>,
+    ctx: &FilesPackContext<'_>,
 ) -> OmsResult<()> {
     use oms_sdk::Tool;
 
-    let img_store = session_store.clone();
-    let img_scope = session_blob_scope(session_id);
+    let img_store = ctx.session_store.clone();
+    let img_scope = session_blob_scope(ctx.session_id);
     let image_recorder: oms_tool_files::ImageBlobRecorder =
         Arc::new(move |expected_ref, _media_type, bytes| {
             let digest = ContentDigest::sha256_of(bytes);
@@ -156,8 +160,8 @@ pub(super) fn register_files_pack(
         });
 
     #[cfg(feature = "tool-edit")]
-    let read_observer = edit_requested.then(|| {
-        let reads = edit_store.clone();
+    let read_observer = ctx.edit_requested.then(|| {
+        let reads = ctx.edit_store.clone();
         Arc::new(
             move |path: &str, lf_text: &str, displayed: Option<&[u32]>| {
                 reads.record_read(path, lf_text, displayed);
@@ -176,37 +180,40 @@ pub(super) fn register_files_pack(
         read_builder
     };
     #[cfg(feature = "context-discovery")]
-    let read_builder = if let Some(resolver) = context_uri_resolver {
+    let read_builder = if let Some(resolver) = ctx.context_uri_resolver {
         read_builder.with_uri_resolver(Arc::clone(resolver))
     } else {
         read_builder
     };
-    let mut read_tool: Arc<dyn Tool> = Arc::new(read_builder);
-
-    let mut list_tool: Arc<dyn Tool> = Arc::new(oms_tool_files::ListDirTool);
+    let read_tool: Arc<dyn Tool> = Arc::new(read_builder);
+    let list_tool: Arc<dyn Tool> = Arc::new(oms_tool_files::ListDirTool);
 
     #[cfg(feature = "tool-ssh")]
-    if let Some(ssh) = ssh_tool {
-        read_tool = Arc::new(SshUriFileTool::new(
-            read_tool,
-            Arc::clone(ssh),
-            SshUriOp::ReadFile,
-        ));
-        list_tool = Arc::new(SshUriFileTool::new(
-            list_tool,
-            Arc::clone(ssh),
-            SshUriOp::ListDir,
-        ));
-    }
+    let (read_tool, list_tool): (Arc<dyn Tool>, Arc<dyn Tool>) = if let Some(ssh) = ctx.ssh_tool {
+        (
+            Arc::new(SshUriFileTool::new(
+                read_tool,
+                Arc::clone(ssh),
+                SshUriOp::ReadFile,
+            )),
+            Arc::new(SshUriFileTool::new(
+                list_tool,
+                Arc::clone(ssh),
+                SshUriOp::ListDir,
+            )),
+        )
+    } else {
+        (read_tool, list_tool)
+    };
 
     register(registry, adapt, "read_file", read_tool)?;
     register(registry, adapt, "list_dir", list_tool)?;
 
-    let mut grep_tool = oms_tool_files::GrepTool::new();
+    let grep_tool = oms_tool_files::GrepTool::new();
     #[cfg(feature = "tool-edit")]
-    if edit_requested {
-        let reads = edit_store.clone();
-        grep_tool = grep_tool.with_provenance_recorder(Arc::new(move |record| {
+    let grep_tool = if ctx.edit_requested {
+        let reads = ctx.edit_store.clone();
+        grep_tool.with_provenance_recorder(Arc::new(move |record| {
             if let Some(snapshot) = &record.snapshot {
                 reads.record_read(
                     record.relative_path.as_str(),
@@ -214,8 +221,10 @@ pub(super) fn register_files_pack(
                     Some(&record.seen_lines),
                 );
             }
-        }));
-    }
+        }))
+    } else {
+        grep_tool
+    };
     register(registry, adapt, "grep", Arc::new(grep_tool))?;
     register(
         registry,
@@ -232,12 +241,18 @@ pub(super) fn register_files_pack(
     Ok(())
 }
 
-/// Register one of the opt-in extension tool packs (`git`, `forge`, `ast`, `docs`, `eval`,
+/// Session context passed to [`register_extension_pack`].
+pub(super) struct ExtensionPackContext<'a> {
+    pub(super) workspace: &'a Path,
+    pub(super) data_dir: &'a Path,
+    pub(super) auth_domain: &'a AuthorizationDomain,
+    pub(super) epochs: &'a LiveEpochFence,
+    pub(super) redactor: &'a StreamingLiteralRedactor,
+    pub(super) skipped_notices: &'a mut Vec<String>,
+}
+
+/// Register one of the opt-in extension tool packs (`a2a`, `git`, `forge`, `ast`, `docs`, `eval`,
 /// `interact`, `async-jobs`, `middleware-advanced`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal assembly helper receiving session context from assemble_tools"
-)]
 #[cfg_attr(
     not(any(
         feature = "a2a",
@@ -255,41 +270,30 @@ pub(super) fn register_files_pack(
         reason = "returns registration errors when opt-in extension features are compiled"
     )
 )]
-#[cfg_attr(
-    not(any(feature = "tool-interact", feature = "middleware-advanced")),
-    expect(
-        clippy::ptr_arg,
-        reason = "pushes fallback notices when interact or middleware-advanced is compiled"
-    )
-)]
-#[cfg_attr(
-    not(all(
-        feature = "a2a",
-        feature = "tool-git",
-        feature = "tool-forge",
-        feature = "tool-ast",
-        feature = "tool-docs",
-        feature = "tool-eval",
-        feature = "tool-interact",
-        feature = "async-jobs",
-        feature = "middleware-advanced"
-    )),
-    expect(
-        unused_variables,
-        reason = "only specific extension features consume workspace, data_dir, epochs, or redactor"
-    )
-)]
 pub(super) fn register_extension_pack(
     pack: &str,
     registry: &mut ToolRegistry,
     adapt: Adapt<'_>,
-    workspace: &Path,
-    data_dir: &Path,
-    auth_domain: &AuthorizationDomain,
-    epochs: &LiveEpochFence,
-    redactor: &StreamingLiteralRedactor,
-    skipped_notices: &mut Vec<String>,
+    ctx: ExtensionPackContext<'_>,
 ) -> OmsResult<()> {
+    let ExtensionPackContext {
+        workspace,
+        data_dir,
+        auth_domain,
+        epochs,
+        redactor,
+        skipped_notices,
+    } = ctx;
+    let _ = (
+        &registry,
+        adapt,
+        workspace,
+        data_dir,
+        auth_domain,
+        epochs,
+        redactor,
+        &skipped_notices,
+    );
     match pack {
         #[cfg(feature = "a2a")]
         "a2a" => {
