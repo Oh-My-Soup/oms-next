@@ -241,43 +241,12 @@ struct WorkspaceHandleTool {
     feature = "tool-shell",
     feature = "tool-ssh"
 ))]
-impl WorkspaceHandleTool {
-    fn rewrite_footprint(&self, mut footprint: ConflictFootprint) -> ConflictFootprint {
-        for resource in footprint
-            .read_resources
-            .iter_mut()
-            .chain(footprint.write_resources.iter_mut())
-        {
-            if resource.as_str() == "workspace-root" {
-                resource.clone_from(&self.host_handle);
-            }
-        }
-        footprint
-    }
-}
-
-#[cfg(any(
-    feature = "mesh",
-    feature = "tool-board",
-    feature = "tool-browser",
-    feature = "tool-dap",
-    feature = "tool-desktop",
-    feature = "tool-edit",
-    feature = "tool-files",
-    feature = "tool-lsp",
-    feature = "tool-re-disasm",
-    feature = "tool-shell",
-    feature = "tool-ssh"
-))]
 #[async_trait]
 impl Tool for WorkspaceHandleTool {
     fn descriptor(&self) -> ToolDescriptor {
         let mut descriptor = self.inner.descriptor();
         descriptor.required_capabilities =
             with_workspace_handle(&descriptor.required_capabilities, &self.host_handle);
-        descriptor.conflict_footprint = descriptor
-            .conflict_footprint
-            .map(|footprint| self.rewrite_footprint(footprint));
         descriptor
     }
 
@@ -287,9 +256,7 @@ impl Tool for WorkspaceHandleTool {
     }
 
     fn invocation_footprint(&self, arguments: &Value) -> Option<ConflictFootprint> {
-        self.inner
-            .invocation_footprint(arguments)
-            .map(|footprint| self.rewrite_footprint(footprint))
+        self.inner.invocation_footprint(arguments)
     }
 
     async fn execute(
@@ -810,12 +777,34 @@ mod tests {
                 "{tool_id} must declare host workspace handle `{}`: {caps:?}",
                 expected.as_str()
             );
-            let inv_caps = tool
-                .invocation_capabilities(&serde_json::json!({
-                    "root_handle": expected.as_str(),
-                    "path": "notes.txt"
-                }))
-                .unwrap();
+            // Conflict footprints must pass through unchanged (matching store modules loaded by
+            // `oms-store::limit_tools`) so built-in tools and store modules conflict on the same
+            // resource name.
+            let footprint = descriptor
+                .conflict_footprint
+                .as_ref()
+                .expect("built-in file tools must declare a conflict footprint");
+            assert!(
+                footprint
+                    .read_resources
+                    .iter()
+                    .any(|resource| resource.as_str() == "workspace-root"),
+                "{tool_id} descriptor conflict footprint must preserve `workspace-root`: {footprint:?}",
+            );
+            assert!(
+                footprint
+                    .read_resources
+                    .iter()
+                    .chain(footprint.write_resources.iter())
+                    .all(|resource| resource != &expected),
+                "{tool_id} descriptor conflict footprint must not be rewritten to `{}`: {footprint:?}",
+                expected.as_str()
+            );
+            let args = serde_json::json!({
+                "root_handle": expected.as_str(),
+                "path": "notes.txt"
+            });
+            let inv_caps = tool.invocation_capabilities(&args).unwrap();
             assert!(
                 inv_caps.iter().all(|cap| match cap {
                     CapabilitySpec::FsRead { root_handle, .. }
@@ -825,6 +814,17 @@ mod tests {
                 "{tool_id} invocation capabilities must use `{}`: {inv_caps:?}",
                 expected.as_str()
             );
+            if let Some(footprint) = tool.invocation_footprint(&args) {
+                assert!(
+                    footprint
+                        .read_resources
+                        .iter()
+                        .chain(footprint.write_resources.iter())
+                        .all(|resource| resource != &expected),
+                    "{tool_id} invocation footprint must not be rewritten to `{}`: {footprint:?}",
+                    expected.as_str()
+                );
+            }
         }
 
         drop(assembled);
