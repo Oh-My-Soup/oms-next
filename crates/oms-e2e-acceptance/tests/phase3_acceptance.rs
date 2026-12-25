@@ -60,6 +60,7 @@ use oms_store::{
     HostGrantStore, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OMS_MODULE_CONFIG_MEDIA_TYPE,
     OMS_MODULE_LAYER_MEDIA_TYPE, OciModuleBundle, StoreKeypair, StoreManager, TrustedStoreRoot,
     build_oci_module_bundle, manifest_for_publishing, package_module_tar_gz, project_context_scope,
+    sign_local_store, write_packaged_artifact_to_store,
 };
 use oms_tool_board::{AgentCredentials, BEADS_TOOL_ID, BOARD_TOOL_ID};
 use oms_tool_desktop::{DESKTOP_ACT_TOOL_ID, DESKTOP_OBSERVE_TOOL_ID};
@@ -82,6 +83,171 @@ fn workspace_root_dir() -> PathBuf {
         .and_then(Path::parent)
         .expect("oms-next parent root")
         .to_path_buf()
+}
+
+fn toml_path(path: &Path) -> String {
+    serde_json::to_string(&path.to_string_lossy()).expect("serialize path for TOML")
+}
+
+fn build_fixture_pack_binaries(root: &Path) -> std::collections::BTreeMap<String, PathBuf> {
+    let wrapper_dir =
+        std::env::temp_dir().join(format!("oms-store-fixture-build-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&wrapper_dir);
+    std::fs::create_dir_all(&wrapper_dir).expect("create fixture build wrapper dir");
+
+    let manifest = format!(
+        "[package]\n\
+         name = \"oms-store-fixture-bins\"\n\
+         version = \"0.1.0\"\n\
+         edition = \"2021\"\n\n\
+         [[bin]]\n\
+         name = \"oms-tool-re-disasm\"\n\
+         path = {}\n\n\
+         [[bin]]\n\
+         name = \"oms-tool-desktop\"\n\
+         path = {}\n\n\
+         [[bin]]\n\
+         name = \"oms-tool-board\"\n\
+         path = {}\n\n\
+         [dependencies]\n\
+         oms-contracts = {{ path = {} }}\n\
+         oms-sdk = {{ path = {} }}\n\
+         oms-tool-re-disasm = {{ path = {} }}\n\
+         oms-tool-desktop = {{ path = {} }}\n\
+         oms-tool-board = {{ path = {} }}\n",
+        toml_path(&root.join("oms-tool-re-disasm").join("src").join("main.rs")),
+        toml_path(&root.join("oms-tool-desktop").join("src").join("main.rs")),
+        toml_path(&root.join("oms-tool-board").join("src").join("main.rs")),
+        toml_path(
+            &root
+                .join("oms-contracts")
+                .join("crates")
+                .join("oms-contracts")
+        ),
+        toml_path(&root.join("oms-contracts").join("crates").join("oms-sdk")),
+        toml_path(&root.join("oms-tool-re-disasm")),
+        toml_path(&root.join("oms-tool-desktop")),
+        toml_path(&root.join("oms-tool-board")),
+    );
+    std::fs::write(wrapper_dir.join("Cargo.toml"), manifest).expect("write fixture Cargo.toml");
+    let oms_next_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("oms-next repo root")
+        .to_path_buf();
+    std::fs::copy(
+        oms_next_root.join("Cargo.lock"),
+        wrapper_dir.join("Cargo.lock"),
+    )
+    .expect("copy oms-next Cargo.lock");
+
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map_or_else(|| oms_next_root.join("target"), PathBuf::from);
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = Command::new(cargo)
+        .args([
+            "build",
+            "--offline",
+            "--bins",
+            "--message-format=json-render-diagnostics",
+        ])
+        .arg("--manifest-path")
+        .arg(wrapper_dir.join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .output()
+        .expect("run cargo build for store fixture binaries");
+    let _ = std::fs::remove_dir_all(&wrapper_dir);
+    assert!(
+        output.status.success(),
+        "building store fixture binaries failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut bins = std::collections::BTreeMap::new();
+    for line in String::from_utf8(output.stdout)
+        .expect("cargo JSON messages are UTF-8")
+        .lines()
+    {
+        if let Ok(message) = serde_json::from_str::<Value>(line) {
+            if let (Some(name), Some(exec)) = (
+                message["target"]["name"].as_str(),
+                message["executable"].as_str(),
+            ) {
+                bins.insert(name.to_owned(), PathBuf::from(exec));
+            }
+        }
+    }
+    bins
+}
+
+fn oms_store_dev_dir() -> PathBuf {
+    static GENERATED_STORE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let sibling = workspace_root_dir().join("oms-store-dev");
+    if sibling.join("keys").join("dev-root.pub").is_file() {
+        return sibling;
+    }
+    if let Some(explicit) = std::env::var_os("OMS_STORE_DEV_DIR") {
+        let candidate = PathBuf::from(explicit);
+        if candidate.join("keys").join("dev-root.pub").is_file() {
+            return candidate;
+        }
+    }
+    GENERATED_STORE
+        .get_or_init(|| {
+            let root = workspace_root_dir();
+            let store_dir = std::env::temp_dir()
+                .join(format!("oms-store-dev-pack-fixture-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&store_dir);
+            std::fs::create_dir_all(store_dir.join("keys")).expect("create fixture keys dir");
+
+            let (_, files_bin) = ensure_oms_tool_files_binary();
+            let files_bytes = std::fs::read(&files_bin).expect("read oms-tool-files binary");
+            let built_bins = build_fixture_pack_binaries(&root);
+            let trust_root_id = StoreTrustRootId::new("oms-store-dev").unwrap();
+
+            let mut targets = Vec::new();
+            for (repo, build_real) in [
+                ("oms-tool-files", false),
+                ("oms-tool-shell", false),
+                ("oms-tool-lsp", false),
+                ("oms-tool-dap", false),
+                ("oms-tool-re-disasm", true),
+                ("oms-tool-ssh", false),
+                ("oms-tool-browser", false),
+                ("oms-tool-desktop", true),
+                ("oms-tool-board", true),
+            ] {
+                let manifest_path = root.join(repo).join("oms-module.toml");
+                let manifest_toml =
+                    std::fs::read_to_string(&manifest_path).expect("read module manifest");
+                let manifest = ModuleManifest::from_toml_str(&manifest_toml).unwrap();
+                let bin_bytes = if build_real {
+                    let bin_path = built_bins.get(repo).expect("missing built fixture binary");
+                    std::fs::read(bin_path).expect("read built tool binary")
+                } else {
+                    files_bytes.clone()
+                };
+                let manifest = manifest_for_publishing(manifest, &bin_bytes, None).unwrap();
+                let packaged = package_module_tar_gz(&manifest, &bin_bytes, &[]).unwrap();
+                let target =
+                    write_packaged_artifact_to_store(&store_dir, &trust_root_id, &packaged)
+                        .unwrap();
+                targets.push(target);
+            }
+
+            let keypair = StoreKeypair::generate();
+            let (_trusted_root, _index, _sig) =
+                sign_local_store(&store_dir, trust_root_id, &keypair, targets, 1_760_000_000)
+                    .unwrap();
+            std::fs::write(
+                store_dir.join("keys").join("dev-root.pub"),
+                format!("{}\n", keypair.public_key_hex()),
+            )
+            .expect("write fixture dev-root.pub");
+            store_dir
+        })
+        .clone()
 }
 
 fn run_oms_cmd(oms_bin: &Path, args: &[&str]) -> std::process::Output {
@@ -1518,8 +1684,7 @@ async fn phase3_scenario_03_oci_v2_registry_pull_and_legacy_claude_marketplace_q
 )]
 async fn phase3_scenario_04_signed_dev_store_installs_and_runs_confined_phase3_packs_e2e() {
     let oms_bin = ensure_oms_cli_binary();
-    let root = workspace_root_dir();
-    let dev_store_dir = root.join("oms-store-dev");
+    let dev_store_dir = oms_store_dev_dir();
     let dev_pubkey = std::fs::read_to_string(dev_store_dir.join("keys/dev-root.pub"))
         .expect("read oms-store-dev/keys/dev-root.pub")
         .trim()
@@ -1935,7 +2100,7 @@ async fn phase3_scenario_04_signed_dev_store_installs_and_runs_confined_phase3_p
 )]
 async fn phase3_scenario_05_governed_board_dibs_halt_and_beads_dag_through_confined_runtime() {
     let oms_bin = ensure_oms_cli_binary();
-    let dev_store_dir = workspace_root_dir().join("oms-store-dev");
+    let dev_store_dir = oms_store_dev_dir();
     let dev_pubkey = std::fs::read_to_string(dev_store_dir.join("keys/dev-root.pub"))
         .unwrap()
         .trim()

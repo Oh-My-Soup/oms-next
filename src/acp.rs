@@ -158,9 +158,12 @@ impl LiveAcpBackend {
 
     /// Construct an attenuated [`AcpClientBridge`] (`G_bridge ⊆ G_session`) wired live to the
     /// connected IDE client's `fs/*` and `terminal/*` capabilities.
-    #[expect(
-        dead_code,
-        reason = "exposed for attenuated IDE fs/terminal bridge integration and verification"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "exposed for attenuated IDE fs/terminal bridge integration and verification"
+        )
     )]
     pub(crate) fn client_bridge_for_session(
         &self,
@@ -173,9 +176,12 @@ impl LiveAcpBackend {
     }
 
     /// Access the live [`AcpLiveWiring`] hub backing permission gates and client bridges.
-    #[expect(
-        dead_code,
-        reason = "exposed for live wiring inspection and integration verification"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "exposed for live wiring inspection and integration verification"
+        )
     )]
     pub(crate) fn wiring(&self) -> &Arc<AcpLiveWiring> {
         &self.wiring
@@ -831,4 +837,105 @@ fn parse_numeric_session_id(raw: &str) -> Result<u64, AcpError> {
         ));
     }
     Ok(parsed)
+}
+
+#[cfg(test)]
+mod wiring_tests {
+    use oms_contracts::{
+        ApprovalSeverity, ArtifactDigest, AuthorizationBinding, CapabilityEpoch, CapabilitySpec,
+        ContentDigest, LeaseEpoch, LogicalCallId, PolicyEpoch, ResourceHandleId, SpeculationClass,
+    };
+
+    use super::*;
+    use crate::{
+        config::{MemoryBackendChoice, ObserverChoice, ToolPackPreset},
+        mesh_options::MeshOptions,
+        providers::Routing,
+        runtime_stack::GoalLaunchBudget,
+    };
+
+    fn offline_opts(dir: &std::path::Path) -> RuntimeLaunchOptions {
+        let workspace = dir.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        RuntimeLaunchOptions {
+            workspace,
+            data_dir: dir.join("data"),
+            explicit_data_dir: true,
+            session_id: None,
+            branch_id: None,
+            require_existing_session: false,
+            provider_override: None,
+            model_override: None,
+            endpoint_override: None,
+            thinking_effort_override: None,
+            routing: Routing::default(),
+            tools_override: Some(ToolPackPreset::None),
+            memory_override: Some(MemoryBackendChoice::Off),
+            observer_override: Some(ObserverChoice::Off),
+            mode_override: None,
+            goal_override: None,
+            goal_budget: GoalLaunchBudget::default(),
+            auto_approve: false,
+            approval_mode_override: None,
+            explicit_store_modules: Vec::new(),
+            oms_agent_dir: None,
+            mesh: MeshOptions::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnected_acp_wiring_denies_approvals_and_client_bridge_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("oms-acp-wiring-{}", std::process::id()));
+        let backend = LiveAcpBackend::new(OmsNextConfig::default(), None, offline_opts(&dir));
+
+        let bridge_err = backend
+            .client_bridge_for_session("sess-1", &CapabilitySet::empty(), &CapabilitySet::empty())
+            .err()
+            .expect("disconnected ACP client bridge must fail closed");
+        assert!(
+            bridge_err.to_string().contains("not attached"),
+            "{bridge_err}"
+        );
+
+        let channel = make_approval_channel(false, backend.wiring());
+        let req = ApprovalRequest {
+            approval_id: "apr-1".to_owned(),
+            binding: AuthorizationBinding {
+                module_digest: ArtifactDigest::sha256_of(b"mod"),
+                tool_id: "shell".to_owned(),
+                finalized_op_digest: ContentDigest::sha256_of(b"{}"),
+                resolved_resource_ids: Vec::new(),
+                logical_call_id: LogicalCallId::new(1),
+                session_id: SessionId::new(1),
+                branch_id: BranchId::initial(),
+                lease_epoch: LeaseEpoch::initial(),
+                policy_epoch: PolicyEpoch::initial(),
+                capability_epoch: CapabilityEpoch::initial(),
+            },
+            requested_capabilities: vec![CapabilitySpec::ProcessSpawn {
+                allowed_program_handles: vec![ResourceHandleId::new("sh").unwrap()],
+                allow_network: false,
+            }],
+            severity: ApprovalSeverity::High,
+            summary: "test approval".to_owned(),
+            speculation_class: SpeculationClass::None,
+        };
+        let decision = channel.request_approval(req).await.unwrap();
+        assert!(
+            matches!(decision, ApprovalDecision::Denied { .. }),
+            "disconnected ACP permission gate must fail closed: {decision:?}"
+        );
+
+        let methods = backend.auth_methods(&AcpClientProfile::default()).await;
+        assert!(methods.iter().any(|method| method.id() == "agent"));
+        assert!(!methods.iter().any(|method| method.id() == "terminal"));
+
+        let listed = backend
+            .list_sessions(ListSessionsParams::default())
+            .await
+            .unwrap();
+        assert_eq!(listed.sessions.len(), 0);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -140,7 +140,45 @@ fn make_writable(path: &Path) {
 }
 
 fn oms_store_dev_dir() -> PathBuf {
-    workspace_root_dir().join("oms-store-dev")
+    static GENERATED_STORE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let sibling = workspace_root_dir().join("oms-store-dev");
+    if sibling.join("keys").join("dev-root.pub").is_file() {
+        return sibling;
+    }
+    GENERATED_STORE
+        .get_or_init(|| {
+            let store_dir =
+                std::env::temp_dir().join(format!("oms-store-dev-fixture-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&store_dir);
+            std::fs::create_dir_all(store_dir.join("keys")).expect("create fixture keys dir");
+
+            let (manifest_path, bin_path) = ensure_oms_tool_files_binary();
+            let bin_bytes = std::fs::read(&bin_path).expect("read oms-tool-files binary");
+            let manifest_toml =
+                std::fs::read_to_string(&manifest_path).expect("read oms-module.toml");
+            let manifest = ModuleManifest::from_toml_str(&manifest_toml).unwrap();
+            let manifest = manifest_for_publishing(manifest, &bin_bytes, None).unwrap();
+            let packaged = package_module_tar_gz(&manifest, &bin_bytes, &[]).unwrap();
+            let trust_root_id = StoreTrustRootId::new("oms-store-dev").unwrap();
+            let target =
+                write_packaged_artifact_to_store(&store_dir, &trust_root_id, &packaged).unwrap();
+            let keypair = StoreKeypair::generate();
+            let (_trusted_root, _index, _sig) = sign_local_store(
+                &store_dir,
+                trust_root_id,
+                &keypair,
+                vec![target],
+                1_760_000_000,
+            )
+            .unwrap();
+            std::fs::write(
+                store_dir.join("keys").join("dev-root.pub"),
+                format!("{}\n", keypair.public_key_hex()),
+            )
+            .expect("write fixture dev-root.pub");
+            store_dir
+        })
+        .clone()
 }
 
 fn run_oms_cmd(oms_bin: &Path, args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {

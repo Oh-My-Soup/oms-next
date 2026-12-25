@@ -1,0 +1,216 @@
+//! Integration tests for profiles, completions, usage, and opt-in extension CLI subcommands
+//! across both lean default and `--all-features` builds.
+
+#![forbid(unsafe_code)]
+
+use std::process::Command;
+
+fn oms_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_oms-next")
+}
+
+#[test]
+fn completions_and_profile_alias_emit_valid_shell_scripts() {
+    for shell in ["bash", "zsh", "fish", "powershell"] {
+        let out = Command::new(oms_bin())
+            .args(["completions", shell])
+            .output()
+            .expect("completions command should execute");
+        assert!(
+            out.status.success(),
+            "completions {shell} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("oms-next"),
+            "missing binary name for {shell}"
+        );
+    }
+
+    let alias_out = Command::new(oms_bin())
+        .args([
+            "--profile",
+            "work",
+            "--alias",
+            "oms-work",
+            "--alias-shell",
+            "bash",
+        ])
+        .output()
+        .expect("profile alias should execute");
+    assert!(
+        alias_out.status.success(),
+        "alias failed: {}",
+        String::from_utf8_lossy(&alias_out.stderr)
+    );
+    let alias_stdout = String::from_utf8_lossy(&alias_out.stdout);
+    assert!(
+        alias_stdout.contains("OMS_PROFILE='work'"),
+        "{alias_stdout}"
+    );
+}
+
+#[test]
+fn usage_and_dynamic_complete_succeed_in_both_lean_and_full_builds() {
+    let dir = std::env::temp_dir().join(format!("oms-ext-cli-usage-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let usage = Command::new(oms_bin())
+        .args(["--json", "usage", "--data-dir"])
+        .arg(&dir)
+        .output()
+        .expect("usage command should execute");
+    assert!(
+        usage.status.success(),
+        "usage failed: {}",
+        String::from_utf8_lossy(&usage.stderr)
+    );
+    let payload: serde_json::Value = serde_json::from_slice(&usage.stdout).unwrap();
+    assert!(payload.is_object(), "{payload}");
+
+    let complete = Command::new(oms_bin())
+        .args(["__complete", "--", "run", "--mo"])
+        .output()
+        .expect("__complete should execute");
+    assert!(complete.status.success());
+    let candidates = String::from_utf8_lossy(&complete.stdout);
+    assert!(candidates.contains("--model"), "{candidates}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn extension_subcommands_either_run_cleanly_or_report_opt_in_enable_hint() {
+    let dir = std::env::temp_dir().join(format!("oms-ext-cli-mods-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sample_file = dir.join("sample.txt");
+    std::fs::write(&sample_file, "hello oms tokenizer test\n").unwrap();
+
+    // `toks`: works under `stats`, emits enable hint in lean builds.
+    let toks = Command::new(oms_bin())
+        .args(["--json", "toks"])
+        .arg(&sample_file)
+        .output()
+        .expect("toks command should execute");
+    if cfg!(feature = "stats") {
+        assert!(
+            toks.status.success(),
+            "toks failed: {}",
+            String::from_utf8_lossy(&toks.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&toks.stdout).unwrap();
+        assert!(json.is_object(), "{json}");
+    } else {
+        assert!(!toks.status.success());
+        let stderr = String::from_utf8_lossy(&toks.stderr);
+        assert!(stderr.contains("stats"), "{stderr}");
+    }
+
+    // `ttsr list`: works under `middleware-core`, emits enable hint in lean builds.
+    let ttsr = Command::new(oms_bin())
+        .args(["--json", "ttsr", "--data-dir"])
+        .arg(&dir)
+        .args(["--workspace"])
+        .arg(&dir)
+        .arg("list")
+        .output()
+        .expect("ttsr list should execute");
+    if cfg!(feature = "middleware-core") {
+        assert!(
+            ttsr.status.success(),
+            "ttsr list failed: {}",
+            String::from_utf8_lossy(&ttsr.stderr)
+        );
+    } else {
+        assert!(!ttsr.status.success());
+        let stderr = String::from_utf8_lossy(&ttsr.stderr);
+        assert!(stderr.contains("middleware-core"), "{stderr}");
+    }
+
+    // `service generate --platform linux`: works under `session-ops`, emits enable hint in lean builds.
+    let service = Command::new(oms_bin())
+        .args(["service", "generate", "--platform", "linux"])
+        .output()
+        .expect("service generate should execute");
+    if cfg!(feature = "session-ops") {
+        assert!(
+            service.status.success(),
+            "service generate failed: {}",
+            String::from_utf8_lossy(&service.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&service.stdout);
+        assert!(stdout.contains("[Unit]"), "{stdout}");
+    } else {
+        assert!(!service.status.success());
+        let stderr = String::from_utf8_lossy(&service.stderr);
+        assert!(stderr.contains("session-ops"), "{stderr}");
+    }
+
+    // `secrets list`: works under `secrets`, emits enable hint in lean builds.
+    let data_dir = dir.join("data");
+    let ws_dir = dir.join("ws");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let secrets = Command::new(oms_bin())
+        .args(["--json", "secrets", "--data-dir"])
+        .arg(&data_dir)
+        .arg("--workspace")
+        .arg(&ws_dir)
+        .arg("list")
+        .output()
+        .expect("secrets list should execute");
+    if cfg!(feature = "secrets") {
+        assert!(
+            secrets.status.success(),
+            "secrets list failed: {}",
+            String::from_utf8_lossy(&secrets.stderr)
+        );
+    } else {
+        assert!(!secrets.status.success());
+        let stderr = String::from_utf8_lossy(&secrets.stderr);
+        assert!(stderr.contains("secrets"), "{stderr}");
+    }
+
+    // `worktree list`: works under `worktree`, emits enable hint in lean builds.
+    let wt = Command::new(oms_bin())
+        .args(["--json", "wt", "--data-dir"])
+        .arg(&data_dir)
+        .arg("--workspace")
+        .arg(&ws_dir)
+        .arg("list")
+        .output()
+        .expect("wt list should execute");
+    if cfg!(feature = "worktree") {
+        assert!(
+            wt.status.success(),
+            "wt list failed: {}",
+            String::from_utf8_lossy(&wt.stderr)
+        );
+    } else {
+        assert!(!wt.status.success());
+        let stderr = String::from_utf8_lossy(&wt.stderr);
+        assert!(stderr.contains("worktree"), "{stderr}");
+    }
+
+    // `skills list`: works under `session-ops`, emits enable hint in lean builds.
+    let skills = Command::new(oms_bin())
+        .args(["--json", "skills", "--data-dir"])
+        .arg(&data_dir)
+        .arg("list")
+        .output()
+        .expect("skills list should execute");
+    if cfg!(feature = "session-ops") {
+        assert!(
+            skills.status.success(),
+            "skills list failed: {}",
+            String::from_utf8_lossy(&skills.stderr)
+        );
+    } else {
+        assert!(!skills.status.success());
+        let stderr = String::from_utf8_lossy(&skills.stderr);
+        assert!(stderr.contains("session-ops"), "{stderr}");
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

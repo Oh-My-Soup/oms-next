@@ -298,3 +298,89 @@ impl Tool for SshUriFileTool {
         self.inner.execute(invocation, ctx).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use oms_contracts::{
+        ApprovalSeverity, FsConstraints, MountMode, SchedulingClass, SpeculationClass,
+        ToolDescriptor,
+    };
+    use oms_tool_ssh::SshToolConfig;
+
+    use super::*;
+
+    struct DummyLocalFileTool;
+
+    #[async_trait]
+    impl Tool for DummyLocalFileTool {
+        fn descriptor(&self) -> ToolDescriptor {
+            ToolDescriptor {
+                tool_id: "read_file".to_owned(),
+                description: "Read local file".to_owned(),
+                input_schema_json: json!({"type": "object"}),
+                scheduling_class: SchedulingClass::Read,
+                conflict_footprint: None,
+                approval_severity: ApprovalSeverity::Low,
+                speculation_class: SpeculationClass::None,
+                mount_mode: MountMode::LazyXdev,
+                required_capabilities: Vec::new(),
+            }
+        }
+
+        fn invocation_capabilities(
+            &self,
+            _arguments: &Value,
+        ) -> Result<Vec<CapabilitySpec>, SdkError> {
+            Ok(vec![CapabilitySpec::FsRead {
+                root_handle: ResourceHandleId::new("workspace").unwrap(),
+                subpath: None,
+                constraints: FsConstraints::default(),
+            }])
+        }
+
+        async fn execute(
+            &self,
+            _invocation: ToolInvocation,
+            _ctx: ToolExecutionContext,
+        ) -> Result<ToolOutput, SdkError> {
+            Ok(ToolOutput {
+                content_blocks: vec![ContentBlock::Text {
+                    text: "local".to_owned(),
+                }],
+                details_json: json!({}),
+                is_error: false,
+                artifacts: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn remote_ssh_and_tramp_paths_require_ssh_hosts_and_network_capabilities() {
+        let mut cfg = SshToolConfig::new(std::env::temp_dir());
+        cfg.allowed_hosts = Some(vec!["allowed.example.com".to_owned()]);
+        let ssh_tool = Arc::new(SshTool::new(cfg));
+        let wrapped =
+            SshUriFileTool::new(Arc::new(DummyLocalFileTool), ssh_tool, SshUriOp::ReadFile);
+
+        let local_caps = wrapped
+            .invocation_capabilities(&json!({"path": "Cargo.toml"}))
+            .unwrap();
+        assert!(matches!(local_caps[0], CapabilitySpec::FsRead { .. }));
+
+        let remote_caps = wrapped
+            .invocation_capabilities(&json!({"path": "/ssh:alice@allowed.example.com:/etc/hosts"}))
+            .unwrap();
+        assert!(remote_caps.iter().any(|cap| matches!(
+            cap,
+            CapabilitySpec::NetworkConnect { origin, .. } if origin == "ssh://allowed.example.com:22"
+        )));
+
+        let denied = wrapped
+            .invocation_capabilities(&json!({"path": "ssh://denied.example.com/etc/hosts"}))
+            .unwrap_err();
+        assert!(
+            matches!(denied, SdkError::CapabilityDenied(_)),
+            "{denied:?}"
+        );
+    }
+}

@@ -62,3 +62,66 @@ impl Tool for GuardedBrowserEvaluateTool {
         self.inner.execute(invocation, ctx).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use oms_contracts::{ApprovalSeverity, NetworkProtocol, RedirectPolicy, SchedulingClass};
+    use oms_tool_browser::{BROWSER_EVAL_CAPABILITY_HANDLE, BrowserToolConfig};
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn browser_evaluate_tool_declares_eval_handle_and_enforces_origin_allowlist() {
+        let supervisor = Arc::new(Mutex::new(BrowserSupervisor::new(
+            BrowserToolConfig::default(),
+        )));
+        let mut allowed = BTreeSet::new();
+        allowed.insert(NormalizedOrigin::parse("https://example.com").unwrap());
+        let tool = GuardedBrowserEvaluateTool::new(supervisor, allowed.clone());
+
+        let descriptor = tool.descriptor();
+        assert_eq!(descriptor.scheduling_class, SchedulingClass::Exec);
+        assert_eq!(descriptor.approval_severity, ApprovalSeverity::High);
+        assert!(descriptor.required_capabilities.iter().any(|cap| matches!(
+            cap,
+            CapabilitySpec::ProcessSpawn { allowed_program_handles, .. }
+                if allowed_program_handles
+                    .iter()
+                    .any(|handle| handle.as_str() == BROWSER_EVAL_CAPABILITY_HANDLE)
+        )));
+
+        // Without an open managed browser tab, capability resolution fails closed.
+        let missing_tab = tool
+            .invocation_capabilities(&json!({"expression": "1 + 1"}))
+            .unwrap_err();
+        assert!(
+            matches!(missing_tab, SdkError::NotFound(_)),
+            "{missing_tab:?}"
+        );
+
+        check_browser_capabilities(
+            &allowed,
+            &[CapabilitySpec::NetworkConnect {
+                origin: "https://example.com".to_owned(),
+                protocol: NetworkProtocol::Https,
+                redirect_policy: RedirectPolicy::DenyAll,
+            }],
+        )
+        .unwrap();
+
+        let blocked = check_browser_capabilities(
+            &allowed,
+            &[CapabilitySpec::NetworkConnect {
+                origin: "http://127.0.0.1:8080".to_owned(),
+                protocol: NetworkProtocol::Http,
+                redirect_policy: RedirectPolicy::DenyAll,
+            }],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(blocked, SdkError::CapabilityDenied(_)),
+            "{blocked:?}"
+        );
+    }
+}
