@@ -1382,4 +1382,76 @@ mod tests {
 
         fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_drive_relative_and_rooted_paths_preserve_parent_components_for_containment() {
+        use std::path::Component;
+
+        let dir = temp_dir("windows-drive-rooted-containment");
+        let workspace = dir.join("workspace");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let regular_file = outside.join("file");
+        fs::write(&regular_file, "").unwrap();
+
+        // Extract the drive prefix (e.g. `C:`) and rooted path (`\...\outside\file`) from
+        // `regular_file` so we can exercise both `C:foo` and `\foo` branches in
+        // `initial_components`.
+        let mut comps = regular_file.components();
+        let Some(Component::Prefix(prefix)) = comps.next() else {
+            panic!(
+                "expected Windows drive prefix on {}",
+                regular_file.display()
+            );
+        };
+        let drive = prefix.as_os_str().to_string_lossy().into_owned();
+        let rooted_file = comps.as_path().to_path_buf();
+        assert!(rooted_file.has_root() && !rooted_file.is_absolute());
+
+        // 1. Rooted path without drive (`\...\outside\file\..\outside-data` vs valid `\...\outside\data`).
+        let rooted_invalid = rooted_file.join("..").join("outside-data");
+        assert!(
+            resolve_path(&rooted_invalid, None).is_none(),
+            "rooted path traversing a regular file then .. must fail closed: {}",
+            rooted_invalid.display()
+        );
+        assert!(resolve_workspace_policy(&workspace, &rooted_invalid, true).is_err());
+
+        let rooted_valid = rooted_file.parent().unwrap().join("outside-data");
+        assert!(
+            resolve_path(&rooted_valid, None).is_some(),
+            "valid rooted path outside workspace should resolve: {}",
+            rooted_valid.display()
+        );
+        assert!(resolve_workspace_policy(&workspace, &rooted_valid, true).is_ok());
+
+        // 2. Drive-relative path (`C:outside\file\..\outside-data` vs valid `C:outside\data`).
+        let prev_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&dir).unwrap();
+        let drive_rel_invalid = PathBuf::from(format!("{drive}outside\\file\\..\\outside-data"));
+        let drive_rel_valid = PathBuf::from(format!("{drive}outside\\outside-data"));
+        let invalid_resolved = resolve_path(&drive_rel_invalid, None);
+        let invalid_policy = resolve_workspace_policy(&workspace, &drive_rel_invalid, true);
+        let valid_resolved = resolve_path(&drive_rel_valid, None);
+        let valid_policy = resolve_workspace_policy(&workspace, &drive_rel_valid, true);
+        std::env::set_current_dir(&prev_cwd).unwrap();
+
+        assert!(
+            invalid_resolved.is_none(),
+            "drive-relative path traversing a regular file then .. must fail closed: {}",
+            drive_rel_invalid.display()
+        );
+        assert!(invalid_policy.is_err());
+        assert!(
+            valid_resolved.is_some(),
+            "valid drive-relative path outside workspace should resolve: {}",
+            drive_rel_valid.display()
+        );
+        assert!(valid_policy.is_ok());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
