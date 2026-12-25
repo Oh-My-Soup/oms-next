@@ -10,7 +10,35 @@ use oms_store::StoreManager;
 
 #[cfg(feature = "tool-board")]
 use super::board_database;
+#[cfg(any(
+    feature = "mesh",
+    feature = "tool-board",
+    feature = "tool-browser",
+    feature = "tool-dap",
+    feature = "tool-desktop",
+    feature = "tool-edit",
+    feature = "tool-files",
+    feature = "tool-lsp",
+    feature = "tool-re-disasm",
+    feature = "tool-shell",
+    feature = "tool-ssh"
+))]
+use super::workspace_handle::bind_workspace_handle;
 use super::{all_tool_infos, normalize_tool_pack_name};
+#[cfg(any(
+    feature = "mesh",
+    feature = "tool-board",
+    feature = "tool-browser",
+    feature = "tool-dap",
+    feature = "tool-desktop",
+    feature = "tool-edit",
+    feature = "tool-files",
+    feature = "tool-lsp",
+    feature = "tool-re-disasm",
+    feature = "tool-shell",
+    feature = "tool-ssh"
+))]
+use crate::runtime_stack::workspace_handle;
 #[cfg(any(
     feature = "tool-browser",
     feature = "tool-dap",
@@ -139,8 +167,10 @@ fn register(
     name: &str,
     tool: Arc<dyn Tool>,
 ) -> OmsResult<()> {
+    let host_handle = workspace_handle()?;
+    let bound = bind_workspace_handle(tool, host_handle);
     registry
-        .register_static(adapt(tool))
+        .register_static(adapt(bound))
         .map_err(|error| format!("failed registering {name} tool: {error}"))
 }
 
@@ -452,6 +482,12 @@ pub(crate) async fn assemble_tools(
 mod tests {
     use std::fs;
 
+    #[cfg(feature = "mesh")]
+    use async_trait::async_trait;
+    #[cfg(feature = "mesh")]
+    use oms_contracts::{ToolDescriptor, ToolInvocation, ToolOutput};
+    #[cfg(feature = "mesh")]
+    use oms_sdk::{SdkError, ToolExecutionContext};
     use oms_security_runtime::LiveEpochFence;
     use oms_store::HostGrantStore;
 
@@ -461,10 +497,10 @@ mod tests {
     struct Named(&'static str);
 
     #[cfg(feature = "mesh")]
-    #[async_trait::async_trait]
+    #[async_trait]
     impl Tool for Named {
-        fn descriptor(&self) -> oms_contracts::ToolDescriptor {
-            oms_contracts::ToolDescriptor {
+        fn descriptor(&self) -> ToolDescriptor {
+            ToolDescriptor {
                 tool_id: self.0.to_owned(),
                 description: String::new(),
                 input_schema_json: serde_json::json!({"type": "object"}),
@@ -479,10 +515,10 @@ mod tests {
 
         async fn execute(
             &self,
-            _: oms_contracts::ToolInvocation,
-            _: oms_sdk::ToolExecutionContext,
-        ) -> Result<oms_contracts::ToolOutput, oms_sdk::SdkError> {
-            Ok(oms_contracts::ToolOutput::text(""))
+            _: ToolInvocation,
+            _: ToolExecutionContext,
+        ) -> Result<ToolOutput, SdkError> {
+            Ok(ToolOutput::text(""))
         }
     }
 
@@ -571,6 +607,112 @@ mod tests {
         let notices = notices().await;
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].contains("cannot be read"), "{notices:?}");
+        drop(store);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[cfg(feature = "tool-files")]
+    #[tokio::test]
+    async fn static_file_tools_bind_workspace_root_capabilities_to_host_workspace_handle() {
+        use oms_contracts::CapabilitySpec;
+
+        let dir = std::env::temp_dir().join(format!("oms-next-ws-handle-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        let store = StoreManager::new(
+            dir.clone(),
+            HostGrantStore::open_for_data_dir(&dir).unwrap(),
+        );
+        let registered = std::sync::Mutex::new(Vec::<Arc<dyn Tool>>::new());
+        let capture = |tool: Arc<dyn Tool>| {
+            registered.lock().unwrap().push(Arc::clone(&tool));
+            tool
+        };
+        let assembled = assemble_tools(
+            &ToolPackPreset::parse("files"),
+            &dir,
+            true,
+            &dir,
+            &store,
+            &ExecutionContextScope::UserGlobal,
+            PolicyEpoch::initial(),
+            &AuthorizationDomain::new("test").unwrap(),
+            Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
+            &[],
+            #[cfg(feature = "mesh")]
+            &[],
+            &OmsNextConfig::default(),
+            false,
+            &capture,
+        )
+        .await
+        .unwrap();
+
+        let expected = workspace_handle().unwrap();
+        let tools = registered.into_inner().unwrap();
+        assert_eq!(assembled.active_tool_ids, ["list_dir", "read_file"]);
+        for tool in tools {
+            let descriptor = tool.descriptor();
+            let tool_id = descriptor.tool_id;
+            let caps = descriptor.required_capabilities;
+            assert!(
+                caps.iter().any(|cap| matches!(
+                    cap,
+                    CapabilitySpec::FsRead { root_handle, .. } if root_handle == &expected
+                )),
+                "{tool_id} must declare host workspace handle `{}`: {caps:?}",
+                expected.as_str()
+            );
+            // Conflict footprints must pass through unchanged (matching store modules loaded by
+            // `oms-store::limit_tools`) so built-in tools and store modules conflict on the same
+            // resource name.
+            let footprint = descriptor
+                .conflict_footprint
+                .as_ref()
+                .expect("built-in file tools must declare a conflict footprint");
+            assert!(
+                footprint
+                    .read_resources
+                    .iter()
+                    .any(|resource| resource.as_str() == "workspace-root"),
+                "{tool_id} descriptor conflict footprint must preserve `workspace-root`: {footprint:?}",
+            );
+            assert!(
+                footprint
+                    .read_resources
+                    .iter()
+                    .chain(footprint.write_resources.iter())
+                    .all(|resource| resource != &expected),
+                "{tool_id} descriptor conflict footprint must not be rewritten to `{}`: {footprint:?}",
+                expected.as_str()
+            );
+            let args = serde_json::json!({
+                "root_handle": expected.as_str(),
+                "path": "notes.txt"
+            });
+            let inv_caps = tool.invocation_capabilities(&args).unwrap();
+            assert!(
+                inv_caps.iter().all(|cap| match cap {
+                    CapabilitySpec::FsRead { root_handle, .. }
+                    | CapabilitySpec::FsWrite { root_handle, .. } => root_handle == &expected,
+                    _ => true,
+                }),
+                "{tool_id} invocation capabilities must use `{}`: {inv_caps:?}",
+                expected.as_str()
+            );
+            if let Some(footprint) = tool.invocation_footprint(&args) {
+                assert!(
+                    footprint
+                        .read_resources
+                        .iter()
+                        .chain(footprint.write_resources.iter())
+                        .all(|resource| resource != &expected),
+                    "{tool_id} invocation footprint must not be rewritten to `{}`: {footprint:?}",
+                    expected.as_str()
+                );
+            }
+        }
+
+        drop(assembled);
         drop(store);
         fs::remove_dir_all(&dir).unwrap();
     }
