@@ -261,16 +261,10 @@ async fn static_file_tools_bind_workspace_root_capabilities_to_host_workspace_ha
 
     let expected = workspace_handle().unwrap();
     let tools = registered.into_inner().unwrap();
+    // Read-only `files` preset exposes only read-only file inspection tools (never `write_file`).
     assert_eq!(
         assembled.active_tool_ids,
-        [
-            "glob",
-            "grep",
-            "list_dir",
-            "read_file",
-            "tree",
-            "write_file"
-        ]
+        ["glob", "grep", "list_dir", "read_file", "tree"]
     );
     for tool in tools {
         let descriptor = tool.descriptor();

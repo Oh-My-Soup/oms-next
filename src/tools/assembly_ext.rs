@@ -106,14 +106,14 @@ pub(super) fn append_planned_ext_tool_ids(pack: &str, ids: &mut BTreeSet<String>
     }
 }
 
-/// Register the full `oms-tool-files` suite (`read_file`, `list_dir`, `write_file`, `grep`,
-/// `glob`, `tree`), wiring `EditStore` provenance and `ssh://`/TRAMP remote URI support when
-/// those companion features are compiled.
+/// Register the `oms-tool-files` suite (`read_file`, `list_dir`, `grep`, `glob`, `tree`, plus
+/// `write_file` when write authority is granted), wiring `EditStore` provenance and `ssh://`/TRAMP
+/// remote URI support when those companion features are compiled.
 #[cfg(feature = "tool-files")]
 pub(super) fn register_files_pack(
     registry: &mut ToolRegistry,
     adapt: Adapt<'_>,
-    read_only_mode: bool,
+    allow_file_writes: bool,
     #[cfg(feature = "tool-edit")] edit_requested: bool,
     #[cfg(feature = "tool-edit")] edit_store: &oms_tool_edit::EditStore,
     #[cfg(feature = "tool-ssh")] ssh_tool: Option<&Arc<oms_tool_ssh::SshTool>>,
@@ -145,19 +145,6 @@ pub(super) fn register_files_pack(
 
     let mut list_tool: Arc<dyn Tool> = Arc::new(oms_tool_files::ListDirTool);
 
-    let mut write_builder = oms_tool_files::WriteFileTool::new();
-    if read_only_mode {
-        write_builder =
-            write_builder.with_write_guard(Arc::new(oms_tool_files::ReadOnlyWriteGuard::new(
-                "workspace writes are disabled in read-only execution mode",
-            )));
-    }
-    #[cfg(feature = "tool-edit")]
-    if let Some(observer) = read_observer.clone() {
-        write_builder = write_builder.with_observer(observer);
-    }
-    let mut write_tool: Arc<dyn Tool> = Arc::new(write_builder);
-
     #[cfg(feature = "tool-ssh")]
     if let Some(ssh) = ssh_tool {
         read_tool = Arc::new(SshUriFileTool::new(
@@ -170,21 +157,33 @@ pub(super) fn register_files_pack(
             Arc::clone(ssh),
             SshUriOp::ListDir,
         ));
-        write_tool = Arc::new(SshUriFileTool::new(
-            write_tool,
-            Arc::clone(ssh),
-            SshUriOp::WriteFile,
-        ));
     }
 
     register(registry, adapt, "read_file", read_tool)?;
     register(registry, adapt, "list_dir", list_tool)?;
-    register(
-        registry,
-        adapt,
-        oms_tool_files::WRITE_FILE_TOOL_ID,
-        write_tool,
-    )?;
+
+    if allow_file_writes {
+        let mut write_builder = oms_tool_files::WriteFileTool::new();
+        #[cfg(feature = "tool-edit")]
+        if let Some(observer) = read_observer.clone() {
+            write_builder = write_builder.with_observer(observer);
+        }
+        let mut write_tool: Arc<dyn Tool> = Arc::new(write_builder);
+        #[cfg(feature = "tool-ssh")]
+        if let Some(ssh) = ssh_tool {
+            write_tool = Arc::new(SshUriFileTool::new(
+                write_tool,
+                Arc::clone(ssh),
+                SshUriOp::WriteFile,
+            ));
+        }
+        register(
+            registry,
+            adapt,
+            oms_tool_files::WRITE_FILE_TOOL_ID,
+            write_tool,
+        )?;
+    }
 
     let mut grep_tool = oms_tool_files::GrepTool::new();
     #[cfg(feature = "tool-edit")]

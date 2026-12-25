@@ -130,13 +130,13 @@ use serde_json::Value;
 
 #[cfg(feature = "context-discovery")]
 use super::assembly_ext::append_planned_ext_tool_ids;
-#[cfg(feature = "tool-files")]
-use super::assembly_ext::register_files_pack;
 #[cfg(feature = "tool-board")]
 use super::board_database;
 #[cfg(feature = "tool-web")]
 use super::web;
 use super::{all_tool_infos, assembly_ext::register_extension_pack, normalize_tool_pack_name};
+#[cfg(feature = "tool-files")]
+use super::{assembly_ext::register_files_pack, build_authority_layers};
 #[cfg(any(
     feature = "async-jobs",
     feature = "mesh",
@@ -246,7 +246,15 @@ pub(crate) fn planned_tool_ids(
             "files" => {
                 ids.insert("read_file".to_owned());
                 ids.insert("list_dir".to_owned());
-                ids.insert("write_file".to_owned());
+                let allow_write = workspace_handle().is_ok_and(|ws| {
+                    build_authority_layers(&ws, preset, expose_workspace_root)
+                        .effective()
+                        .flags
+                        .fs_write
+                });
+                if allow_write {
+                    ids.insert("write_file".to_owned());
+                }
                 ids.insert("grep".to_owned());
                 ids.insert("glob".to_owned());
                 ids.insert("tree".to_owned());
@@ -649,10 +657,17 @@ pub(crate) async fn assemble_tools(
         match pack {
             #[cfg(feature = "tool-files")]
             "files" => {
+                let allow_file_writes = !mode.is_read_only()
+                    && workspace_handle().is_ok_and(|ws| {
+                        build_authority_layers(&ws, preset, expose_workspace_root)
+                            .effective()
+                            .flags
+                            .fs_write
+                    });
                 register_files_pack(
                     &mut registry,
                     adapt,
-                    mode.is_read_only(),
+                    allow_file_writes,
                     #[cfg(feature = "tool-edit")]
                     edit_requested,
                     #[cfg(feature = "tool-edit")]
