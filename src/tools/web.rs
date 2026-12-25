@@ -85,7 +85,8 @@ fn register_search_secret(
 }
 
 /// Parse and validate a user-supplied `SEARXNG_URL`, rejecting non-HTTP(S) schemes, missing hosts,
-/// and embedded URL userinfo while allowing loopback/LAN self-hosted origins.
+/// embedded URL userinfo, and anything behind the path, while allowing loopback/LAN self-hosted
+/// origins.
 fn parse_searxng_base_url(raw: &str) -> Result<(Url, String), String> {
     let trimmed = raw.trim();
     let parsed = Url::parse(trimmed).map_err(|error| format!("cannot parse URL: {error}"))?;
@@ -102,6 +103,9 @@ fn parse_searxng_base_url(raw: &str) -> Result<(Url, String), String> {
         return Err(
             "embedded URL credentials are not allowed; use `SEARXNG_API_KEY` instead".to_owned(),
         );
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("URL must not have a query (`?`) or a fragment (`#`)".to_owned());
     }
     let origin =
         canonical_origin(&parsed).map_err(|error| format!("invalid canonical origin: {error}"))?;
@@ -692,6 +696,17 @@ mod tests {
             captured.starts_with("GET /search?q=rust+confinement&format=json"),
             "{captured}"
         );
+    }
+
+    #[test]
+    fn searxng_url_must_end_with_its_path() {
+        for url in [
+            "https://search.example/?key=1",
+            "https://search.example/x#top",
+        ] {
+            assert!(parse_searxng_base_url(url).is_err(), "{url}");
+        }
+        assert!(parse_searxng_base_url("https://search.example/searxng/").is_ok());
     }
 
     #[test]

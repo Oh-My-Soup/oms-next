@@ -32,7 +32,7 @@ use oms_next::{
     completions::{run_completions_cmd, run_dynamic_complete_cmd},
     config::{
         ApprovalModeChoice, ExecutionModeChoice, MemoryBackendChoice, ObserverChoice,
-        OmsNextConfig, OmsResult, ToolPackPreset, default_data_dir, resolve_workspace_policy,
+        OmsNextConfig, OmsResult, ToolPackPreset, resolve_workspace_policy,
     },
     doctor::run_doctor,
     init_wizard::run_init_wizard_with_path,
@@ -45,7 +45,7 @@ use oms_next::{
     },
     ops::run_single_turn,
     profiles::{
-        ShellKind, infer_profile_for_session, list_profiles, profile_config_path, profile_data_dir,
+        ShellKind, infer_profile_for_session, list_profiles, profile_config_path,
         render_profile_alias_script, resolve_active_profile_name,
     },
     provider_listing::{run_bedrock_models_cmd, run_providers_cmd},
@@ -87,28 +87,19 @@ pub(crate) fn default_workspace() -> PathBuf {
 
 use crate::dispatch_frontends::safe_data_dir_for_workspace;
 
-/// Resolve the host data directory from explicit `--data-dir`, then user-level `cfg.data_dir`
-/// (already stripped if the config file lives inside `workspace`), then active profile or default XDG/AppData.
-fn data_dir_for_config(
+/// The data directory for a command that writes a credential. Fails if tools that work in the
+/// current directory could read it (`R13`/`R19`), as a session there would.
+fn credential_data_dir(
     explicit: Option<PathBuf>,
     cfg: &OmsNextConfig,
+    config_path: Option<&Path>,
     profile: Option<&str>,
 ) -> OmsResult<PathBuf> {
-    if let Some(dir) = explicit {
-        return Ok(dir);
-    }
-    if let Some(configured) = cfg
-        .data_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        return Ok(PathBuf::from(configured));
-    }
-    if let Some(name) = profile {
-        return profile_data_dir(name);
-    }
-    default_data_dir()
+    let workspace = default_workspace();
+    let is_explicit = explicit.is_some();
+    let dir = safe_data_dir_for_workspace(explicit, cfg, config_path, &workspace, profile)?;
+    resolve_workspace_policy(&workspace, &dir, is_explicit)?;
+    Ok(dir)
 }
 
 /// Enforce `R13`/`R19` workspace trust boundaries on `cfg`: sanitize if the user `--config`
@@ -258,10 +249,13 @@ pub(crate) fn session_by_id(id: Option<NonZeroU64>) -> SessionRequest {
 fn build_launch_options_from_run(
     args: &RunArgs,
     cfg: &OmsNextConfig,
+    config_path: Option<&Path>,
     profile: Option<&str>,
 ) -> OmsResult<RuntimeLaunchOptions> {
     let explicit_data_dir = args.data_dir.is_some();
-    let mut data_dir = data_dir_for_config(args.data_dir.clone(), cfg, profile)?;
+    let workspace = args.workspace.clone().unwrap_or_else(default_workspace);
+    let mut data_dir =
+        safe_data_dir_for_workspace(args.data_dir.clone(), cfg, config_path, &workspace, profile)?;
     if !explicit_data_dir && profile.is_none() {
         if let Some(sid) = args.session_id.map(NonZeroU64::get) {
             if let Some((inferred_profile, inferred_dir)) = infer_profile_for_session(sid) {
@@ -273,7 +267,7 @@ fn build_launch_options_from_run(
         }
     }
     let mut opts = RuntimeLaunchOptions {
-        workspace: args.workspace.clone().unwrap_or_else(default_workspace),
+        workspace,
         data_dir,
         explicit_data_dir,
         session_id: None,
@@ -439,6 +433,15 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
         Some(path) => OmsNextConfig::load_from_path(path)?,
         None => OmsNextConfig::load_default()?,
     };
+    let host_data_dir = |explicit: Option<PathBuf>| {
+        safe_data_dir_for_workspace(
+            explicit,
+            &cfg,
+            config_override.as_deref(),
+            &default_workspace(),
+            active_profile.as_deref(),
+        )
+    };
 
     let runs_a_session = matches!(
         cli.command,
@@ -508,7 +511,13 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
         Some(Commands::Doctor(args)) => {
             let workspace = args.workspace.unwrap_or_else(default_workspace);
             apply_workspace_config_guards(&mut cfg, config_override.as_deref(), &workspace)?;
-            let data_dir = data_dir_for_config(args.data_dir, &cfg, active_profile.as_deref())?;
+            let data_dir = safe_data_dir_for_workspace(
+                args.data_dir,
+                &cfg,
+                config_override.as_deref(),
+                &workspace,
+                active_profile.as_deref(),
+            )?;
             run_doctor(
                 &cfg,
                 config_override.as_deref(),
@@ -520,7 +529,12 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
         Some(Commands::Run(args)) => {
             let workspace = args.workspace.clone().unwrap_or_else(default_workspace);
             apply_workspace_config_guards(&mut cfg, config_override.as_deref(), &workspace)?;
-            let mut opts = build_launch_options_from_run(&args, &cfg, active_profile.as_deref())?;
+            let mut opts = build_launch_options_from_run(
+                &args,
+                &cfg,
+                config_override.as_deref(),
+                active_profile.as_deref(),
+            )?;
             let request = if args.continue_last {
                 SessionRequest::Latest
             } else {
@@ -531,76 +545,53 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             Box::pin(run_single_turn(&cfg, opts, &args.prompt, json_out)).await
         }
         Some(Commands::Providers) => run_providers_cmd(&cfg, json_out),
-        Some(Commands::Auth { command }) => {
-            let workspace = default_workspace();
-            match command {
-                AuthCommands::Status { data_dir } => {
-                    let dir = safe_data_dir_for_workspace(
-                        data_dir,
-                        &cfg,
-                        config_override.as_deref(),
-                        &workspace,
-                        active_profile.as_deref(),
-                    )?;
-                    run_auth_status_cmd(&dir, json_out)
-                }
-                AuthCommands::List { data_dir, provider } => {
-                    let dir = safe_data_dir_for_workspace(
-                        data_dir,
-                        &cfg,
-                        config_override.as_deref(),
-                        &workspace,
-                        active_profile.as_deref(),
-                    )?;
-                    run_auth_list_cmd(&dir, provider.as_deref(), json_out)
-                }
-                AuthCommands::Login {
-                    provider,
-                    data_dir,
-                    callback_port,
-                } => {
-                    let dir = safe_data_dir_for_workspace(
-                        data_dir,
-                        &cfg,
-                        config_override.as_deref(),
-                        &workspace,
-                        active_profile.as_deref(),
-                    )?;
-                    run_auth_login_cmd(&dir, &provider, callback_port, json_out).await
-                }
-                AuthCommands::Add {
-                    provider,
-                    data_dir,
-                    api_key_env,
-                    label,
-                } => {
-                    let dir = safe_data_dir_for_workspace(
-                        data_dir,
-                        &cfg,
-                        config_override.as_deref(),
-                        &workspace,
-                        active_profile.as_deref(),
-                    )?;
-                    run_auth_add_cmd(
-                        &dir,
-                        &provider,
-                        api_key_env.as_deref(),
-                        label.as_deref(),
-                        json_out,
-                    )
-                }
-                AuthCommands::Remove { id, data_dir } => {
-                    let dir = safe_data_dir_for_workspace(
-                        data_dir,
-                        &cfg,
-                        config_override.as_deref(),
-                        &workspace,
-                        active_profile.as_deref(),
-                    )?;
-                    run_auth_remove_cmd(&dir, id, json_out)
-                }
+        Some(Commands::Auth { command }) => match command {
+            AuthCommands::Status { data_dir } => {
+                let dir = host_data_dir(data_dir)?;
+                run_auth_status_cmd(&dir, json_out)
             }
-        }
+            AuthCommands::List { data_dir, provider } => {
+                let dir = host_data_dir(data_dir)?;
+                run_auth_list_cmd(&dir, provider.as_deref(), json_out)
+            }
+            AuthCommands::Login {
+                provider,
+                data_dir,
+                callback_port,
+            } => {
+                let dir = credential_data_dir(
+                    data_dir,
+                    &cfg,
+                    config_override.as_deref(),
+                    active_profile.as_deref(),
+                )?;
+                run_auth_login_cmd(&dir, &provider, callback_port, json_out).await
+            }
+            AuthCommands::Add {
+                provider,
+                data_dir,
+                api_key_env,
+                label,
+            } => {
+                let dir = credential_data_dir(
+                    data_dir,
+                    &cfg,
+                    config_override.as_deref(),
+                    active_profile.as_deref(),
+                )?;
+                run_auth_add_cmd(
+                    &dir,
+                    &provider,
+                    api_key_env.as_deref(),
+                    label.as_deref(),
+                    json_out,
+                )
+            }
+            AuthCommands::Remove { id, data_dir } => {
+                let dir = host_data_dir(data_dir)?;
+                run_auth_remove_cmd(&dir, id, json_out)
+            }
+        },
         Some(Commands::Bedrock { command }) => match command {
             BedrockCommands::Models { region, profile } => {
                 run_bedrock_models_cmd(region.as_deref(), profile.as_deref(), json_out).await

@@ -669,3 +669,49 @@ fn auth_add_list_and_remove_cli_commands_round_trip_without_leaking_secret() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(feature = "auth")]
+#[test]
+fn auth_commands_never_write_credentials_into_the_workspace() {
+    let dir = temp_dir("auth-workspace");
+    let home = dir.join("home");
+    let ws = dir.join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("config.toml"), "data_dir = \"./.oms-data\"\n").unwrap();
+    let auth_add = |current_dir: &Path, options: &[&str]| {
+        oms_next_cmd(&home)
+            .current_dir(current_dir)
+            .env("OMS_TEST_ADD_KEY", "sk-ant-workspace-test-998877")
+            .args(["auth", "add", "anthropic"])
+            .args(["--api-key-env", "OMS_TEST_ADD_KEY"])
+            .args(options)
+            .output()
+            .expect("run auth add")
+    };
+
+    let refused = auth_add(&ws, &["--data-dir", "sub"]);
+    assert!(!refused.status.success(), "{refused:?}");
+
+    // The config is in the workspace, so its data directory does not count.
+    let added = auth_add(&ws, &["--config", "config.toml"]);
+    assert!(added.status.success(), "{added:?}");
+    let status = oms_next_cmd(&home)
+        .current_dir(&ws)
+        .args(["--json", "--config", "config.toml", "auth", "status"])
+        .output()
+        .expect("run auth status");
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["credential_count"], 1, "{status}");
+
+    let left: Vec<_> = fs::read_dir(&ws)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["config.toml"]);
+
+    // Tools never get the home directory, so its own data directory is fine there.
+    let at_home = auth_add(&home, &[]);
+    assert!(at_home.status.success(), "{at_home:?}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -9,6 +9,8 @@
 //! - Direct and transitive `@import` directives inside `AGENTS.md`, `CLAUDE.md`,
 //!   `.oms/SYSTEM.md`, and `.oms/APPEND_SYSTEM.md` that resolve inside `restricted_paths`
 //!   (compared with `may_be_same_name`, `CS-48`) are skipped unread with a warning (`R13`).
+//! - Skills, rules, and slash commands inside `restricted_paths` are neither offered nor readable
+//!   through `skill://` and `rule://`, and neither are restricted files in other skills (`R13`).
 //! - All discovered slash commands are purely declarative Markdown (zero executable code, `R16`).
 
 #![forbid(unsafe_code)]
@@ -20,10 +22,11 @@ use std::path::{Path, PathBuf};
 
 use oms_context_discovery::{
     BucketRulesOptions, BuiltSystemPrompt, ContextDiscoveryConfig, DiscoveryContext,
-    DiscoveryContextOptions, MAIN_AGENT_RULE_NAME, Rule, RuleDiscoveryConfig, SUB_AGENT_RULE_NAME,
-    Skill, SkillDiscoveryConfig, SlashCommand, SlashCommandDiscoveryConfig, SystemPromptBuilder,
-    SystemPromptOverrideSource, SystemPromptPlacement, bucket_rules, discover_project_context,
-    discover_rules, discover_skills, discover_slash_commands,
+    DiscoveryContextOptions, MAIN_AGENT_RULE_NAME, RestrictedPathMatcher, Rule,
+    RuleDiscoveryConfig, SUB_AGENT_RULE_NAME, Skill, SkillDiscoveryConfig, SlashCommand,
+    SlashCommandDiscoveryConfig, SystemPromptBuilder, SystemPromptOverrideSource,
+    SystemPromptPlacement, bucket_rules, discover_project_context, discover_rules, discover_skills,
+    discover_slash_commands,
 };
 use oms_contracts::{ContentDigest, PromptPrefixFingerprint};
 
@@ -58,10 +61,29 @@ pub struct DiscoveredWorkspacePrompt {
     pub skills: Vec<Skill>,
     /// Rules exposed for `rule://` URI resolution when `read_file` is active.
     pub rules: Vec<Rule>,
+    /// What `skill://` and `rule://` URI resolution must refuse.
+    pub restricted: RestrictedPathMatcher,
     /// Declarative Markdown slash commands discovered for the workspace/user.
     pub slash_commands: Vec<SlashCommand>,
     /// Non-fatal warnings surfaced during discovery.
     pub warnings: Vec<String>,
+}
+
+/// `entries` for a search in `ctx`. A relative entry means a place in the workspace, but discovery
+/// compares it with the root of the repository, which can be further up.
+fn restricted_paths_for(ctx: &DiscoveryContext, entries: &[String]) -> Vec<String> {
+    if ctx.workspace_root() == ctx.cwd {
+        return entries.to_vec();
+    }
+
+    let in_workspace = entries
+        .iter()
+        .map(|entry| entry.trim())
+        .filter(|entry| {
+            !entry.is_empty() && !entry.starts_with('~') && !Path::new(entry).is_absolute()
+        })
+        .map(|entry| ctx.cwd.join(entry).to_string_lossy().into_owned());
+    entries.iter().cloned().chain(in_workspace).collect()
 }
 
 /// Discover workspace context, skills, rules, and declarative slash commands anchored at
@@ -69,7 +91,8 @@ pub struct DiscoveredWorkspacePrompt {
 ///
 /// - When `role == PromptRole::Guest`, skips discovery completely so user skills, rules, and
 ///   `APPEND_SYSTEM.md` never leak to remote guest subagents.
-/// - Filters context files and `@import` targets against `restricted_paths` before reading them.
+/// - Filters context files, `@import` targets, skills, rules, and slash commands against
+///   `restricted_paths` before reading them.
 /// - Only emits `<skills>` and `<domain-rules>` URI references when `include_uri_resources` is
 ///   `true` (meaning `read_file` has registered `skill://` and `rule://` resolvers).
 #[expect(
@@ -117,6 +140,7 @@ pub fn build_workspace_system_prompt(
             rule_count: 0,
             skills: Vec::new(),
             rules: Vec::new(),
+            restricted: RestrictedPathMatcher::new(workspace, restricted_paths),
             slash_commands: Vec::new(),
             warnings: Vec::new(),
         });
@@ -136,24 +160,38 @@ pub fn build_workspace_system_prompt(
     };
     let ctx = DiscoveryContext::with_options(&abs_workspace, options)
         .map_err(|error| format!("context discovery initialization failed: {error}"))?;
+    let restricted_paths = restricted_paths_for(&ctx, restricted_paths);
+    let restricted = RestrictedPathMatcher::for_context(&ctx, &restricted_paths);
 
     let mut warnings = Vec::new();
 
     let context_cfg = ContextDiscoveryConfig {
         expand_at_imports: true,
         exclude_agents_md: is_subagent,
-        restricted_paths: restricted_paths.to_vec(),
+        restricted_paths: restricted_paths.clone(),
         ..ContextDiscoveryConfig::default()
     };
     let project_ctx = discover_project_context(&ctx, &context_cfg)
         .map_err(|error| format!("project context discovery failed: {error}"))?;
     warnings.extend(project_ctx.warnings);
 
-    let skill_result = discover_skills(&ctx, &SkillDiscoveryConfig::default());
+    let skill_result = discover_skills(
+        &ctx,
+        &SkillDiscoveryConfig {
+            restricted_paths: restricted_paths.clone(),
+            ..SkillDiscoveryConfig::default()
+        },
+    );
     warnings.extend(skill_result.warnings);
     let skills = skill_result.skills;
 
-    let rule_result = discover_rules(&ctx, &RuleDiscoveryConfig::default());
+    let rule_result = discover_rules(
+        &ctx,
+        &RuleDiscoveryConfig {
+            restricted_paths: restricted_paths.clone(),
+            ..RuleDiscoveryConfig::default()
+        },
+    );
     warnings.extend(rule_result.warnings);
     let agent_name = if is_subagent {
         SUB_AGENT_RULE_NAME
@@ -171,7 +209,13 @@ pub fn build_workspace_system_prompt(
     let generic_rules = buckets.generic_rules;
     let domain_rules = buckets.domain_rules;
 
-    let cmd_result = discover_slash_commands(&ctx, &SlashCommandDiscoveryConfig::default());
+    let cmd_result = discover_slash_commands(
+        &ctx,
+        &SlashCommandDiscoveryConfig {
+            restricted_paths: restricted_paths.clone(),
+            ..SlashCommandDiscoveryConfig::default()
+        },
+    );
     warnings.extend(cmd_result.warnings);
     let slash_commands = cmd_result.commands;
 
@@ -198,7 +242,7 @@ pub fn build_workspace_system_prompt(
         .with_tools(active_tool_ids.to_vec())
         .with_context_files(project_ctx.files)
         .with_generic_rules(generic_rules)
-        .with_restricted_paths(restricted_paths.to_vec())
+        .with_restricted_paths(restricted_paths)
         .with_exclude_agents_md(is_subagent);
 
     if include_uri_resources {
@@ -225,6 +269,7 @@ pub fn build_workspace_system_prompt(
         rule_count,
         skills: exposed_skills,
         rules: uri_rules,
+        restricted,
         slash_commands,
         warnings,
     })

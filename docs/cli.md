@@ -77,7 +77,7 @@ shell_sandbox = "workspace"
 | --- | --- |
 | `approval_mode` | When you are asked before a tool runs. `default`: if it changes something, runs a program, uses a secret or leaves your machine. `prompt-all`: always. `yolo`: never, except for restricted paths. `--yolo` turns the last one on for one run. `yolo` is ignored with a note if the config file is in the workspace, because the agent could write it there. There is no key for `--auto-approve` |
 | `denied_tools` | Tools that are always refused, also with `--yolo` and `--auto-approve`. Use the names that `/tools` shows, for example `read_file` or `shell`. `swarm` and `mesh` are one tool, so each name denies both |
-| `restricted_paths` | A call that names a path in one of these places always asks, also with `--yolo`. Paths are relative to the workspace, absolute, or start with `~/`, and upper and lower case count as the same. A path that cannot be compared, for example one with `..`, asks too. So does a store module that can use files and names no path, or a folder that contains one of these places |
+| `restricted_paths` | A call that names a path in one of these places always asks, also with `--yolo`. Paths are relative to the workspace, absolute, or start with `~/`, and upper and lower case count as the same. A path that cannot be compared, for example one with `..`, asks too. So does a store module that can use files and names no path, or a folder that contains one of these places. Skills, rules and slash commands in one of these places are not loaded, and `skill://` and `rule://` never read there |
 | `shell_sandbox` | `workspace` (default) or `off`. With `off`, shell commands have all your rights. With `workspace`, a single command can ask to run without the sandbox, and the prompt then says `NO SANDBOX`. `--auto-approve` and `--yolo` refuse that |
 | `shell_program` | Absolute path of the POSIX shell that runs the commands. The default is `/bin/sh`, and on Windows the `bash.exe` of Git for Windows |
 
@@ -111,7 +111,8 @@ A repository may contain `<workspace>/.oms/config.toml`. It is applied strictly 
 
 - `denied_tools` and `restricted_paths` can only be **added** to your user lists, never removed.
 - `approval_mode` can only become **stricter** (e.g. `default` -> `prompt-all`); `yolo` is always rejected.
-- `default_provider` is rejected if it differs from your configured user provider; `default_model` is accepted only when it targets your configured user provider (a project cannot redirect prompts or API keys to another provider).
+- `tools` can only name tools that you selected too, and is rejected if the new selection has a right that yours does not have. For example, `board` on its own may write files, so it is rejected if you chose `safe`.
+- `default_provider` is rejected if it differs from your configured user provider; `default_model` is accepted only when it targets your configured user provider (a project cannot redirect prompts or API keys to another provider). With `oms-catalog` the model must name the provider of your own `default_model`.
 - `memory` and `observer` may only be turned `off`, never turned on when you have disabled them.
 - `data_dir`, `allow_home`, `endpoint_override`, `shell_sandbox = "off"`, `shell_program`, `ssh_hosts`, `browser_origins`, `browser_public_subresources`, `[[language_servers]]`, `[[debug_adapters]]`, `mesh_*`, and `mcp.enable_project_config = true` are always rejected from project config.
 - `[mcp]` `only_mcp` in project config is intersected with your user `only_mcp` allowlist (strict attenuation).
@@ -135,6 +136,7 @@ Notes on MCP transport limits:
 - User `mcp.json` is skipped with a notice if the user config directory itself lies inside the active workspace.
 - Stdio MCP servers always run under a strict confinement policy (no network access, no subprocess spawning, read-only workspace access). Servers started via wrappers such as `npx`, `uvx`, or `docker` — and stdio servers on Windows when workspace paths are attached — cannot run inside this sandbox and are skipped with a notice.
 - HTTP/SSE MCP servers currently support at most one brokered header; servers configured with multiple headers are skipped with a notice naming the configured headers so none are dropped silently.
+- The values of environment variables that a server config names as `${VAR}` are redacted in the session, except values shorter than 8 bytes and paths that exist, such as `${HOME}`.
 
 ### Language servers and debug adapters
 
@@ -246,7 +248,7 @@ A running session keeps its provider, model and server when you change the mode,
 ### Copilot and web search environment variables
 
 - **GitHub Copilot (`provider-copilot`)**: reads `GITHUB_COPILOT_TOKEN` (not ambient `GITHUB_TOKEN`, which is commonly set for `gh` and CI scripts) or an encrypted `github-copilot` OAuth account stored via `oms-next auth login github-copilot`. Set `COPILOT_ENTERPRISE_HOST` (e.g. `company.ghe.com`) for GitHub Enterprise Copilot, or `COPILOT_API_BASE_URL` for an explicit base URL override.
-- **Web search (`tool-web`)**: `web_search` registers configured search API keys strictly inside the scoped HTTP credential broker with automatic redaction. Supported keys: `BRAVE_API_KEY`, `TAVILY_API_KEY`, `EXA_API_KEY`, `PERPLEXITY_API_KEY`, `KAGI_API_KEY`, `FIRECRAWL_API_KEY`, `PARALLEL_API_KEY`, `JINA_API_KEY`, and self-hosted `SEARXNG_URL` (with optional `SEARXNG_API_KEY`). When `SEARXNG_URL` is set, requests target your configured origin via the scoped broker (`RedirectPolicy::DenyAll`) and the keyless DuckDuckGo fallback is omitted.
+- **Web search (`tool-web`)**: `web_search` registers configured search API keys strictly inside the scoped HTTP credential broker with automatic redaction. Supported keys: `BRAVE_API_KEY`, `TAVILY_API_KEY`, `EXA_API_KEY`, `PERPLEXITY_API_KEY`, `KAGI_API_KEY`, `FIRECRAWL_API_KEY`, `PARALLEL_API_KEY`, `JINA_API_KEY`, and self-hosted `SEARXNG_URL` (without a query, and with optional `SEARXNG_API_KEY`). When `SEARXNG_URL` is set, requests target your configured origin via the scoped broker (`RedirectPolicy::DenyAll`) and the keyless DuckDuckGo fallback is omitted.
 
 ## Credentials (`auth`)
 
@@ -269,7 +271,7 @@ oms-next auth remove 1
 | `auth add <provider>` | Store an encrypted API key for `openai`, `anthropic` (`claude`), `google` (`gemini`), `openrouter`, or `xai`, read from `--api-key-env <VAR>` or stdin (never as a CLI argument); accepts `--label <text>` |
 | `auth remove <id>` | Permanently remove credential `#<id>` from `agent.db` |
 
-All `auth` commands accept `--data-dir <dir>` (falling back to `data_dir` in `config.toml`, then the default data directory).
+All `auth` commands accept `--data-dir <dir>` (falling back to `data_dir` in `config.toml`, then the default data directory). `data_dir` is ignored if the config file is in the current directory or below it. `auth login` and `auth add` refuse a data directory there, because tools could read it.
 
 ## Subagents
 
