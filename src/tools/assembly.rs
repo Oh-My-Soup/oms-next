@@ -827,6 +827,7 @@ mod tests {
             );
         }
 
+        drop(assembled);
         drop(store);
         fs::remove_dir_all(&dir).unwrap();
     }
