@@ -66,7 +66,9 @@ impl SettingChanges {
         while let Some(request) = waiting.pop_front().or_else(|| requests.try_recv().ok()) {
             match request {
                 WorkerRequest::ChangeSetting { key, change } => self.add(key, change),
-                other @ (WorkerRequest::Prompt(_) | WorkerRequest::Command(_)) => {
+                other @ (WorkerRequest::Prompt(_)
+                | WorkerRequest::Command(_)
+                | WorkerRequest::Action(_)) => {
                     waiting.push_front(other);
                     return;
                 }
@@ -188,6 +190,19 @@ pub(super) async fn save_setting_changes(state: &mut TuiWorkerState, changes: Se
     }
 }
 
+/// Apply and persist already-validated [`SettingValue`] entries into `state.cfg` and the config
+/// file, queuing them in `state.unsaved` for retry if the write fails.
+pub(super) async fn persist_setting_values(state: &mut TuiWorkerState, values: &[SettingValue]) {
+    if values.is_empty() {
+        return;
+    }
+    for value in values {
+        value.write_to(&mut state.cfg);
+        value.clear_override(&mut state.opts);
+    }
+    save_values(state, values).await;
+}
+
 /// Write settings that are in effect into the config file, and tell the user.
 async fn save_values(state: &mut TuiWorkerState, values: &[SettingValue]) {
     let saved = write_config(state, values);
@@ -284,7 +299,16 @@ pub(super) async fn handle_reload_command(
         }
     };
     state.launch.apply_look(&mut cfg);
-    let ignored_yolo = cfg.ignore_project_yolo(Some(&path), &state.opts.workspace);
+    let mut security_notices = cfg.sanitize_workspace_config(Some(&path), &state.opts.workspace);
+    match cfg.apply_project_config(&state.opts.workspace) {
+        Ok(report) => security_notices.extend(report.notices()),
+        Err(problem) => {
+            let text =
+                format!("The project config was not read, so nothing has changed: {problem}");
+            state.ui.error(CODE, text).await;
+            return false;
+        }
+    }
 
     let mut opts = state.launch.opts.clone();
     for value in &state.unsaved {
@@ -336,7 +360,7 @@ pub(super) async fn handle_reload_command(
         .ui
         .success(CODE, format!("Read `{}`. {in_use}", path.display()))
         .await;
-    if let Some(notice) = ignored_yolo {
+    for notice in security_notices {
         state.ui.warning("APPROVAL", notice).await;
     }
     false

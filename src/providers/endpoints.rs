@@ -128,17 +128,81 @@ fn default_endpoint_for_provider(kind: ProviderKind, model_id: &str) -> String {
                 format!("{base}/chat/completions")
             }
         }
+        ProviderKind::Copilot => {
+            if let Some(base) = non_empty_env("COPILOT_API_BASE_URL") {
+                normalize_copilot_endpoint(&base)
+            } else if let Some(enterprise_host) = non_empty_env("COPILOT_ENTERPRISE_HOST") {
+                copilot_enterprise_default_endpoint(&enterprise_host)
+            } else {
+                "https://api.githubcopilot.com/chat/completions".to_owned()
+            }
+        }
     }
 }
 
 fn normalize_openai_endpoint(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.ends_with("/responses") || trimmed.ends_with("/chat/completions") {
+    #[cfg(feature = "provider-openai")]
+    {
+        if let Some(kind) = oms_provider_openai::OpenAiApiKind::from_endpoint(trimmed) {
+            return kind.resolve_endpoint(trimmed);
+        }
+    }
+    if trimmed.ends_with("/codex/responses")
+        || trimmed.ends_with("/responses")
+        || trimmed.ends_with("/chat/completions")
+    {
         trimmed.to_owned()
+    } else if trimmed.ends_with("/codex") {
+        format!("{trimmed}/responses")
+    } else if trimmed.ends_with("/backend-api") {
+        format!("{trimmed}/codex/responses")
     } else if trimmed.ends_with("/v1") {
         format!("{trimmed}/responses")
     } else {
         format!("{trimmed}/v1/responses")
+    }
+}
+
+fn copilot_enterprise_default_endpoint(raw: &str) -> String {
+    #[cfg(feature = "provider-copilot")]
+    {
+        match oms_provider_copilot::CopilotHost::from_optional_enterprise(Some(raw)) {
+            Ok(host) => normalize_copilot_endpoint(&host.default_copilot_api_base_url()),
+            Err(_) => "https://api.githubcopilot.com/chat/completions".to_owned(),
+        }
+    }
+    #[cfg(not(feature = "provider-copilot"))]
+    {
+        let trimmed = raw
+            .trim()
+            .trim_start_matches("https://")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if trimmed.is_empty()
+            || matches!(
+                trimmed.as_str(),
+                "github.com" | "www.github.com" | "api.github.com"
+            )
+            || trimmed.contains(['/', '?', '#', '@', '\\'])
+        {
+            "https://api.githubcopilot.com/chat/completions".to_owned()
+        } else if trimmed.starts_with("copilot-api.") {
+            format!("https://{trimmed}/chat/completions")
+        } else {
+            format!("https://copilot-api.{trimmed}/chat/completions")
+        }
+    }
+}
+
+pub(super) fn normalize_copilot_endpoint(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        "https://api.githubcopilot.com/chat/completions".to_owned()
+    } else if trimmed.ends_with("/chat/completions") || trimmed.ends_with("/responses") {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}/chat/completions")
     }
 }
 
@@ -221,6 +285,7 @@ pub(super) fn normalize_vertex_base_url(raw: &str) -> String {
     feature = "provider-anthropic",
     feature = "provider-azure",
     feature = "provider-bedrock",
+    feature = "provider-copilot",
     feature = "provider-google",
     feature = "provider-ollama",
     feature = "provider-openai",
@@ -280,6 +345,7 @@ pub(super) fn resolve_endpoint_for_spec(
             ProviderKind::Ollama => normalize_ollama_endpoint(raw),
             ProviderKind::OpenRouter => normalize_openrouter_endpoint(raw),
             ProviderKind::Xai => normalize_xai_endpoint_str(raw),
+            ProviderKind::Copilot => normalize_copilot_endpoint(raw),
             ProviderKind::Vertex => normalize_vertex_base_url(raw),
             ProviderKind::Google | ProviderKind::Bedrock | ProviderKind::Azure => raw.to_owned(),
         },
@@ -296,6 +362,7 @@ mod tests {
         feature = "provider-anthropic",
         feature = "provider-azure",
         feature = "provider-bedrock",
+        feature = "provider-copilot",
         feature = "provider-google",
         feature = "provider-ollama",
         feature = "provider-openai",
@@ -327,6 +394,26 @@ mod tests {
     }
 
     #[test]
+    fn normalize_openai_endpoint_preserves_codex_backend_api_paths() {
+        assert_eq!(
+            normalize_openai_endpoint("https://chatgpt.com/backend-api"),
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+        assert_eq!(
+            normalize_openai_endpoint("https://chatgpt.com/backend-api/codex"),
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+        assert_eq!(
+            normalize_openai_endpoint("https://api.openai.com/v1"),
+            "https://api.openai.com/v1/responses"
+        );
+        assert_eq!(
+            normalize_openai_endpoint("https://api.openai.com/v1/chat/completions"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+    }
+
+    #[test]
     fn normalize_vertex_base_url_handles_full_and_base_urls_and_preserves_bad_query() {
         assert_eq!(
             normalize_vertex_base_url(
@@ -341,6 +428,45 @@ mod tests {
         assert_eq!(
             normalize_vertex_base_url("https://psc.example.com/v1?key=secret"),
             "https://psc.example.com/v1?key=secret"
+        );
+    }
+
+    #[test]
+    fn copilot_default_endpoint_honors_enterprise_host_and_explicit_override() {
+        const PROBE_ENV: &str = "OMS_NEXT_TEST_COPILOT_ENTERPRISE_EP";
+
+        if std::env::var_os(PROBE_ENV).is_some() {
+            assert_eq!(
+                resolve_endpoint_for_spec(ProviderKind::Copilot, "gpt-4.1", None),
+                "https://copilot-api.company.ghe.com/chat/completions"
+            );
+            assert_eq!(
+                resolve_endpoint_for_spec(
+                    ProviderKind::Copilot,
+                    "gpt-4.1",
+                    Some("https://custom.example/responses")
+                ),
+                "https://custom.example/responses"
+            );
+            return;
+        }
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "providers::endpoints::tests::copilot_default_endpoint_honors_enterprise_host_and_explicit_override",
+                "--nocapture",
+            ])
+            .env(PROBE_ENV, "1")
+            .env("COPILOT_ENTERPRISE_HOST", "company.ghe.com")
+            .env_remove("COPILOT_API_BASE_URL")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "stdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

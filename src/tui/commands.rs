@@ -1,12 +1,18 @@
 //! Slash commands that the worker executes.
 
+use std::time::Duration;
+
+use oms_contracts::{HostUiRequest, HostUiResponse};
 use tokio::sync::watch;
 
 use super::{
-    TuiWorkerState,
+    APPROVAL_LIMIT, TuiWorkerState,
+    actions::{send_rewind_entries, send_tree_nodes},
     export::handle_export_command,
     live_stack::LiveStackHandle,
-    model_commands::{handle_effort_command, handle_model_command, handle_provider_command},
+    model_commands::{
+        ModelCommandOutcome, handle_effort_command, handle_model_command, handle_provider_command,
+    },
     reports::{
         handle_beads_command, handle_board_command, handle_doctor_command, handle_memory_command,
         handle_status_command, handle_tools_command,
@@ -46,7 +52,12 @@ pub(super) async fn handle_runtime_command(
     }
     let (name, arg) = split_command(raw_cmd);
     match name.as_str() {
-        "/model" => return Box::pin(handle_model_command(state, arg, shutdown_rx)).await,
+        "/model" => {
+            return matches!(
+                Box::pin(handle_model_command(state, arg, shutdown_rx)).await,
+                ModelCommandOutcome::Ending
+            );
+        }
         "/provider" | "/providers" => {
             return Box::pin(handle_provider_command(state, arg, shutdown_rx)).await;
         }
@@ -64,6 +75,7 @@ pub(super) async fn handle_runtime_command(
             return Box::pin(switch_mode(state, next_mode, shutdown_rx)).await;
         }
         "/goal" => return Box::pin(handle_goal_command(state, arg, shutdown_rx)).await,
+        "/ask" => return handle_ask_command(state, arg, shutdown_rx).await,
         "/btw" => return handle_btw_command(state, arg, shutdown_rx).await,
         "/resume" => return Box::pin(handle_resume_command(state, arg, shutdown_rx)).await,
         "/new" | "/fresh" => return Box::pin(handle_new_command(state, shutdown_rx)).await,
@@ -71,7 +83,11 @@ pub(super) async fn handle_runtime_command(
         "/fork" => return Box::pin(handle_fork_command(state, arg, shutdown_rx)).await,
         "/reload" => return Box::pin(handle_reload_command(state, shutdown_rx)).await,
         "/rename" => handle_rename_command(state, arg).await,
-        "/tree" => handle_tree_command(state).await,
+        "/tree" => {
+            handle_tree_command(state).await;
+            send_tree_nodes(state).await;
+        }
+        "/rewind" => send_rewind_entries(state).await,
         "/session" => handle_session_command(state).await,
         "/export" => handle_export_command(state, arg).await,
         "/context" => handle_context_command(state).await,
@@ -267,6 +283,69 @@ async fn handle_compact_command(state: &mut TuiWorkerState) {
             )
             .await;
     }
+}
+
+/// Dispatch a non-security interactive `HostUiRequest` prompt through the `R16`-isolated
+/// `HostUiPort` / `HostUiBroker` bridge and report the operator's answer.
+async fn handle_ask_command(
+    state: &mut TuiWorkerState,
+    arg: &str,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    const CODE: &str = "ASK";
+    let prompt = arg.trim();
+    if prompt.is_empty() {
+        state
+            .ui
+            .warning(
+                CODE,
+                "Usage: `/ask <prompt>` to open an interactive dialog.",
+            )
+            .await;
+        return false;
+    }
+
+    let id = state.next_host_ui_id;
+    state.next_host_ui_id = state.next_host_ui_id.saturating_add(1);
+    let request = HostUiRequest::PromptInput {
+        request_id: format!("worker-ask-{id}"),
+        prompt: prompt.to_owned(),
+        placeholder: None,
+    };
+
+    let response = tokio::select! {
+        biased;
+        () = wait_for_shutdown(shutdown_rx) => {
+            state.host_ui.dismiss_all();
+            return true;
+        }
+        reply = state.host_ui.request(request, APPROVAL_LIMIT.min(Duration::from_secs(300))) => reply,
+    };
+
+    match response {
+        Ok(HostUiResponse::InputProvided { value, .. }) => {
+            state
+                .ui
+                .info(CODE, format!("Answered: {}", state.redact(&value)))
+                .await;
+        }
+        Ok(HostUiResponse::OptionSelected { index, .. }) => {
+            state
+                .ui
+                .info(CODE, format!("Selected option #{index}."))
+                .await;
+        }
+        Ok(HostUiResponse::Acknowledged { .. }) => {
+            state.ui.info(CODE, "Acknowledged.").await;
+        }
+        Ok(HostUiResponse::Dismissed { .. }) => {
+            state.ui.info(CODE, "Dialog dismissed.").await;
+        }
+        Err(error) => {
+            state.ui.error(CODE, error).await;
+        }
+    }
+    false
 }
 
 /// Answer a question without adding it to the session. The journal records that a request was

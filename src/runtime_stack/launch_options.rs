@@ -37,6 +37,9 @@ pub struct RuntimeLaunchOptions {
     pub approval_mode_override: Option<ApprovalModeChoice>,
     pub explicit_store_modules: Vec<String>,
     pub oms_agent_dir: Option<PathBuf>,
+    /// Override `$HOME` for context discovery (used by tests to stay isolated from host
+    /// `~/.agents/skills`, `CS-51`).
+    pub context_home_dir: Option<PathBuf>,
     /// How the swarm of the session reaches other machines.
     pub mesh: MeshOptions,
 }

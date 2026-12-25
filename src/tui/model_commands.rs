@@ -13,18 +13,29 @@ use crate::{
     modules::format_enable_hint,
     providers::{
         ProviderKind, ProviderStatus, ResolvedProviderSpec, choose_model, choose_provider,
-        discover_provider_statuses, spec_supports_thinking_effort,
+        discover_provider_statuses_in, spec_supports_thinking_effort,
     },
 };
+
+/// Result of running `/model` (or a model picker switch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ModelCommandOutcome {
+    /// A new model or reasoning effort took effect.
+    Switched,
+    /// No model change took effect (overview printed, invalid selector, or stack swap failed).
+    Failed,
+    /// The program is shutting down.
+    Ending,
+}
 
 pub(super) async fn handle_model_command(
     state: &mut TuiWorkerState,
     arg: &str,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> bool {
+) -> ModelCommandOutcome {
     if arg.is_empty() {
         state.ui.info("MODEL", model_overview(state)).await;
-        return false;
+        return ModelCommandOutcome::Failed;
     }
     // `Shift+Tab` in the interface sends this too.
     if let Some(effort) = ThinkingEffort::parse(arg) {
@@ -36,7 +47,7 @@ pub(super) async fn handle_model_command(
         Ok(effort) => change.effort = effort.as_deref().and_then(ThinkingEffort::parse),
         Err(problem) => {
             state.ui.warning("MODEL", problem).await;
-            return false;
+            return ModelCommandOutcome::Failed;
         }
     }
     switch_model(state, change, "MODEL", shutdown_rx).await
@@ -86,7 +97,10 @@ fn model_overview(state: &TuiWorkerState) -> String {
 }
 
 fn provider_statuses(state: &TuiWorkerState) -> Vec<ProviderStatus> {
-    discover_provider_statuses(state.opts.oms_agent_dir.as_deref())
+    discover_provider_statuses_in(
+        state.opts.oms_agent_dir.as_deref(),
+        Some(&state.opts.data_dir),
+    )
 }
 
 async fn switch_model(
@@ -94,11 +108,11 @@ async fn switch_model(
     change: StackChange,
     code: &str,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> bool {
+) -> ModelCommandOutcome {
     match hot_swap_stack(state, change, code, shutdown_rx).await {
         StackStart::Running => {}
-        StackStart::Failed(_) => return false,
-        StackStart::ShuttingDown => return true,
+        StackStart::Failed(_) => return ModelCommandOutcome::Failed,
+        StackStart::ShuttingDown => return ModelCommandOutcome::Ending,
     }
     if let Some(live) = &state.active {
         let text = format!(
@@ -108,7 +122,7 @@ async fn switch_model(
         );
         state.ui.success(code, text).await;
     }
-    false
+    ModelCommandOutcome::Switched
 }
 
 /// Show the reasoning effort, or change it for this run. With `save` it also goes into the config.
@@ -137,7 +151,12 @@ pub(super) async fn handle_effort_command(
     let mut words = arg.split_whitespace();
     let effort = words.next().and_then(ThinkingEffort::parse);
     match (effort, words.next(), words.next()) {
-        (Some(effort), None, None) => switch_effort(state, effort, shutdown_rx).await,
+        (Some(effort), None, None) => {
+            matches!(
+                switch_effort(state, effort, shutdown_rx).await,
+                ModelCommandOutcome::Ending
+            )
+        }
         (Some(effort), Some(word), None) if word.eq_ignore_ascii_case("save") => {
             let change = SettingChange {
                 number: state.applied_change,
@@ -170,7 +189,7 @@ async fn switch_effort(
     state: &mut TuiWorkerState,
     effort: ThinkingEffort,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> bool {
+) -> ModelCommandOutcome {
     const CODE: &str = "EFFORT";
     let mut change = StackChange::none(state);
     change.opts.thinking_effort_override = Some(effort.as_str().to_owned());
@@ -178,8 +197,8 @@ async fn switch_effort(
     if state.active.is_some() {
         match hot_swap_stack(state, change, CODE, shutdown_rx).await {
             StackStart::Running => {}
-            StackStart::Failed(_) => return false,
-            StackStart::ShuttingDown => return true,
+            StackStart::Failed(_) => return ModelCommandOutcome::Failed,
+            StackStart::ShuttingDown => return ModelCommandOutcome::Ending,
         }
     } else {
         state.opts = change.opts;
@@ -191,7 +210,7 @@ async fn switch_effort(
         .success(CODE, format!("Effort is now {}.", effort.as_str()))
         .await;
     warn_if_effort_is_ignored(state).await;
-    false
+    ModelCommandOutcome::Switched
 }
 
 async fn warn_if_effort_is_ignored(state: &TuiWorkerState) {
@@ -241,7 +260,10 @@ pub(super) async fn handle_provider_command(
         state.ui.warning(CODE, problem).await;
         return false;
     }
-    switch_model(state, change, CODE, shutdown_rx).await
+    matches!(
+        switch_model(state, change, CODE, shutdown_rx).await,
+        ModelCommandOutcome::Ending
+    )
 }
 
 fn provider_overview(state: &TuiWorkerState) -> String {

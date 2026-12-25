@@ -1,7 +1,10 @@
 //! Binds built-in static tool capabilities that declare the published `workspace-root`
 //! placeholder handle to the host's registered workspace handle (`workspace`), matching what
-//! `oms-runtime` (`limit_tools`) does for store modules while leaving conflict footprints untouched
-//! so built-in tools and store modules conflict on the same `workspace-root` resource name.
+//! `oms-runtime` (`limit_tools`) does for store modules.
+//!
+//! Conflict footprints go the other way. Some tools name the workspace by the placeholder there and
+//! others by the handle of the call, so all of them get the placeholder, which store modules use too.
+//! Otherwise the runtime would not see that an edit and a shell command touch the same files.
 
 use std::sync::Arc;
 
@@ -20,7 +23,27 @@ struct WorkspaceHandleTool {
     host_handle: ResourceHandleId,
 }
 
-/// Bind `tool`'s `workspace-root` capability handles to `host_handle`.
+/// The name of the workspace in the published descriptors of tools.
+const PLACEHOLDER_HANDLE: &str = "workspace-root";
+
+impl WorkspaceHandleTool {
+    fn shared_footprint(&self, mut footprint: ConflictFootprint) -> ConflictFootprint {
+        let Ok(placeholder) = ResourceHandleId::new(PLACEHOLDER_HANDLE) else {
+            return footprint;
+        };
+        let resources = footprint
+            .read_resources
+            .iter_mut()
+            .chain(&mut footprint.write_resources);
+        for resource in resources.filter(|resource| **resource == self.host_handle) {
+            resource.clone_from(&placeholder);
+        }
+        footprint
+    }
+}
+
+/// Bind `tool`'s `workspace-root` capability handles to `host_handle`, and name the workspace
+/// `workspace-root` in all of its conflict footprints.
 pub(super) fn bind_workspace_handle(
     tool: Arc<dyn Tool>,
     host_handle: ResourceHandleId,
@@ -37,6 +60,9 @@ impl Tool for WorkspaceHandleTool {
         let mut descriptor = self.inner.descriptor();
         descriptor.required_capabilities =
             with_workspace_handle(&descriptor.required_capabilities, &self.host_handle);
+        descriptor.conflict_footprint = descriptor
+            .conflict_footprint
+            .map(|footprint| self.shared_footprint(footprint));
         descriptor
     }
 
@@ -46,7 +72,9 @@ impl Tool for WorkspaceHandleTool {
     }
 
     fn invocation_footprint(&self, arguments: &Value) -> Option<ConflictFootprint> {
-        self.inner.invocation_footprint(arguments)
+        self.inner
+            .invocation_footprint(arguments)
+            .map(|footprint| self.shared_footprint(footprint))
     }
 
     async fn execute(

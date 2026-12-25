@@ -57,7 +57,7 @@ fn no_compiled_providers_error() -> String {
         "No LLM provider module is compiled into this lean `oms-next` build.\n\
          Pick one or more providers (provider-openai, provider-anthropic, provider-google, \
          provider-bedrock, provider-ollama, provider-azure, provider-vertex, \
-         provider-openrouter, provider-xai) or run `oms-next init`.\n\
+         provider-openrouter, provider-xai, provider-copilot) or run `oms-next init`.\n\
          {hint}"
     )
 }
@@ -191,7 +191,7 @@ impl<'a> Resolver<'a> {
             return Ok(resolved);
         }
 
-        let statuses = environment_statuses();
+        let statuses = environment_statuses(Some(&self.opts.data_dir));
         let ready = statuses
             .iter()
             .find(|status| status.compiled && status.configured);
@@ -380,14 +380,7 @@ impl Resolver<'_> {
         let endpoint = self.endpoint_for(&TargetProvider::Catalog(profile.provider_id.clone()))?;
         let endpoint_url = endpoint.map_or_else(
             || profile.endpoint_url.clone(),
-            |endpoint| match profile.api_kind {
-                oms_provider_openai::OpenAiApiKind::ChatCompletions => {
-                    oms_provider_openai::resolve_chat_completions_endpoint(endpoint)
-                }
-                oms_provider_openai::OpenAiApiKind::Responses => {
-                    oms_provider_openai::resolve_responses_endpoint(endpoint)
-                }
-            },
+            |endpoint| profile.api_kind.resolve_endpoint(endpoint),
         );
         let model_effort = non_empty(Some(&profile.thinking_effort)).map(str::to_owned);
         let target = Target {
@@ -522,6 +515,7 @@ mod tests {
             approval_mode_override: None,
             explicit_store_modules: Vec::new(),
             oms_agent_dir: Some(dir.to_owned()),
+            context_home_dir: Some(dir.join("home")),
             mesh: MeshOptions::default(),
         }
     }

@@ -1,6 +1,11 @@
-//! Language servers and debug adapters that built-in tools keep running between calls.
+//! Language servers, debug adapters, and confined MCP servers that built-in tools keep running
+//! between calls.
 
-#[cfg(any(feature = "tool-dap", feature = "tool-lsp"))]
+#[cfg(any(
+    feature = "tool-dap",
+    feature = "tool-lsp",
+    feature = "tool-mcp-bridge"
+))]
 use std::sync::Arc;
 
 use oms_contracts::SessionId;
@@ -12,6 +17,8 @@ pub(crate) struct ToolProcesses {
     language_servers: Option<Arc<oms_tool_lsp::LspTool>>,
     #[cfg(feature = "tool-dap")]
     debug_adapters: Option<Arc<oms_tool_dap::DapTool>>,
+    #[cfg(feature = "tool-mcp-bridge")]
+    mcp_principals: Vec<Arc<oms_tool_mcp_bridge::McpServerPrincipal>>,
 }
 
 impl ToolProcesses {
@@ -25,14 +32,26 @@ impl ToolProcesses {
         self.debug_adapters = Some(tool);
     }
 
-    /// End the authority of `session_id`: kill its language servers and debug adapters, and refuse
-    /// to start new ones for it. Then stop those that are left.
+    #[cfg(feature = "tool-mcp-bridge")]
+    pub(crate) fn watch_mcp_principal(
+        &mut self,
+        principal: Arc<oms_tool_mcp_bridge::McpServerPrincipal>,
+    ) {
+        self.mcp_principals.push(principal);
+    }
+
+    /// End the authority of `session_id`: kill its language servers, debug adapters, and confined
+    /// MCP servers, and refuse to start new ones for it. Then stop those that are left.
     ///
     /// # Errors
     ///
     /// If a process could not be killed. All others are still stopped.
     #[cfg_attr(
-        not(any(feature = "tool-dap", feature = "tool-lsp")),
+        not(any(
+            feature = "tool-dap",
+            feature = "tool-lsp",
+            feature = "tool-mcp-bridge"
+        )),
         expect(
             unused_variables,
             clippy::unused_async,
@@ -42,7 +61,11 @@ impl ToolProcesses {
     )]
     pub(crate) async fn end_session(&self, session_id: SessionId) -> Result<(), String> {
         #[cfg_attr(
-            not(any(feature = "tool-dap", feature = "tool-lsp")),
+            not(any(
+                feature = "tool-dap",
+                feature = "tool-lsp",
+                feature = "tool-mcp-bridge"
+            )),
             expect(unused_mut, reason = "only these tools can fail to stop a process")
         )]
         let mut errors: Vec<String> = Vec::new();
@@ -59,6 +82,17 @@ impl ToolProcesses {
                 errors.push(format!("debug adapter shutdown failed: {error}"));
             }
             tool.shutdown_all().await;
+        }
+        #[cfg(feature = "tool-mcp-bridge")]
+        for principal in &self.mcp_principals {
+            if principal.session_id == session_id {
+                if let Err(error) = principal.revoke_parent().await {
+                    errors.push(format!(
+                        "MCP server `{}` shutdown failed: {error}",
+                        principal.server_id
+                    ));
+                }
+            }
         }
         if errors.is_empty() {
             Ok(())

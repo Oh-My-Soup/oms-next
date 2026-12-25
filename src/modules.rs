@@ -19,6 +19,8 @@ use crate::config::{OmsNextConfig, OmsResult};
 pub enum ModuleSlot {
     Provider,
     Tool,
+    Auth,
+    Context,
     Memory,
     Observer,
     Middleware,
@@ -30,6 +32,8 @@ impl ModuleSlot {
         match self {
             Self::Provider => "provider",
             Self::Tool => "tool",
+            Self::Auth => "auth",
+            Self::Context => "context",
             Self::Memory => "memory",
             Self::Observer => "observer",
             Self::Middleware => "middleware",
@@ -58,10 +62,10 @@ pub struct ModuleCatalogEntry {
     pub compiled: bool,
 }
 
-/// Complete catalog of all 26 optional `Oh-My-Soup/oms-*` modules with compile-time status.
+/// Complete catalog of all 30 optional `Oh-My-Soup/oms-*` modules with compile-time status.
 pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
     vec![
-        // --- Slot 1: Providers (9 independent repos) ---
+        // --- Slot 1: Providers (10 independent repos) ---
         ModuleCatalogEntry {
             feature: "provider-openai",
             short_name: "openai",
@@ -143,7 +147,16 @@ pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
             description: "xAI Grok API (regional endpoints, conversation affinity)",
             compiled: cfg!(feature = "provider-xai"),
         },
-        // --- Slot 3: Tools (12 independent repos; all but `mcp` and `mesh` also dynamically loadable from stores) ---
+        ModuleCatalogEntry {
+            feature: "provider-copilot",
+            short_name: "copilot",
+            repo: "oms-provider-copilot",
+            slot: ModuleSlot::Provider,
+            store_module_id: None,
+            description: "GitHub Copilot provider (Device-Code OAuth & brokered session exchange)",
+            compiled: cfg!(feature = "provider-copilot"),
+        },
+        // --- Slot 3: Tools (13 independent repos; all but `mcp` and `mesh` also dynamically loadable from stores) ---
         ModuleCatalogEntry {
             feature: "tool-files",
             short_name: "files",
@@ -244,6 +257,15 @@ pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
             compiled: cfg!(feature = "tool-desktop"),
         },
         ModuleCatalogEntry {
+            feature: "tool-web",
+            short_name: "web",
+            repo: "oms-tool-web",
+            slot: ModuleSlot::Tool,
+            store_module_id: Some("oms/tool-web"),
+            description: "SSRF-safe URL reader (fetch) & brokered multi-provider web_search",
+            compiled: cfg!(feature = "tool-web"),
+        },
+        ModuleCatalogEntry {
             feature: "mesh",
             short_name: "mesh",
             repo: "oms-mesh",
@@ -251,6 +273,25 @@ pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
             store_module_id: None,
             description: "Swarm of subagents with chat channels, also across machines (zero-trust agent mesh)",
             compiled: cfg!(feature = "mesh"),
+        },
+        // --- Encrypted Auth & Context Discovery ---
+        ModuleCatalogEntry {
+            feature: "auth",
+            short_name: "auth",
+            repo: "oms-auth",
+            slot: ModuleSlot::Auth,
+            store_module_id: None,
+            description: "Encrypted agent.db credential store, OAuth engine & multi-account pool",
+            compiled: cfg!(feature = "auth"),
+        },
+        ModuleCatalogEntry {
+            feature: "context-discovery",
+            short_name: "context",
+            repo: "oms-context-discovery",
+            slot: ModuleSlot::Context,
+            store_module_id: None,
+            description: "VCS-bounded AGENTS.md context, skills, rules & modular system prompt builder",
+            compiled: cfg!(feature = "context-discovery"),
         },
         // --- Slot 2: Memory & Observer ---
         ModuleCatalogEntry {
@@ -339,6 +380,10 @@ pub fn resolve_module_features(input: &str) -> OmsResult<Vec<&'static str>> {
         "gemini" => Ok(vec!["provider-google"]),
         "grok" => Ok(vec!["provider-xai"]),
         "claude" => Ok(vec!["provider-anthropic"]),
+        "github-copilot" => Ok(vec!["provider-copilot"]),
+        "fetch" | "web-search" | "web_search" => Ok(vec!["tool-web"]),
+        "credentials" => Ok(vec!["auth"]),
+        "prompts" => Ok(vec!["context-discovery"]),
         _ => {
             for entry in all_module_entries() {
                 if norm == entry.feature

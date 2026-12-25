@@ -36,6 +36,11 @@ pub(crate) struct Target {
 }
 
 impl Target {
+    #[cfg(feature = "context-discovery")]
+    pub(crate) fn model_id(&self) -> &str {
+        &self.spec.model_id
+    }
+
     pub(super) fn provider(&self) -> TargetProvider {
         if self.spec.from_oms_catalog {
             TargetProvider::Catalog(self.spec.provider_id.clone())

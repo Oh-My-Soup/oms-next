@@ -16,6 +16,7 @@ use oms_platform_user::home_dir;
 use serde::Serialize;
 
 use crate::{
+    auth::{AuthStoreSummary, inspect_auth_store},
     config::{
         CONFIG_HOME_UNKNOWN, MemoryBackendChoice, OmsNextConfig, OmsResult,
         SHELL_SANDBOX_AVAILABLE, default_config_path,
@@ -24,7 +25,7 @@ use crate::{
         all_module_entries, compiled_module_features, detect_source_dir, normalize_feature_list,
     },
     provider_listing::format_provider_line,
-    providers::{ProviderStatus, discover_provider_statuses},
+    providers::{ProviderStatus, discover_provider_statuses_in},
     runtime_stack::{
         ObserverLossReport, is_wss_url, last_observer_losses, resolve_observer_ws_url,
     },
@@ -171,6 +172,8 @@ struct ObserverSlotReport {
 #[derive(Debug, Serialize)]
 struct ToolRulesReport {
     approval_mode: &'static str,
+    allow_home: bool,
+    mcp_enable_project_config: bool,
     denied_tools: Vec<String>,
     restricted_paths: Vec<String>,
     shell_sandbox: &'static str,
@@ -214,6 +217,8 @@ struct DoctorReport {
     providers: Vec<ProviderStatus>,
     tools: Vec<ToolPackInfo>,
     tool_rules: ToolRulesReport,
+    auth: AuthStoreSummary,
+    context_discovery_compiled: bool,
     memory: MemorySlotReport,
     observer: ObserverSlotReport,
     middleware: MiddlewareSlotReport,
@@ -416,7 +421,7 @@ pub fn run_doctor(
     };
 
     let oms_agent_dir = cfg.oms_agent_dir.as_deref().map(Path::new);
-    let providers = discover_provider_statuses(oms_agent_dir);
+    let providers = discover_provider_statuses_in(oms_agent_dir, Some(data_dir));
     let tools = all_tool_infos();
 
     let mnemopi_compiled = cfg!(feature = "memory-mnemopi");
@@ -445,12 +450,17 @@ pub fn run_doctor(
 
     let tool_rules = ToolRulesReport {
         approval_mode: cfg.approval_mode.as_str(),
+        allow_home: cfg.allow_home,
+        mcp_enable_project_config: cfg.mcp.enable_project_config,
         denied_tools: cfg.denied_tools.clone(),
         restricted_paths: cfg.restricted_paths.clone(),
         shell_sandbox: cfg.shell_sandbox.as_str(),
         shell_sandbox_available: SHELL_SANDBOX_AVAILABLE,
         shell_problem: shell_problem(cfg, workspace),
     };
+
+    let auth = inspect_auth_store(data_dir);
+    let context_discovery_compiled = cfg!(feature = "context-discovery");
 
     let middleware = MiddlewareSlotReport {
         compiled: cfg!(feature = "middleware-core"),
@@ -476,6 +486,8 @@ pub fn run_doctor(
         providers,
         tools,
         tool_rules,
+        auth,
+        context_discovery_compiled,
         memory,
         observer,
         middleware,
@@ -603,7 +615,23 @@ pub fn run_doctor(
         list_or_none(&report.tool_rules.restricted_paths)
     );
 
-    println!("\n◆ Memory, Observer, Middleware & Frontends:");
+    println!("\n◆ Memory, Auth, Context, Observer, Middleware & Frontends:");
+    println!(
+        "  {} auth       : compiled={}  initialized={}  credentials={}",
+        if report.auth.compiled { "✓" } else { "○" },
+        report.auth.compiled,
+        report.auth.initialized,
+        report.auth.credential_count
+    );
+    println!(
+        "  {} context    : context_discovery_compiled={}",
+        if report.context_discovery_compiled {
+            "✓"
+        } else {
+            "○"
+        },
+        report.context_discovery_compiled
+    );
     println!(
         "  {} memory     : configured={}  active={}  mnemopi_compiled={}",
         if report.memory.mnemopi_compiled || report.memory.configured != "mnemopi" {
