@@ -531,43 +531,76 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             Box::pin(run_single_turn(&cfg, opts, &args.prompt, json_out)).await
         }
         Some(Commands::Providers) => run_providers_cmd(&cfg, json_out),
-        Some(Commands::Auth { command }) => match command {
-            AuthCommands::Status { data_dir } => {
-                let dir = data_dir_for_config(data_dir, &cfg, active_profile.as_deref())?;
-                run_auth_status_cmd(&dir, json_out)
+        Some(Commands::Auth { command }) => {
+            let workspace = default_workspace();
+            match command {
+                AuthCommands::Status { data_dir } => {
+                    let dir = safe_data_dir_for_workspace(
+                        data_dir,
+                        &cfg,
+                        config_override.as_deref(),
+                        &workspace,
+                        active_profile.as_deref(),
+                    )?;
+                    run_auth_status_cmd(&dir, json_out)
+                }
+                AuthCommands::List { data_dir, provider } => {
+                    let dir = safe_data_dir_for_workspace(
+                        data_dir,
+                        &cfg,
+                        config_override.as_deref(),
+                        &workspace,
+                        active_profile.as_deref(),
+                    )?;
+                    run_auth_list_cmd(&dir, provider.as_deref(), json_out)
+                }
+                AuthCommands::Login {
+                    provider,
+                    data_dir,
+                    callback_port,
+                } => {
+                    let dir = safe_data_dir_for_workspace(
+                        data_dir,
+                        &cfg,
+                        config_override.as_deref(),
+                        &workspace,
+                        active_profile.as_deref(),
+                    )?;
+                    run_auth_login_cmd(&dir, &provider, callback_port, json_out).await
+                }
+                AuthCommands::Add {
+                    provider,
+                    data_dir,
+                    api_key_env,
+                    label,
+                } => {
+                    let dir = safe_data_dir_for_workspace(
+                        data_dir,
+                        &cfg,
+                        config_override.as_deref(),
+                        &workspace,
+                        active_profile.as_deref(),
+                    )?;
+                    run_auth_add_cmd(
+                        &dir,
+                        &provider,
+                        api_key_env.as_deref(),
+                        label.as_deref(),
+                        json_out,
+                    )
+                }
+                AuthCommands::Remove { id, data_dir } => {
+                    let dir = safe_data_dir_for_workspace(
+                        data_dir,
+                        &cfg,
+                        config_override.as_deref(),
+                        &workspace,
+                        active_profile.as_deref(),
+                    )?;
+                    run_auth_remove_cmd(&dir, id, json_out)
+                }
             }
-            AuthCommands::List { data_dir, provider } => {
-                let dir = data_dir_for_config(data_dir, &cfg, active_profile.as_deref())?;
-                run_auth_list_cmd(&dir, provider.as_deref(), json_out)
-            }
-            AuthCommands::Login {
-                provider,
-                data_dir,
-                callback_port,
-            } => {
-                let dir = data_dir_for_config(data_dir, &cfg, active_profile.as_deref())?;
-                run_auth_login_cmd(&dir, &provider, callback_port, json_out).await
-            }
-            AuthCommands::Add {
-                provider,
-                data_dir,
-                api_key_env,
-                label,
-            } => {
-                let dir = data_dir_for_config(data_dir, &cfg, active_profile.as_deref())?;
-                run_auth_add_cmd(
-                    &dir,
-                    &provider,
-                    api_key_env.as_deref(),
-                    label.as_deref(),
-                    json_out,
-                )
-            }
-            AuthCommands::Remove { id, data_dir } => {
-                let dir = data_dir_for_config(data_dir, &cfg, active_profile.as_deref())?;
-                run_auth_remove_cmd(&dir, id, json_out)
-            }
-        },
+        }
         Some(Commands::Bedrock { command }) => match command {
             BedrockCommands::Models { region, profile } => {
                 run_bedrock_models_cmd(region.as_deref(), profile.as_deref(), json_out).await
@@ -667,17 +700,44 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             dispatch_rpc(cfg, config_override, args, active_profile.as_deref()).await
         }
         Some(Commands::Store { command }) => {
-            dispatch_store(command, &cfg, active_profile.as_deref(), json_out).await
+            dispatch_store(
+                command,
+                &cfg,
+                config_override.as_deref(),
+                active_profile.as_deref(),
+                json_out,
+            )
+            .await
         }
         Some(Commands::Session { command }) => {
-            dispatch_session(command, &cfg, active_profile.as_deref(), json_out).await
+            dispatch_session(
+                command,
+                &cfg,
+                config_override.as_deref(),
+                active_profile.as_deref(),
+                json_out,
+            )
+            .await
         }
         Some(Commands::Daemon { command }) => dispatch_daemon(command, json_out).await,
         Some(Commands::Ps(args)) => dispatch_ps(args, json_out).await,
         Some(Commands::Gc(args)) => {
-            dispatch_gc(args, &cfg, active_profile.as_deref(), json_out).await
+            dispatch_gc(
+                args,
+                &cfg,
+                config_override.as_deref(),
+                active_profile.as_deref(),
+                json_out,
+            )
+            .await
         }
-        Some(Commands::Mv(args)) => dispatch_mv(args, &cfg, active_profile.as_deref(), json_out),
+        Some(Commands::Mv(args)) => dispatch_mv(
+            args,
+            &cfg,
+            config_override.as_deref(),
+            active_profile.as_deref(),
+            json_out,
+        ),
         Some(Commands::Build(args)) => dispatch_build(args, json_out),
         Some(Commands::Profile { command }) => match command {
             ProfileCommands::List => emit_profile_list(active_profile.as_deref(), json_out),
@@ -701,7 +761,14 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             run_dynamic_complete_cmd(&cmd, &cfg, &words)
         }
         Some(Commands::Usage { data_dir, provider }) => {
-            let dir = data_dir_for_config(data_dir, &cfg, active_profile.as_deref())?;
+            let workspace = default_workspace();
+            let dir = safe_data_dir_for_workspace(
+                data_dir,
+                &cfg,
+                config_override.as_deref(),
+                &workspace,
+                active_profile.as_deref(),
+            )?;
             run_usage_cmd(&dir, provider.as_deref(), json_out)
         }
         Some(Commands::Worktree(args)) => {

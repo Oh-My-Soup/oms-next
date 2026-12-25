@@ -5,7 +5,7 @@ use std::fs;
 
 #[cfg(feature = "mesh")]
 use async_trait::async_trait;
-#[cfg(feature = "tool-files")]
+#[cfg(any(feature = "tool-files", feature = "a2a"))]
 use oms_contracts::CapabilitySpec;
 use oms_contracts::SessionId;
 #[cfg(feature = "mesh")]

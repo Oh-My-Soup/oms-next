@@ -282,3 +282,76 @@ fn extension_subcommands_either_run_cleanly_or_report_opt_in_enable_hint() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn admin_and_usage_commands_ignore_workspace_resident_config_data_dir() {
+    let dir = std::env::temp_dir().join(format!("oms-ext-cli-admin-guard-{}", std::process::id()));
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    let ws_dir = dir.join("ws");
+    let hijack_data = dir.join("hijacked-admin-data");
+    let isolated_xdg = dir.join("xdg-data");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    std::fs::create_dir_all(&isolated_xdg).unwrap();
+
+    let ws_cfg = ws_dir.join("config.toml");
+    std::fs::write(
+        &ws_cfg,
+        format!("data_dir = {:?}\n", hijack_data.to_string_lossy()),
+    )
+    .unwrap();
+
+    for subcmd in [
+        &["--json", "usage"][..],
+        &["--json", "auth", "status"][..],
+        &["--json", "session", "list"][..],
+        &["--json", "gc"][..],
+        &["--json", "store", "profile"][..],
+    ] {
+        let out = Command::new(oms_bin())
+            .current_dir(&ws_dir)
+            .arg("--config")
+            .arg(&ws_cfg)
+            .args(subcmd)
+            .env("XDG_DATA_HOME", &isolated_xdg)
+            .env("LOCALAPPDATA", &isolated_xdg)
+            .output()
+            .unwrap_or_else(|err| panic!("failed to run {subcmd:?}: {err}"));
+        assert!(
+            out.status.success(),
+            "guarded command {subcmd:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !hijack_data.exists(),
+            "workspace-resident config data_dir must be ignored by {subcmd:?}"
+        );
+    }
+
+    // Even when invoked from outside `ws_dir`, `mv` must ignore `data_dir` from a config file
+    // residing inside the moved source workspace.
+    let dst_dir = dir.join("ws-moved");
+    let mv_out = Command::new(oms_bin())
+        .current_dir(&dir)
+        .arg("--config")
+        .arg(&ws_cfg)
+        .args(["--json", "mv", "--virtual"])
+        .arg(&ws_dir)
+        .arg(&dst_dir)
+        .env("XDG_DATA_HOME", &isolated_xdg)
+        .env("LOCALAPPDATA", &isolated_xdg)
+        .output()
+        .expect("guarded mv should execute");
+    assert!(
+        mv_out.status.success(),
+        "guarded mv failed: {}",
+        String::from_utf8_lossy(&mv_out.stderr)
+    );
+    assert!(
+        !hijack_data.exists(),
+        "workspace-resident config data_dir must be ignored by `mv` even from another cwd"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

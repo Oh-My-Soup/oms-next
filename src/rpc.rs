@@ -10,6 +10,8 @@
 mod config_notes;
 mod event_scrub;
 mod handlers;
+#[cfg(test)]
+mod tests;
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -22,7 +24,9 @@ use std::{
 };
 
 use oms_contracts::{EffortPolicy, ModelPresetName, RunId, SessionId, ThinkingEffort, TurnId};
-use oms_frontend_rpc::{RpcContext, RpcError, RpcExecutionMode, RpcServer, RpcTodoItem};
+use oms_frontend_rpc::{
+    RpcContext, RpcError, RpcExecutionMode, RpcServer, RpcTodoItem, StreamingBehavior,
+};
 use oms_runtime::{AutoApproveTrustedChannel, RuntimeError, TurnSummary};
 use oms_sdk::{CancelSignal, TrustedApprovalChannel};
 use oms_security_runtime::StreamingLiteralRedactor;
@@ -113,6 +117,58 @@ impl RpcSessionMeta {
         }
         queue.push_back(trimmed.to_owned());
         Ok(queue.len())
+    }
+
+    /// Atomically inspect `cancel_slot` and enqueue a streaming `steer` or `follow_up` prompt
+    /// while holding `cancel_slot` (strict lock order: `cancel_slot` -> queue), closing the
+    /// TOCTOU window with [`Self::pop_follow_up_or_clear_streaming`].
+    fn try_enqueue_streaming_prompt(
+        &self,
+        behavior: Option<StreamingBehavior>,
+        text: &str,
+        sid: SessionId,
+    ) -> Result<bool, RpcError> {
+        let slot = self
+            .cancel_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if slot.is_none() {
+            return Ok(false);
+        }
+        match behavior {
+            Some(StreamingBehavior::Steer) => {
+                self.enqueue_steering(text)?;
+                Ok(true)
+            }
+            Some(StreamingBehavior::FollowUp) => {
+                self.enqueue_follow_up(text)?;
+                Ok(true)
+            }
+            None => Err(RpcError::session_busy(format!(
+                "session #{} already has an active turn; specify `streaming_behavior` (`steer` or `follow_up`)",
+                sid.as_u64()
+            ))),
+        }
+    }
+
+    /// Pop the next queued follow-up prompt while `cancel_slot` remains active, or atomically
+    /// clear `cancel_slot` when the queue is empty so no concurrent streaming `follow_up` can be
+    /// stranded after the active turn yields.
+    fn pop_follow_up_or_clear_streaming(&self) -> Option<String> {
+        let mut slot = self
+            .cancel_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut queue = self
+            .follow_ups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(next) = queue.pop_front() {
+            Some(next)
+        } else {
+            *slot = None;
+            None
+        }
     }
 
     fn drain_steering_prefix(&self, prompt: String) -> String {
@@ -415,18 +471,12 @@ async fn forward_rpc_events(
     }
 }
 
-async fn run_live_rpc_turn(
+async fn execute_single_rpc_turn(
     session: &LiveRpcSession,
+    stack: &mut ActiveRuntimeStack,
     prompt_text: String,
     ctx: &RpcContext,
 ) -> Result<TurnSummary, RpcError> {
-    let mut guard = session.stack.lock().await;
-    let Some(stack) = guard.as_mut() else {
-        return Err(RpcError::session_not_found(format!(
-            "session #{} is closed",
-            session.meta.session_id.as_u64()
-        )));
-    };
     let effective_prompt = session.meta.drain_steering_prefix(prompt_text);
     let (cancel_tx, cancel_signal) = CancelSignal::channel();
     *session
@@ -434,9 +484,6 @@ async fn run_live_rpc_turn(
         .cancel_slot
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = Some(cancel_tx);
-    let cancel_guard = CancelSlotGuard {
-        meta: Arc::clone(&session.meta),
-    };
 
     let (done_tx, done_rx) = oneshot::channel::<()>();
     let forwarder = tokio::spawn(forward_rpc_events(
@@ -451,7 +498,6 @@ async fn run_live_rpc_turn(
         stack.coordinator.writer_lease_epoch().as_u64(),
         Ordering::Release,
     );
-    drop(cancel_guard);
     #[expect(
         clippy::let_underscore_must_use,
         reason = "a closed receiver means the event forwarder already exited"
@@ -481,6 +527,37 @@ async fn run_live_rpc_turn(
             Err(RpcError::internal(ctx.redact_str(&clean)))
         }
     }
+}
+
+async fn drain_queued_follow_ups(
+    session: &LiveRpcSession,
+    stack: &mut ActiveRuntimeStack,
+    ctx: &RpcContext,
+    mut summary: TurnSummary,
+) -> Result<TurnSummary, RpcError> {
+    while let Some(next_follow_up) = session.meta.pop_follow_up_or_clear_streaming() {
+        summary = execute_single_rpc_turn(session, stack, next_follow_up, ctx).await?;
+    }
+    Ok(summary)
+}
+
+async fn run_live_rpc_turn(
+    session: &LiveRpcSession,
+    prompt_text: String,
+    ctx: &RpcContext,
+) -> Result<TurnSummary, RpcError> {
+    let mut guard = session.stack.lock().await;
+    let Some(stack) = guard.as_mut() else {
+        return Err(RpcError::session_not_found(format!(
+            "session #{} is closed",
+            session.meta.session_id.as_u64()
+        )));
+    };
+    let _cancel_guard = CancelSlotGuard {
+        meta: Arc::clone(&session.meta),
+    };
+    let summary = execute_single_rpc_turn(session, stack, prompt_text, ctx).await?;
+    drain_queued_follow_ups(session, stack, ctx, summary).await
 }
 
 async fn close_rpc_session(session: Arc<LiveRpcSession>) {
@@ -565,282 +642,4 @@ pub async fn run_rpc_stdio_server(
     )
     .await;
     Err(message)
-}
-
-#[cfg(test)]
-#[cfg(feature = "provider-ollama")]
-mod tests {
-    use oms_frontend_rpc::{
-        ConfigGetParams, ModeSetParams, NotesAddParams, NotesClearParams, NotesListParams,
-        NotesRemoveParams, RpcExecutionMode, RpcRequest, RpcRequestId, RpcTodoItem, RpcTodoStatus,
-        SessionBranchParams, SessionDeleteParams, SessionInfoParams, SessionLabelParams,
-        SessionListParams, SessionNewParams, SessionPinParams, TodoClearParams, TodoItemId,
-        TodoListParams, TodoSetParams, TodoUpdateParams,
-    };
-    use serde_json::json;
-    use tokio::io::{AsyncBufReadExt as _, BufReader, duplex};
-
-    use super::*;
-    use crate::{
-        config::{MemoryBackendChoice, ObserverChoice, ToolPackPreset},
-        mesh_options::MeshOptions,
-        providers::Routing,
-        runtime_stack::GoalLaunchBudget,
-    };
-
-    fn req_id(num: u32) -> RpcRequestId {
-        RpcRequestId::new(format!("req-{num}")).unwrap()
-    }
-
-    fn launch_opts(dir: &std::path::Path) -> RuntimeLaunchOptions {
-        let workspace = dir.join("ws");
-        std::fs::create_dir_all(&workspace).unwrap();
-        RuntimeLaunchOptions {
-            workspace,
-            data_dir: dir.join("data"),
-            explicit_data_dir: true,
-            session_id: None,
-            branch_id: None,
-            require_existing_session: false,
-            provider_override: Some("ollama".to_owned()),
-            model_override: Some("test-model".to_owned()),
-            endpoint_override: Some("http://127.0.0.1:1".to_owned()),
-            thinking_effort_override: None,
-            routing: Routing::default(),
-            tools_override: Some(ToolPackPreset::None),
-            memory_override: Some(MemoryBackendChoice::Off),
-            observer_override: Some(ObserverChoice::Off),
-            mode_override: None,
-            goal_override: None,
-            goal_budget: GoalLaunchBudget::default(),
-            auto_approve: false,
-            approval_mode_override: None,
-            explicit_store_modules: Vec::new(),
-            oms_agent_dir: None,
-            context_home_dir: None,
-            mesh: MeshOptions::default(),
-        }
-    }
-
-    #[tokio::test]
-    async fn live_rpc_server_serves_session_lifecycle_notes_todos_and_config_over_json_lines() {
-        let dir = std::env::temp_dir().join(format!("oms-rpc-live-{}", std::process::id()));
-        let host = Arc::new(LiveRpcHost::new(
-            OmsNextConfig::default(),
-            None,
-            launch_opts(&dir),
-        ));
-        let server = RpcServer::new(Arc::clone(&host));
-
-        let (client_in, server_in) = duplex(16 * 1024);
-        let (server_out, client_out) = duplex(16 * 1024);
-        let serve_task = tokio::spawn(async move {
-            server
-                .serve(BufReader::new(server_in), server_out)
-                .await
-                .unwrap();
-        });
-
-        let requests = [
-            RpcRequest::new(req_id(1), "rpc.hello", json!({"client_name": "test"})),
-            RpcRequest::with_typed_params(
-                req_id(2),
-                "session.new",
-                &SessionNewParams {
-                    parent_session_id: None,
-                    model: None,
-                    label: Some("demo".to_owned()),
-                },
-            )
-            .unwrap(),
-            RpcRequest::with_typed_params(req_id(3), "session.info", &SessionInfoParams::default())
-                .unwrap(),
-            RpcRequest::with_typed_params(
-                req_id(4),
-                "session.label",
-                &SessionLabelParams {
-                    session_id: None,
-                    entry_id: None,
-                    label: Some("renamed".to_owned()),
-                },
-            )
-            .unwrap(),
-            RpcRequest::with_typed_params(
-                req_id(5),
-                "session.pin",
-                &SessionPinParams {
-                    session_id: None,
-                    pinned: true,
-                },
-            )
-            .unwrap(),
-            RpcRequest::with_typed_params(
-                req_id(6),
-                "notes.add",
-                &NotesAddParams {
-                    session_id: None,
-                    id: oms_contracts::SessionNoteId::new("n1").unwrap(),
-                    body: "keep invariant intact".to_owned(),
-                    pinned: true,
-                },
-            )
-            .unwrap(),
-            RpcRequest::with_typed_params(req_id(7), "notes.list", &NotesListParams::default())
-                .unwrap(),
-            RpcRequest::with_typed_params(
-                req_id(8),
-                "notes.clear",
-                &NotesClearParams {
-                    session_id: None,
-                    include_pinned: false,
-                },
-            )
-            .unwrap(),
-            RpcRequest::with_typed_params(
-                req_id(9),
-                "notes.remove",
-                &NotesRemoveParams {
-                    session_id: None,
-                    id: oms_contracts::SessionNoteId::new("n1").unwrap(),
-                },
-            )
-            .unwrap(),
-            RpcRequest::with_typed_params(
-                req_id(10),
-                "todo.set",
-                &TodoSetParams {
-                    session_id: None,
-                    items: vec![RpcTodoItem {
-                        id: TodoItemId::new("t1").unwrap(),
-                        title: "Verify RPC".to_owned(),
-                        status: RpcTodoStatus::Pending,
-                        details: None,
-                    }],
-                },
-            )
-            .unwrap(),
-            RpcRequest::with_typed_params(
-                req_id(11),
-                "todo.update",
-                &TodoUpdateParams {
-                    session_id: None,
-                    id: TodoItemId::new("t1").unwrap(),
-                    status: RpcTodoStatus::Completed,
-                    title: None,
-                },
-            )
-            .unwrap(),
-            RpcRequest::with_typed_params(req_id(12), "todo.list", &TodoListParams::default())
-                .unwrap(),
-            RpcRequest::with_typed_params(req_id(13), "todo.clear", &TodoClearParams::default())
-                .unwrap(),
-            RpcRequest::with_typed_params(
-                req_id(14),
-                "config.get",
-                &ConfigGetParams {
-                    key: Some("mode".to_owned()),
-                },
-            )
-            .unwrap(),
-            RpcRequest::with_typed_params(
-                req_id(15),
-                "mode.set",
-                &ModeSetParams {
-                    session_id: None,
-                    mode: RpcExecutionMode::Plan,
-                },
-            )
-            .unwrap(),
-            RpcRequest::with_typed_params(
-                req_id(16),
-                "session.list",
-                &SessionListParams {
-                    limit: Some(10),
-                    pinned_only: false,
-                },
-            )
-            .unwrap(),
-            RpcRequest::with_typed_params(
-                req_id(17),
-                "session.delete",
-                &SessionDeleteParams {
-                    session_id: SessionId::new(1),
-                },
-            )
-            .unwrap(),
-        ];
-
-        let mut writer = client_in;
-        let mut reader = BufReader::new(client_out).lines();
-        for req in &requests {
-            let line = format!(
-                "{}\n",
-                serde_json::to_string(&req.clone().into_frame()).unwrap()
-            );
-            tokio::io::AsyncWriteExt::write_all(&mut writer, line.as_bytes())
-                .await
-                .unwrap();
-            let resp_line = reader.next_line().await.unwrap().unwrap();
-            let parsed: serde_json::Value = serde_json::from_str(&resp_line).unwrap();
-            assert_eq!(
-                parsed["ok"], true,
-                "failed request {}: {parsed}",
-                req.method
-            );
-        }
-
-        // Branching an empty or deleted session returns a structured RPC error rather than crashing.
-        let empty_branch = RpcRequest::with_typed_params(
-            req_id(18),
-            "session.branch",
-            &SessionBranchParams::default(),
-        )
-        .unwrap();
-        let line = format!(
-            "{}\n",
-            serde_json::to_string(&empty_branch.into_frame()).unwrap()
-        );
-        tokio::io::AsyncWriteExt::write_all(&mut writer, line.as_bytes())
-            .await
-            .unwrap();
-        let resp_line = reader.next_line().await.unwrap().unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&resp_line).unwrap();
-        assert_eq!(parsed["ok"], false, "expected structured error: {parsed}");
-
-        drop(writer);
-        serve_task.await.unwrap();
-        host.shutdown_all().await;
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn rpc_cancel_slot_guard_clears_streaming_state_on_drop() {
-        let meta = Arc::new(RpcSessionMeta {
-            session_id: SessionId::new(1),
-            branch_id: AtomicU64::new(1),
-            lease_epoch: AtomicU64::new(1),
-            cancel_slot: StdMutex::new(None),
-            steering: StdMutex::new(VecDeque::new()),
-            follow_ups: StdMutex::new(VecDeque::new()),
-            last_run_id: AtomicU64::new(0),
-            last_turn_id: AtomicU64::new(0),
-            retry_attempts: AtomicU32::new(0),
-            mode: StdMutex::new(RpcExecutionMode::Default),
-            model: StdMutex::new("test-model".to_owned()),
-            effort: StdMutex::new(EffortPolicy::Auto),
-            active_preset: StdMutex::new(None),
-            label: StdMutex::new(None),
-            pinned: AtomicBool::new(false),
-            todos: StdMutex::new(Vec::new()),
-        });
-        assert!(!meta.is_streaming());
-        let (tx, _rx) = CancelSignal::channel();
-        *meta.cancel_slot.lock().unwrap() = Some(tx);
-        let guard = CancelSlotGuard {
-            meta: Arc::clone(&meta),
-        };
-        assert!(meta.is_streaming());
-        drop(guard);
-        assert!(!meta.is_streaming());
-    }
 }

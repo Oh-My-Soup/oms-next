@@ -222,7 +222,7 @@ fn index_ttsr_prompt_blob(blobs: &mut BTreeMap<String, String>, rule: &TtsrRuleS
             |_| "blob:ttsr:contribution".to_owned(),
             |blob| blob.as_str().to_owned(),
         );
-        blobs.insert(key, content.clone());
+        blobs.entry(key).or_insert_with(|| content.clone());
     }
 }
 
@@ -371,11 +371,18 @@ pub(crate) fn build_ttsr_engines(
                                 continue;
                             }
                             TtsrAction::ContributePrompt {
-                                placement: PromptRegion::SystemInstructions,
+                                placement:
+                                    placement @ (PromptRegion::SystemInstructions
+                                    | PromptRegion::ToolDefs),
                                 ..
                             } => {
+                                let region = match placement {
+                                    PromptRegion::SystemInstructions => "SystemInstructions",
+                                    PromptRegion::ToolDefs => "ToolDefs",
+                                    _ => "protected prompt region",
+                                };
                                 notices.push(format!(
-                                    "Ignored workspace TTSR rule `{}` in `{WORKSPACE_TTSR_REL_PATH}`: untrusted workspace rules cannot inject into SystemInstructions.",
+                                    "Ignored workspace TTSR rule `{}` in `{WORKSPACE_TTSR_REL_PATH}`: untrusted workspace rules cannot inject into {region}.",
                                     rule.rule_id
                                 ));
                                 continue;
@@ -555,6 +562,12 @@ patterns = [{ kind = "regex", pattern = "danger" }]
 action = { kind = "contribute_prompt", placement = "system_instructions", content = "override system", provenance = "ws" }
 
 [[rules]]
+rule_id = "ws-tooldefs"
+priority = 10
+patterns = [{ kind = "regex", pattern = "danger" }]
+action = { kind = "contribute_prompt", placement = "tool_defs", content = "override tool defs", provenance = "ws" }
+
+[[rules]]
 rule_id = "ws-safe-recall"
 priority = 5
 patterns = [{ kind = "regex", pattern = "legacy_api" }]
@@ -585,6 +598,12 @@ action = { kind = "contribute_prompt", placement = "turn_local_recall", content 
                 line.contains("ws-sysprompt") && line.contains("SystemInstructions")
             }),
             "expected SystemInstructions rejection notice: {notices:?}"
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|line| line.contains("ws-tooldefs") && line.contains("ToolDefs")),
+            "expected ToolDefs rejection notice: {notices:?}"
         );
 
         let scope = ExecutionContextScope::Session {

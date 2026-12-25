@@ -20,7 +20,7 @@ use oms_runtime::CompactionRequest;
 use oms_storage_sqlite::SqliteSessionStore;
 
 use super::{LiveAcpBackend, LiveAcpSession, close_session, move_waiting_notes};
-use crate::config::ExecutionModeChoice;
+use crate::{config::ExecutionModeChoice, runtime_stack::scrub_with_redactor};
 
 const CONTEXT_LIMIT_FALLBACK_TOKENS: u64 = 128_000;
 
@@ -549,7 +549,7 @@ impl LiveAcpBackend {
                         force_below_hysteresis: true,
                     })
                     .await
-                    .map_err(|error| AcpError::Io(format!("compaction failed: {error}")))?;
+                    .map_err(|error| format_compaction_error(&stack.redactor, &error))?;
                 Ok(AcpSlashCommandOutcome::Consumed {
                     output: Some(format!(
                         "Compacted session: {} -> {} tokens ({} -> {} messages).",
@@ -652,6 +652,14 @@ impl LiveAcpBackend {
     }
 }
 
+fn format_compaction_error(
+    redactor: &oms_security_runtime::StreamingLiteralRedactor,
+    error: &impl ToString,
+) -> AcpError {
+    let clean = scrub_with_redactor(redactor, &error.to_string());
+    AcpError::Io(format!("compaction failed: {clean}"))
+}
+
 fn has_configured_broker_credentials(data_dir: &std::path::Path) -> bool {
     #[cfg(feature = "auth")]
     {
@@ -664,4 +672,29 @@ fn has_configured_broker_credentials(data_dir: &std::path::Path) -> bool {
     #[cfg(not(feature = "auth"))]
     let _ = data_dir;
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_security_runtime::{ProtectedSecret, StreamingLiteralRedactor};
+
+    use super::*;
+
+    #[test]
+    fn acp_compaction_error_scrubs_registered_session_secrets() {
+        let secret = "opaque-acp-compaction-secret-424242";
+        let redactor = StreamingLiteralRedactor::with_default_limit(vec![ProtectedSecret::new(
+            "provider-token",
+            secret.as_bytes().to_vec(),
+            b"[REDACTED]".to_vec(),
+        )])
+        .unwrap();
+        let err = format_compaction_error(&redactor, &format!("provider 401 token={secret}"));
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains(secret),
+            "ACP compaction error leaked session secret: {rendered}"
+        );
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+    }
 }

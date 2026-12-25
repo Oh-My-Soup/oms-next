@@ -17,9 +17,8 @@ use oms_frontend_rpc::{
     SessionInfoParams, SessionInfoResult, SessionLabelParams, SessionLabelResult,
     SessionListParams, SessionListResult, SessionNewParams, SessionNewResult, SessionPinParams,
     SessionPinResult, SessionResumeParams, SessionResumeResult, SessionSummary, ShakeParams,
-    ShakeResult, SteerParams, SteerResult, StreamingBehavior, TodoClearParams, TodoClearResult,
-    TodoListParams, TodoListResult, TodoSetParams, TodoSetResult, TodoUpdateParams,
-    TodoUpdateResult,
+    ShakeResult, SteerParams, SteerResult, TodoClearParams, TodoClearResult, TodoListParams,
+    TodoListResult, TodoSetParams, TodoSetResult, TodoUpdateParams, TodoUpdateResult,
 };
 use oms_runtime::{CompactionRequest, RuntimeError};
 use oms_sdk::CancelSignal;
@@ -27,8 +26,8 @@ use oms_storage_sqlite::SqliteSessionStore;
 use tokio::sync::oneshot;
 
 use super::{
-    CancelSlotGuard, LiveRpcHost, close_rpc_session, current_run_and_turn, forward_rpc_events,
-    run_live_rpc_turn,
+    CancelSlotGuard, LiveRpcHost, close_rpc_session, current_run_and_turn, drain_queued_follow_ups,
+    forward_rpc_events, run_live_rpc_turn,
 };
 use crate::runtime_stack::{allocate_next_session_id, scrub_with_redactor};
 
@@ -44,35 +43,19 @@ impl RpcRuntimeHost for LiveRpcHost {
         let session = self.resolve_session(params.session_id, &ctx, true).await?;
         let sid = session.meta.session_id;
 
-        if session.meta.is_streaming() {
-            return match params.streaming_behavior {
-                Some(StreamingBehavior::Steer) => {
-                    session.meta.enqueue_steering(&params.text)?;
-                    let (run_id, turn_id) = current_run_and_turn(&session.meta);
-                    Ok(PromptResult {
-                        session_id: sid,
-                        run_id,
-                        turn_id,
-                        finish_reason: None,
-                        queued: true,
-                    })
-                }
-                Some(StreamingBehavior::FollowUp) => {
-                    session.meta.enqueue_follow_up(&params.text)?;
-                    let (run_id, turn_id) = current_run_and_turn(&session.meta);
-                    Ok(PromptResult {
-                        session_id: sid,
-                        run_id,
-                        turn_id,
-                        finish_reason: None,
-                        queued: true,
-                    })
-                }
-                None => Err(RpcError::session_busy(format!(
-                    "session #{} already has an active turn; specify `streaming_behavior` (`steer` or `follow_up`)",
-                    sid.as_u64()
-                ))),
-            };
+        if session.meta.try_enqueue_streaming_prompt(
+            params.streaming_behavior,
+            &params.text,
+            sid,
+        )? {
+            let (run_id, turn_id) = current_run_and_turn(&session.meta);
+            return Ok(PromptResult {
+                session_id: sid,
+                run_id,
+                turn_id,
+                finish_reason: None,
+                queued: true,
+            });
         }
 
         let summary = run_live_rpc_turn(&session, params.text, &ctx).await?;
@@ -149,7 +132,6 @@ impl RpcRuntimeHost for LiveRpcHost {
             stack.coordinator.writer_lease_epoch().as_u64(),
             Ordering::Release,
         );
-        drop(cancel_guard);
         #[expect(
             clippy::let_underscore_must_use,
             reason = "a closed receiver means the event forwarder already exited"
@@ -172,15 +154,21 @@ impl RpcRuntimeHost for LiveRpcHost {
                     .meta
                     .last_turn_id
                     .store(summary.turn_id.as_u64(), Ordering::Release);
+                let final_summary = drain_queued_follow_ups(&session, stack, &ctx, summary).await?;
+                drop(cancel_guard);
                 Ok(RetryResult {
                     session_id: session.meta.session_id,
-                    run_id: summary.run_id,
-                    turn_id: summary.turn_id,
+                    run_id: final_summary.run_id,
+                    turn_id: final_summary.turn_id,
                     attempt,
                 })
             }
-            Err(RuntimeError::Cancelled) => Err(RpcError::cancelled("retry cancelled")),
+            Err(RuntimeError::Cancelled) => {
+                drop(cancel_guard);
+                Err(RpcError::cancelled("retry cancelled"))
+            }
             Err(error) => {
+                drop(cancel_guard);
                 let clean = scrub_with_redactor(&stack.redactor, &error.to_string());
                 Err(RpcError::internal(ctx.redact_str(&clean)))
             }
