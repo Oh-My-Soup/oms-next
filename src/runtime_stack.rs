@@ -55,9 +55,18 @@ pub use self::launch_options::{
 use self::middleware::{
     MiddlewareBlobResolvers, build_goal_tool, connect_core_middlewares, core_middleware_identity,
 };
-#[cfg(any(feature = "frontend-acp", feature = "frontend-tui"))]
+#[cfg(any(
+    feature = "frontend-acp",
+    feature = "frontend-rpc",
+    feature = "frontend-tui"
+))]
 pub(crate) use self::setup::allocate_next_session_id;
-#[cfg(any(feature = "frontend-acp", feature = "frontend-tui", feature = "mesh"))]
+#[cfg(any(
+    feature = "frontend-acp",
+    feature = "frontend-rpc",
+    feature = "frontend-tui",
+    feature = "mesh"
+))]
 use self::setup::wait_for_background_storage;
 #[cfg(feature = "mesh")]
 pub(crate) use self::{approval_rules::is_denied_tool, swarm_connection::SubagentSession};
@@ -138,7 +147,12 @@ pub(crate) struct ShutdownReport {
 
 impl ShutdownReport {
     /// Texts for the user, empty if there is nothing to tell.
-    #[cfg(any(feature = "frontend-acp", feature = "frontend-tui", feature = "mesh"))]
+    #[cfg(any(
+        feature = "frontend-acp",
+        feature = "frontend-rpc",
+        feature = "frontend-tui",
+        feature = "mesh"
+    ))]
     pub(crate) fn notices(&self) -> Vec<String> {
         self.errors
             .iter()
@@ -162,7 +176,11 @@ pub(crate) struct ActiveRuntimeStack {
     pub provider_spec: ResolvedProviderSpec,
     /// For the options of the next runtime of this session, so that it runs on the same target.
     #[cfg_attr(
-        not(any(feature = "frontend-acp", feature = "frontend-tui")),
+        not(any(
+            feature = "frontend-acp",
+            feature = "frontend-rpc",
+            feature = "frontend-tui"
+        )),
         expect(dead_code, reason = "only these start another runtime for a session")
     )]
     pub routing: Routing,
@@ -235,7 +253,11 @@ impl ActiveRuntimeStack {
     ///
     /// Always runs every teardown step even if an earlier step returns an error, collecting all
     /// errors so no child process or background task leaks.
-    #[cfg(any(feature = "frontend-acp", feature = "frontend-tui"))]
+    #[cfg(any(
+        feature = "frontend-acp",
+        feature = "frontend-rpc",
+        feature = "frontend-tui"
+    ))]
     pub(crate) async fn close(self) -> ShutdownReport {
         let mut report = ShutdownReport::default();
         Box::pin(self.close_with_report(&mut report)).await;
@@ -244,7 +266,12 @@ impl ActiveRuntimeStack {
 
     /// Like [`Self::close`], filling `report` step by step before dropping the coordinator and
     /// waiting for background storage tasks to release their SQLite handles.
-    #[cfg(any(feature = "frontend-acp", feature = "frontend-tui", feature = "mesh"))]
+    #[cfg(any(
+        feature = "frontend-acp",
+        feature = "frontend-rpc",
+        feature = "frontend-tui",
+        feature = "mesh"
+    ))]
     pub(crate) async fn close_with_report(mut self, report: &mut ShutdownReport) {
         let events = self.coordinator.subscribe_events();
         Box::pin(self.shut_down(report)).await;
@@ -726,9 +753,12 @@ async fn try_build_runtime_stack(
         &mut assembled.skipped_notices,
     )?;
     #[cfg(not(feature = "middleware-core"))]
-    if mode != ExecutionModeChoice::Normal {
+    if matches!(
+        mode,
+        ExecutionModeChoice::Goal | ExecutionModeChoice::Prewalk
+    ) {
         assembled.skipped_notices.push(format!(
-            "Mode `{}` enforced via read-only authority layers (enable `middleware-core` for full ModeGateMiddleware).\n{}",
+            "Mode `{}` requires `middleware-core` for full controller orchestration (read-only authority fallback applied).\n{}",
             mode.as_str(),
             crate::modules::format_enable_hint("middleware-core", None)
         ));

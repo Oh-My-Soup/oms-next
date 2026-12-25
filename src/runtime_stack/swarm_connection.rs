@@ -54,7 +54,7 @@ impl Client {
             #[cfg(feature = "frontend-tui")]
             Self::TerminalUi => true,
             Self::SingleTurn => false,
-            #[cfg(feature = "frontend-acp")]
+            #[cfg(any(feature = "frontend-acp", feature = "frontend-rpc"))]
             Self::Ide => false,
         }
     }
@@ -69,7 +69,7 @@ impl Client {
             Self::SingleTurn => {
                 "All subagents end with your turn, so `wait` for their results before you answer."
             }
-            #[cfg(feature = "frontend-acp")]
+            #[cfg(any(feature = "frontend-acp", feature = "frontend-rpc"))]
             Self::Ide => {
                 "When you end your turn, you see results only with the next prompt of the user, so `wait` for those that your answer needs."
             }

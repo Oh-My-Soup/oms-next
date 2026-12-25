@@ -452,6 +452,31 @@ pub(super) fn snapshot(state: &TuiWorkerState) -> SettingsSnapshot {
             ),
             memory,
             observer,
+            choice_row(
+                SettingKey::SymbolPreset,
+                saved.symbol_preset.as_deref().unwrap_or("unicode"),
+                saved.symbol_preset.as_deref().unwrap_or("unicode"),
+            ),
+            choice_row(
+                SettingKey::StatusPreset,
+                saved.status_preset.as_deref().unwrap_or("default"),
+                saved.status_preset.as_deref().unwrap_or("default"),
+            ),
+            choice_row(
+                SettingKey::ViewportMode,
+                saved.viewport_mode.as_deref().unwrap_or("fullscreen"),
+                saved.viewport_mode.as_deref().unwrap_or("fullscreen"),
+            ),
+            choice_row(
+                SettingKey::VimMode,
+                on_off_text(saved.vim_mode),
+                on_off_text(saved.vim_mode),
+            ),
+            choice_row(
+                SettingKey::ReadGroupCollapse,
+                on_off_text(saved.read_group_collapse),
+                on_off_text(saved.read_group_collapse),
+            ),
             provider,
             model,
             SettingRow::read_only(
@@ -520,6 +545,10 @@ fn fixed_row(key: SettingKey, saved: Option<&str>, option: Option<&str>) -> Sett
 
 const fn bool_text(value: bool) -> &'static str {
     if value { "true" } else { "false" }
+}
+
+const fn on_off_text(value: bool) -> &'static str {
+    if value { "on" } else { "off" }
 }
 
 #[cfg(test)]

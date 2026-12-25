@@ -44,3 +44,6 @@ pub mod tui;
 
 #[cfg(feature = "frontend-acp")]
 pub mod acp;
+
+#[cfg(feature = "frontend-rpc")]
+pub mod rpc;

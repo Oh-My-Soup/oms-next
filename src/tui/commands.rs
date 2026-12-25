@@ -8,6 +8,7 @@ use tokio::sync::watch;
 use super::{
     APPROVAL_LIMIT, TuiWorkerState,
     actions::{send_rewind_entries, send_tree_nodes},
+    commands_extra::{ExtraCommandResult, handle_extra_command},
     export::handle_export_command,
     live_stack::LiveStackHandle,
     model_commands::{handle_effort_command, handle_model_command, handle_provider_command},
@@ -61,9 +62,10 @@ pub(super) async fn handle_runtime_command(
         "/plan" => {
             let next_mode = match state.mode() {
                 ExecutionModeChoice::Plan => ExecutionModeChoice::Normal,
-                ExecutionModeChoice::Normal | ExecutionModeChoice::Explore => {
-                    ExecutionModeChoice::Plan
-                }
+                ExecutionModeChoice::Normal
+                | ExecutionModeChoice::Explore
+                | ExecutionModeChoice::Goal
+                | ExecutionModeChoice::Prewalk => ExecutionModeChoice::Plan,
             };
             return Box::pin(switch_mode(state, next_mode, shutdown_rx)).await;
         }
@@ -93,12 +95,15 @@ pub(super) async fn handle_runtime_command(
         "/compact" => handle_compact_command(state).await,
         "/doctor" => handle_doctor_command(state).await,
         "/status" => handle_status_command(state).await,
-        _ => {
-            state
-                .ui
-                .warning("CMD", format!("There is no command `{name}`. See `/help`."))
-                .await;
-        }
+        _ => match Box::pin(handle_extra_command(state, &name, arg, shutdown_rx)).await {
+            ExtraCommandResult::Handled(ending) => return ending,
+            ExtraCommandResult::Unknown => {
+                state
+                    .ui
+                    .warning("CMD", format!("There is no command `{name}`. See `/help`."))
+                    .await;
+            }
+        },
     }
     false
 }
@@ -159,7 +164,10 @@ async fn switch_mode(
     }
     let meaning = match next_mode {
         ExecutionModeChoice::Normal => "The agent may use all of its tools.",
-        ExecutionModeChoice::Plan | ExecutionModeChoice::Explore => {
+        ExecutionModeChoice::Goal => {
+            "The agent executes autonomously within configured goal budgets."
+        }
+        ExecutionModeChoice::Plan | ExecutionModeChoice::Explore | ExecutionModeChoice::Prewalk => {
             "The agent can read, but not change anything."
         }
     };

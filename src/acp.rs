@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 mod event_scrub;
+mod methods;
 mod steering;
 #[cfg(all(feature = "observer-observational", feature = "provider-ollama"))]
 #[cfg(test)]
@@ -28,13 +29,22 @@ use std::{
 };
 
 use async_trait::async_trait;
-use oms_contracts::{BranchId, EngineEvent, SessionId};
-use oms_frontend_acp::{
-    AcpError, AcpServer, AcpSessionBackend, CancelParams, CancelResult, ForkSessionParams,
-    ForkSessionResult, LoadSessionParams, LoadSessionResult, NewSessionParams, NewSessionResult,
-    PromptParams, PromptResult, SteeringParams, SteeringResult, canonical_session_key,
+use oms_contracts::{
+    ApprovalDecision, ApprovalRequest, BranchId, EffortPolicy, EngineEvent, SessionId,
 };
-use oms_runtime::{ActiveRunHandle, AutoApproveTrustedChannel, DenyAllApprovalChannel};
+use oms_frontend_acp::{
+    AcpAuthMethod, AcpAvailableCommand, AcpBridgeError, AcpClientBridge, AcpClientChannel,
+    AcpClientProfile, AcpError, AcpLiveWiring, AcpPermissionPolicy, AcpPromptUsage, AcpServer,
+    AcpSessionBackend, AcpSessionStateSnapshot, AcpSlashCommandOutcome, AuthenticateParams,
+    AuthenticateResult, CancelParams, CancelResult, CloseSessionParams, CloseSessionResult,
+    ConfinedWorkspaceImageResolver, DecodedPromptImage, ForkSessionParams, ForkSessionResult,
+    ListSessionsParams, ListSessionsResult, LoadSessionParams, LoadSessionResult, NewSessionParams,
+    NewSessionResult, PromptParams, PromptResult, ResumeSessionParams, ResumeSessionResult,
+    SetSessionConfigOptionParams, SetSessionConfigOptionResult, SetSessionModeParams,
+    SetSessionModeResult, SteeringParams, SteeringResult, canonical_session_key,
+};
+use oms_kernel::CapabilitySet;
+use oms_runtime::{ActiveRunHandle, AutoApproveTrustedChannel};
 use oms_sdk::{SdkError, SessionStore, TrustedApprovalChannel};
 use oms_storage_sqlite::SqliteSessionStore;
 use tokio::{
@@ -42,7 +52,11 @@ use tokio::{
     task::JoinSet,
 };
 
-use self::{steering::AcpSteeringState, turn::run_prompt};
+use self::{
+    methods::{acp_mode_id, effort_policy_from_str},
+    steering::AcpSteeringState,
+    turn::run_prompt,
+};
 use crate::{
     config::{OmsNextConfig, OmsResult},
     ops::print_notices,
@@ -73,6 +87,11 @@ struct AcpSessionMeta {
     /// Another writer took over the session, for example `memory forget`. No prompt can succeed
     /// until `session/load` recovers it.
     is_stale: AtomicBool,
+    workspace: PathBuf,
+    current_mode: StdMutex<String>,
+    current_model: StdMutex<String>,
+    current_effort: StdMutex<EffortPolicy>,
+    prompt_usage: StdMutex<BTreeMap<(u64, u64), AcpPromptUsage>>,
 }
 
 impl AcpSessionMeta {
@@ -103,12 +122,15 @@ struct LiveAcpSession {
     launch_opts: RuntimeLaunchOptions,
 }
 
-/// Live [`AcpSessionBackend`] backed by real `oms-next` [`ActiveRuntimeStack`] sessions.
+/// Live [`AcpSessionBackend`] backed by real `oms-next` [`ActiveRuntimeStack`] sessions and
+/// [`AcpLiveWiring`] (`AcpPermissionGate`, `AcpClientBridge`, and form elicitation).
 pub(crate) struct LiveAcpBackend {
     cfg: OmsNextConfig,
     /// The file `cfg` was loaded from, or `None` for the default path.
     config_path: Option<PathBuf>,
     base_opts: RuntimeLaunchOptions,
+    wiring: Arc<AcpLiveWiring>,
+    client_profile: StdMutex<AcpClientProfile>,
     sessions: Mutex<BTreeMap<String, Arc<LiveAcpSession>>>,
     fork_lock: Mutex<()>,
     /// Held while a session is opened, so that two requests do not both open it.
@@ -126,10 +148,37 @@ impl LiveAcpBackend {
             cfg,
             config_path,
             base_opts,
+            wiring: Arc::new(AcpLiveWiring::default()),
+            client_profile: StdMutex::new(AcpClientProfile::default()),
             sessions: Mutex::new(BTreeMap::new()),
             fork_lock: Mutex::new(()),
             load_lock: Mutex::new(()),
         }
+    }
+
+    /// Construct an attenuated [`AcpClientBridge`] (`G_bridge ⊆ G_session`) wired live to the
+    /// connected IDE client's `fs/*` and `terminal/*` capabilities.
+    #[expect(
+        dead_code,
+        reason = "exposed for attenuated IDE fs/terminal bridge integration and verification"
+    )]
+    pub(crate) fn client_bridge_for_session(
+        &self,
+        session_id: &str,
+        session_authority: &CapabilitySet,
+        requested_bridge: &CapabilitySet,
+    ) -> Result<AcpClientBridge, AcpBridgeError> {
+        self.wiring
+            .client_bridge_for_session(session_id, session_authority, requested_bridge)
+    }
+
+    /// Access the live [`AcpLiveWiring`] hub backing permission gates and client bridges.
+    #[expect(
+        dead_code,
+        reason = "exposed for live wiring inspection and integration verification"
+    )]
+    pub(crate) fn wiring(&self) -> &Arc<AcpLiveWiring> {
+        &self.wiring
     }
 
     async fn lookup_session(&self, raw_id: &str) -> Result<Arc<LiveAcpSession>, AcpError> {
@@ -184,7 +233,7 @@ impl LiveAcpBackend {
         mut launch_opts: RuntimeLaunchOptions,
         parent_session_id: Option<String>,
     ) -> Result<Arc<LiveAcpSession>, AcpError> {
-        let approval_channel = make_approval_channel(launch_opts.auto_approve);
+        let approval_channel = make_approval_channel(launch_opts.auto_approve, &self.wiring);
 
         // The client chooses the workspace of each session.
         let mut cfg = self.cfg.clone();
@@ -225,6 +274,14 @@ impl LiveAcpBackend {
         let branch_id = stack.branch_id.as_u64();
         let lease_epoch = stack.coordinator.writer_lease_epoch().as_u64();
         let active_run_tracker = stack.coordinator.active_run_tracker();
+        let initial_mode = acp_mode_id(launch_opts.mode_override.unwrap_or(cfg.mode)).to_owned();
+        let initial_model = stack.provider_spec.model_id.clone();
+        let initial_effort = effort_policy_from_str(
+            launch_opts
+                .thinking_effort_override
+                .as_deref()
+                .unwrap_or(&cfg.thinking_effort),
+        );
 
         let meta = Arc::new(AcpSessionMeta {
             session_id: canonical_id,
@@ -237,6 +294,11 @@ impl LiveAcpBackend {
             last_run_id: AtomicU64::new(0),
             last_turn_id: AtomicU64::new(0),
             is_stale: AtomicBool::new(false),
+            workspace: launch_opts.workspace.clone(),
+            current_mode: StdMutex::new(initial_mode),
+            current_model: StdMutex::new(initial_model),
+            current_effort: StdMutex::new(initial_effort),
+            prompt_usage: StdMutex::new(BTreeMap::new()),
         });
 
         Ok(Arc::new(LiveAcpSession {
@@ -527,6 +589,124 @@ impl AcpSessionBackend for LiveAcpBackend {
             session_id: session.meta.session_id.clone(),
         })
     }
+
+    async fn attach_client_channel(&self, channel: Arc<AcpClientChannel>) {
+        self.wiring.attach_channel(channel);
+    }
+
+    async fn on_initialize(&self, profile: AcpClientProfile) {
+        *self
+            .client_profile
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = profile;
+    }
+
+    async fn auth_methods(&self, profile: &AcpClientProfile) -> Vec<AcpAuthMethod> {
+        Self::advertised_auth_methods(profile)
+    }
+
+    async fn authenticate(
+        &self,
+        params: AuthenticateParams,
+    ) -> Result<AuthenticateResult, AcpError> {
+        self.handle_authenticate(&params)
+    }
+
+    async fn list_sessions(
+        &self,
+        params: ListSessionsParams,
+    ) -> Result<ListSessionsResult, AcpError> {
+        self.handle_list_sessions(params).await
+    }
+
+    async fn resume_session(
+        &self,
+        params: ResumeSessionParams,
+    ) -> Result<ResumeSessionResult, AcpError> {
+        self.handle_resume_session(params).await
+    }
+
+    async fn close_session(
+        &self,
+        params: CloseSessionParams,
+    ) -> Result<CloseSessionResult, AcpError> {
+        self.handle_close_session(params).await
+    }
+
+    async fn set_session_mode(
+        &self,
+        params: SetSessionModeParams,
+    ) -> Result<SetSessionModeResult, AcpError> {
+        self.handle_set_session_mode(params).await
+    }
+
+    async fn set_session_config_option(
+        &self,
+        params: SetSessionConfigOptionParams,
+    ) -> Result<SetSessionConfigOptionResult, AcpError> {
+        self.handle_set_session_config_option(params).await
+    }
+
+    async fn session_state_snapshot(&self, session_id: &str) -> Option<AcpSessionStateSnapshot> {
+        self.build_session_snapshot(session_id).await
+    }
+
+    async fn available_commands(&self, _session_id: &str) -> Vec<AcpAvailableCommand> {
+        Self::list_available_commands()
+    }
+
+    async fn dispatch_slash_command(
+        &self,
+        session_id: &str,
+        command: &str,
+        args: &str,
+    ) -> Result<AcpSlashCommandOutcome, AcpError> {
+        self.handle_slash_command(session_id, command, args).await
+    }
+
+    async fn prompt_with_images(
+        &self,
+        mut params: PromptParams,
+        decoded_images: Vec<DecodedPromptImage>,
+        event_tx: mpsc::Sender<EngineEvent>,
+    ) -> Result<PromptResult, AcpError> {
+        if !decoded_images.is_empty() {
+            let summary: Vec<String> = decoded_images
+                .iter()
+                .map(|image| {
+                    format!(
+                        "[attached image: {}, {} bytes]",
+                        image.media_type,
+                        image.bytes.len()
+                    )
+                })
+                .collect();
+            let note = summary.join("\n");
+            match &mut params.text {
+                Some(existing) if !existing.trim().is_empty() => {
+                    existing.push_str("\n\n");
+                    existing.push_str(&note);
+                }
+                _ => params.text = Some(note),
+            }
+        }
+        self.prompt(params, event_tx).await
+    }
+
+    async fn take_prompt_usage(
+        &self,
+        session_id: &str,
+        run_id: u64,
+        turn_id: u64,
+    ) -> Option<AcpPromptUsage> {
+        let session = self.lookup_session(session_id).await.ok()?;
+        let mut usage = session
+            .meta
+            .prompt_usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        usage.remove(&(run_id, turn_id))
+    }
 }
 
 /// Run the ACP JSON-RPC 2.0 IDE server over `tokio::io::stdin()` / `tokio::io::stdout()`.
@@ -539,8 +719,12 @@ pub async fn run_acp_stdio_server(
     config_path: Option<PathBuf>,
     opts: RuntimeLaunchOptions,
 ) -> OmsResult<()> {
+    let workspace = opts.workspace.clone();
     let backend = Arc::new(LiveAcpBackend::new(cfg, config_path, opts));
     let mut server = AcpServer::new(Arc::clone(&backend));
+    if let Ok(resolver) = ConfinedWorkspaceImageResolver::new(workspace) {
+        server = server.with_image_uri_resolver(Arc::new(resolver));
+    }
     let reader = tokio::io::BufReader::new(tokio::io::stdin());
     let writer = tokio::io::stdout();
 
@@ -597,11 +781,33 @@ async fn close_session(session: Arc<LiveAcpSession>) {
     }
 }
 
-fn make_approval_channel(auto_approve: bool) -> Arc<dyn TrustedApprovalChannel> {
+/// Fail-closed interactive ACP approval channel delegating every capability prompt through
+/// [`AcpLiveWiring`] (`AcpPermissionGate` + epoch-fenced `AcpSessionApprovalMemory`).
+struct LiveAcpApprovalChannel {
+    wiring: Arc<AcpLiveWiring>,
+}
+
+#[async_trait]
+impl TrustedApprovalChannel for LiveAcpApprovalChannel {
+    async fn request_approval(&self, req: ApprovalRequest) -> Result<ApprovalDecision, SdkError> {
+        let session_key =
+            canonical_session_key(&format!("sess-{}", req.binding.session_id.as_u64()));
+        self.wiring
+            .request_session_permission(&session_key, AcpPermissionPolicy::default(), req)
+            .await
+    }
+}
+
+fn make_approval_channel(
+    auto_approve: bool,
+    wiring: &Arc<AcpLiveWiring>,
+) -> Arc<dyn TrustedApprovalChannel> {
     if auto_approve {
         Arc::new(AutoApproveTrustedChannel)
     } else {
-        Arc::new(DenyAllApprovalChannel::default())
+        Arc::new(LiveAcpApprovalChannel {
+            wiring: Arc::clone(wiring),
+        })
     }
 }
 

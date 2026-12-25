@@ -3,10 +3,20 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(any(feature = "frontend-acp", feature = "frontend-tui", feature = "mesh"))]
+#[cfg(any(
+    feature = "frontend-acp",
+    feature = "frontend-rpc",
+    feature = "frontend-tui",
+    feature = "mesh"
+))]
 use std::time::Duration;
 
-#[cfg(any(feature = "frontend-acp", feature = "frontend-tui", feature = "mesh"))]
+#[cfg(any(
+    feature = "frontend-acp",
+    feature = "frontend-rpc",
+    feature = "frontend-tui",
+    feature = "mesh"
+))]
 use oms_contracts::EngineEvent;
 use oms_contracts::{BranchId, LeaseEpoch, PolicyEpoch, ResourceHandleId, SessionId};
 use oms_runtime::{RuntimeError, SessionCoordinator, SessionCoordinatorBuilder};
@@ -14,7 +24,12 @@ use oms_sdk::SessionStore;
 use oms_security_runtime::{LiveEpochFence, LiveEpochs, StreamingLiteralRedactor};
 use oms_storage_sqlite::SqliteSessionStore;
 use oms_store::HostGrantStore;
-#[cfg(any(feature = "frontend-acp", feature = "frontend-tui", feature = "mesh"))]
+#[cfg(any(
+    feature = "frontend-acp",
+    feature = "frontend-rpc",
+    feature = "frontend-tui",
+    feature = "mesh"
+))]
 use tokio::sync::broadcast;
 
 use super::{RuntimeLaunchOptions, StackError};
@@ -27,7 +42,12 @@ use crate::config::{ExecutionModeChoice, OmsResult};
 /// and `MemorySystem` handles, dropping those handles as they exit. Waiting for channel closure
 /// deterministically releases open SQLite file handles before teardown returns (critical on
 /// Windows/NTFS).
-#[cfg(any(feature = "frontend-acp", feature = "frontend-tui", feature = "mesh"))]
+#[cfg(any(
+    feature = "frontend-acp",
+    feature = "frontend-rpc",
+    feature = "frontend-tui",
+    feature = "mesh"
+))]
 pub(super) async fn wait_for_background_storage(
     mut events: broadcast::Receiver<EngineEvent>,
     limit: Duration,

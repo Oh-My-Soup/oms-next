@@ -6,6 +6,7 @@
 
 mod cli;
 mod dispatch_admin;
+mod dispatch_frontends;
 
 use std::{
     io::{self, Write},
@@ -21,8 +22,6 @@ use oms_admin::{
     terminal_text::{clean_terminal_text, escape_json_controls},
 };
 use oms_contracts::{ExecutionContextScope, SessionId};
-#[cfg(feature = "frontend-tui")]
-use oms_next::tui::{FirstSession, TuiLaunch};
 use oms_next::{
     auth::{run_auth_list_cmd, run_auth_status_cmd},
     beads_command::{BeadsAction, run_beads_cmd},
@@ -58,49 +57,27 @@ use oms_platform_user::{canonicalize, user_name};
 
 use self::{
     cli::{
-        AcpArgs, AuthCommands, BeadsSubcommands, BedrockCommands, Cli, Commands, MemoryCommands,
-        ModuleCommands, ProfileCommands, RunArgs, TuiArgs,
+        AuthCommands, BeadsSubcommands, BedrockCommands, Cli, Commands, MemoryCommands,
+        ModuleCommands, ProfileCommands, RunArgs,
     },
     dispatch_admin::{
         dispatch_build, dispatch_daemon, dispatch_gc, dispatch_mv, dispatch_ps, dispatch_session,
         dispatch_store,
     },
+    dispatch_frontends::{dispatch_acp, dispatch_bare_default, dispatch_rpc, dispatch_tui},
 };
 
 /// Longest wait for tasks and blocked calls after a command ended. Dropped tool tasks kill their
 /// child processes in this time.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
-fn default_workspace() -> PathBuf {
+pub(crate) fn default_workspace() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 fn data_dir_or_default(explicit: Option<PathBuf>, profile: Option<&str>) -> OmsResult<PathBuf> {
     if let Some(dir) = explicit {
         return Ok(dir);
-    }
-    if let Some(name) = profile {
-        return profile_data_dir(name);
-    }
-    default_data_dir()
-}
-
-/// Resolve the host data directory while ignoring `cfg.data_dir` if the config file resides inside
-/// `workspace` (`R13`/`R19`), without mutating `cfg` so downstream `sanitize_workspace_config`
-/// calls still emit every security warning.
-#[cfg(any(feature = "frontend-tui", feature = "frontend-acp"))]
-fn safe_data_dir_for_workspace(
-    explicit: Option<PathBuf>,
-    cfg: &OmsNextConfig,
-    config_path: Option<&Path>,
-    workspace: &Path,
-    profile: Option<&str>,
-) -> OmsResult<PathBuf> {
-    if let Some(dir) = explicit {
-        return Ok(dir);
-    }
-    if let Some(configured) = cfg.safe_configured_data_dir(config_path, workspace) {
-        return Ok(PathBuf::from(configured));
     }
     if let Some(name) = profile {
         return profile_data_dir(name);
@@ -157,7 +134,7 @@ fn default_actor(explicit: Option<String>) -> String {
     user_name().unwrap_or_else(|| "cli".to_owned())
 }
 
-fn parse_optional_memory(raw: Option<&str>) -> OmsResult<Option<MemoryBackendChoice>> {
+pub(crate) fn parse_optional_memory(raw: Option<&str>) -> OmsResult<Option<MemoryBackendChoice>> {
     match raw {
         Some(value) => MemoryBackendChoice::parse(value).map(Some).ok_or_else(|| {
             format!("invalid --memory `{value}` (expected `mnemopi`, `local`, or `off`)")
@@ -166,7 +143,7 @@ fn parse_optional_memory(raw: Option<&str>) -> OmsResult<Option<MemoryBackendCho
     }
 }
 
-fn parse_optional_observer(raw: Option<&str>) -> OmsResult<Option<ObserverChoice>> {
+pub(crate) fn parse_optional_observer(raw: Option<&str>) -> OmsResult<Option<ObserverChoice>> {
     match raw {
         Some(value) => ObserverChoice::parse(value).map(Some).ok_or_else(|| {
             format!("invalid --observer `{value}` (expected `observational` or `off`)")
@@ -184,7 +161,7 @@ fn parse_optional_mode(raw: Option<&str>) -> OmsResult<Option<ExecutionModeChoic
     }
 }
 
-fn parse_optional_effort(raw: Option<&str>) -> OmsResult<Option<String>> {
+pub(crate) fn parse_optional_effort(raw: Option<&str>) -> OmsResult<Option<String>> {
     match raw.map(str::trim).filter(|value| !value.is_empty()) {
         Some(value) => {
             let norm = value.to_ascii_lowercase();
@@ -234,11 +211,11 @@ fn resolve_memory_scope(
 }
 
 /// The approval mode that an option asks for. Without one the config decides.
-fn approval_mode_override(yolo: bool) -> Option<ApprovalModeChoice> {
+pub(crate) fn approval_mode_override(yolo: bool) -> Option<ApprovalModeChoice> {
     yolo.then_some(ApprovalModeChoice::Yolo)
 }
 
-fn build_goal_budget(
+pub(crate) fn build_goal_budget(
     max_time: Option<&str>,
     warn_cost: Option<&str>,
     max_cost: Option<&str>,
@@ -253,7 +230,7 @@ fn build_goal_budget(
     })
 }
 
-fn resolve_mode_override(
+pub(crate) fn resolve_mode_override(
     mode: Option<&str>,
     goal: Option<&str>,
     prewalk: bool,
@@ -270,88 +247,7 @@ fn resolve_mode_override(
     Ok(None)
 }
 
-#[cfg(feature = "frontend-tui")]
-fn build_launch_options_from_tui(
-    args: &TuiArgs,
-    cfg: &OmsNextConfig,
-    config_path: Option<&Path>,
-    profile: Option<&str>,
-) -> OmsResult<RuntimeLaunchOptions> {
-    let explicit_data_dir = args.data_dir.is_some();
-    let workspace = args.workspace.clone().unwrap_or_else(default_workspace);
-    let mut data_dir =
-        safe_data_dir_for_workspace(args.data_dir.clone(), cfg, config_path, &workspace, profile)?;
-    if !explicit_data_dir && profile.is_none() {
-        let resume_id = args
-            .resume
-            .and_then(|inner| inner)
-            .or(args.session_id)
-            .map(NonZeroU64::get);
-        if let Some(sid) = resume_id {
-            if let Some((inferred_profile, inferred_dir)) = infer_profile_for_session(sid) {
-                print_note(Some(&format!(
-                    "inferred runtime profile `{inferred_profile}` for session #{sid}"
-                )));
-                data_dir = inferred_dir;
-            }
-        }
-    }
-    let mut opts = RuntimeLaunchOptions {
-        workspace,
-        data_dir,
-        explicit_data_dir,
-        session_id: None,
-        branch_id: None,
-        require_existing_session: false,
-        provider_override: args.provider.clone(),
-        model_override: args.model.clone(),
-        endpoint_override: args.endpoint.clone(),
-        thinking_effort_override: parse_optional_effort(args.effort.as_deref())?,
-        tools_override: args.tools.as_deref().map(ToolPackPreset::parse),
-        memory_override: parse_optional_memory(args.memory.as_deref())?,
-        observer_override: parse_optional_observer(args.observer.as_deref())?,
-        mode_override: resolve_mode_override(
-            args.mode.as_deref(),
-            args.goal.as_deref(),
-            args.prewalk,
-        )?,
-        routing: Routing::default(),
-        goal_override: args.goal.clone(),
-        goal_budget: build_goal_budget(
-            args.max_time.as_deref(),
-            args.warn_cost.as_deref(),
-            args.max_cost.as_deref(),
-        )?,
-        explicit_store_modules: args.modules.clone(),
-        auto_approve: args.auto_approve,
-        approval_mode_override: approval_mode_override(args.yolo),
-        oms_agent_dir: args.oms_agent_dir.clone(),
-        mesh: MeshOptions {
-            uses_network: true,
-            listen: args.mesh_listen.clone(),
-            control_plane: args.mesh_control_plane.clone(),
-            node_name: args.mesh_node_name.clone(),
-        },
-    };
-    if let Some(preset_name) = args.preset.as_deref() {
-        apply_preset_to_launch(preset_name, cfg, &mut opts)?;
-    }
-    Ok(opts)
-}
-
-/// The session that the options of the terminal UI ask for.
-#[cfg(feature = "frontend-tui")]
-fn first_session(args: &TuiArgs) -> FirstSession {
-    let request = match (args.continue_last, args.resume, args.session_id) {
-        (_, Some(None), _) => return FirstSession::Choose,
-        (_, Some(Some(id)), _) => SessionRequest::Existing(SessionId::new(id.get())),
-        (true, None, _) => SessionRequest::Latest,
-        (false, None, id) => session_by_id(id),
-    };
-    FirstSession::Open(request)
-}
-
-fn session_by_id(id: Option<NonZeroU64>) -> SessionRequest {
+pub(crate) fn session_by_id(id: Option<NonZeroU64>) -> SessionRequest {
     id.map_or(SessionRequest::New, |id| {
         SessionRequest::OpenOrCreate(SessionId::new(id.get()))
     })
@@ -412,45 +308,8 @@ fn build_launch_options_from_run(
     Ok(opts)
 }
 
-#[cfg(feature = "frontend-acp")]
-fn build_launch_options_from_acp(
-    args: &AcpArgs,
-    cfg: &OmsNextConfig,
-    config_path: Option<&Path>,
-    profile: Option<&str>,
-) -> OmsResult<RuntimeLaunchOptions> {
-    let explicit_data_dir = args.data_dir.is_some();
-    let workspace = args.workspace.clone().unwrap_or_else(default_workspace);
-    let data_dir =
-        safe_data_dir_for_workspace(args.data_dir.clone(), cfg, config_path, &workspace, profile)?;
-    Ok(RuntimeLaunchOptions {
-        workspace,
-        data_dir,
-        explicit_data_dir,
-        session_id: None,
-        branch_id: None,
-        require_existing_session: false,
-        provider_override: args.provider.clone(),
-        model_override: args.model.clone(),
-        endpoint_override: None,
-        thinking_effort_override: None,
-        routing: Routing::default(),
-        tools_override: args.tools.as_deref().map(ToolPackPreset::parse),
-        memory_override: parse_optional_memory(args.memory.as_deref())?,
-        observer_override: None,
-        mode_override: None,
-        goal_override: None,
-        goal_budget: GoalLaunchBudget::default(),
-        explicit_store_modules: Vec::new(),
-        auto_approve: args.auto_approve,
-        approval_mode_override: None,
-        oms_agent_dir: args.oms_agent_dir.clone(),
-        mesh: MeshOptions::default(),
-    })
-}
-
 /// Tell the user something on stderr, so that stdout stays clean.
-fn print_note(note: Option<&str>) {
+pub(crate) fn print_note(note: Option<&str>) {
     if let Some(note) = note {
         print_to_stderr(&format!("note: {note}"));
     }
@@ -580,7 +439,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
 
     let runs_a_session = matches!(
         cli.command,
-        None | Some(Commands::Tui(_) | Commands::Run(_) | Commands::Acp(_))
+        None | Some(Commands::Tui(_) | Commands::Run(_) | Commands::Acp(_) | Commands::Rpc(_))
     );
     if let Some(path) = cli.config.as_ref().filter(|path| !path.exists()) {
         // Otherwise a mistyped path would silently turn off the tool rules in the config.
@@ -753,6 +612,9 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
         Some(Commands::Acp(args)) => {
             dispatch_acp(cfg, config_override, args, active_profile.as_deref()).await
         }
+        Some(Commands::Rpc(args)) => {
+            dispatch_rpc(cfg, config_override, args, active_profile.as_deref()).await
+        }
         Some(Commands::Store { command }) => {
             dispatch_store(command, active_profile.as_deref(), json_out).await
         }
@@ -789,134 +651,6 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             let dir = data_dir_for_config(data_dir, &cfg, active_profile.as_deref())?;
             run_usage_cmd(&dir, provider.as_deref(), json_out)
         }
-    }
-}
-
-#[cfg_attr(
-    not(feature = "frontend-tui"),
-    expect(
-        clippy::print_stdout,
-        clippy::unused_async,
-        reason = "without the terminal UI this prints a summary and awaits nothing"
-    )
-)]
-async fn dispatch_bare_default(
-    cfg: OmsNextConfig,
-    config_path: Option<PathBuf>,
-    profile: Option<&str>,
-    json_out: bool,
-) -> OmsResult<()> {
-    #[cfg(feature = "frontend-tui")]
-    {
-        let _ = json_out;
-        dispatch_tui(cfg, config_path, TuiArgs::default(), profile).await
-    }
-
-    #[cfg(not(feature = "frontend-tui"))]
-    {
-        let _ = (cfg, config_path, profile);
-        let compiled = oms_next::modules::compiled_module_features();
-        if json_out {
-            let payload = serde_json::json!({
-                "version": format!("oms-next {}", env!("CARGO_PKG_VERSION")),
-                "headless": true,
-                "compiled_modules": compiled,
-                "hint": "Run `oms-next init` or `oms-next module enable frontend-tui --apply` to enable the interactive TUI."
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&payload)
-                    .map_err(|error| format!("failed serializing JSON output: {error}"))?
-            );
-        } else {
-            println!(
-                "oms-next {} (headless lean build — {} opt-in module(s) compiled)",
-                env!("CARGO_PKG_VERSION"),
-                compiled.len()
-            );
-            if !compiled.is_empty() {
-                println!("  compiled: {}", compiled.join(", "));
-            }
-            println!();
-            println!("Quick commands:");
-            println!(
-                "  oms-next init                                # Pick your modules & save config"
-            );
-            println!(
-                "  oms-next doctor                              # Check Verus kernels, confinement & providers"
-            );
-            println!(
-                "  oms-next module enable frontend-tui --apply  # Add the 1:1 oh-my-soup interactive TUI"
-            );
-            println!(
-                "  oms-next run \"<prompt>\"                      # Execute a durable turn headlessly"
-            );
-        }
-        Ok(())
-    }
-}
-
-#[cfg_attr(
-    not(feature = "frontend-tui"),
-    expect(
-        clippy::unused_async,
-        reason = "the function awaits only when this module is compiled in"
-    )
-)]
-async fn dispatch_tui(
-    cfg: OmsNextConfig,
-    config_path: Option<PathBuf>,
-    args: TuiArgs,
-    profile: Option<&str>,
-) -> OmsResult<()> {
-    #[cfg(feature = "frontend-tui")]
-    {
-        // Leave `cfg` unmutated here so `run_interactive_tui` runs `sanitize_workspace_config`
-        // once and surfaces every R13/R19 warning in the TUI transcript, while
-        // `build_launch_options_from_tui` still ignores untrusted workspace-resident `data_dir`.
-        let launch = TuiLaunch {
-            opts: build_launch_options_from_tui(&args, &cfg, config_path.as_deref(), profile)?,
-            session: first_session(&args),
-            offline: args.offline,
-            theme: args.theme,
-            shape: args.shape,
-        };
-        Box::pin(oms_next::tui::run_interactive_tui(cfg, config_path, launch)).await
-    }
-
-    #[cfg(not(feature = "frontend-tui"))]
-    {
-        let _ = (cfg, config_path, args, profile);
-        Err(oms_next::modules::format_enable_hint("frontend-tui", None))
-    }
-}
-
-#[cfg_attr(
-    not(feature = "frontend-acp"),
-    expect(
-        clippy::unused_async,
-        reason = "the function awaits only when this module is compiled in"
-    )
-)]
-async fn dispatch_acp(
-    cfg: OmsNextConfig,
-    config_path: Option<PathBuf>,
-    args: AcpArgs,
-    profile: Option<&str>,
-) -> OmsResult<()> {
-    #[cfg(feature = "frontend-acp")]
-    {
-        // Leave `cfg` unmutated here so `LiveAcpBackend::build_live_session` sanitizes against
-        // each session's workspace and emits every R13/R19 warning, while
-        // `build_launch_options_from_acp` still ignores untrusted workspace-resident `data_dir`.
-        let opts = build_launch_options_from_acp(&args, &cfg, config_path.as_deref(), profile)?;
-        oms_next::acp::run_acp_stdio_server(cfg, config_path, opts).await
-    }
-
-    #[cfg(not(feature = "frontend-acp"))]
-    {
-        let _ = (cfg, config_path, args, profile);
-        Err(oms_next::modules::format_enable_hint("frontend-acp", None))
     }
 }
 

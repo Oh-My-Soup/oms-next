@@ -15,6 +15,10 @@ use tokio::sync::watch;
 
 use super::{
     TuiWorkerState,
+    actions_extra::{
+        handle_complete_setup, handle_open_context_inspector, handle_reload_action,
+        handle_retry_action, handle_switch_branch, handle_toggle_vim_mode,
+    },
     commands::NO_RUNTIME,
     model_commands::{handle_effort_command, handle_model_command},
     session_commands::send_session_list,
@@ -44,7 +48,9 @@ pub(super) fn describe_session_bound_action(action: &TuiAction) -> Option<String
     match action {
         TuiAction::SubmitInlineShell { command, .. } => Some(format!("!{command}")),
         TuiAction::SubmitInlineEval { code, .. } => Some(format!("${code}")),
-        TuiAction::SubmitYieldQueue { text } => Some(format!("-> {text}")),
+        TuiAction::SubmitYieldQueue { text }
+        | TuiAction::SubmitSteering { text }
+        | TuiAction::EnqueueFollowUp { text } => Some(format!("-> {text}")),
         TuiAction::SubmitContinue => Some(".".to_owned()),
         TuiAction::RetryLastTurn => Some("(retry last turn)".to_owned()),
         TuiAction::TreeJump {
@@ -54,6 +60,9 @@ pub(super) fn describe_session_bound_action(action: &TuiAction) -> Option<String
             "(tree jump entry #{entry_id}, branch {})",
             branch_id.as_u64()
         )),
+        TuiAction::SwitchBranch { branch_id } => {
+            Some(format!("(switch to branch {})", branch_id.as_u64()))
+        }
         TuiAction::TreeLabel { entry_id, label } => {
             Some(format!("(tree label #{entry_id}: {label})"))
         }
@@ -61,6 +70,8 @@ pub(super) fn describe_session_bound_action(action: &TuiAction) -> Option<String
         TuiAction::PtyInput { pty_id, .. } | TuiAction::PtyResize { pty_id, .. } => {
             Some(format!("(pty `{pty_id}`)"))
         }
+        TuiAction::BtwInject { text } => Some(format!("(btw inject: {text})")),
+        TuiAction::BtwBranch { question, .. } => Some(format!("(btw branch: {question})")),
         TuiAction::OpenExternalEditor { .. }
         | TuiAction::Suspend
         | TuiAction::TriggerRewind
@@ -77,7 +88,15 @@ pub(super) fn describe_session_bound_action(action: &TuiAction) -> Option<String
         | TuiAction::SelectThinkingEffort { .. }
         | TuiAction::DeleteSession { .. }
         | TuiAction::TogglePinSession { .. }
-        | TuiAction::PastedSecretDecision { .. } => None,
+        | TuiAction::PastedSecretDecision { .. }
+        | TuiAction::DequeueToComposer { .. }
+        | TuiAction::ReloadConfig { .. }
+        | TuiAction::OpenBranchGraph
+        | TuiAction::OpenLinkBrowser
+        | TuiAction::OpenLink { .. }
+        | TuiAction::OpenContextInspector
+        | TuiAction::ToggleVimMode { .. }
+        | TuiAction::CompleteSetup(_) => None,
     }
 }
 
@@ -96,13 +115,23 @@ pub(super) async fn handle_tui_action(
             code,
             exclude_from_context,
         } => handle_inline_eval(state, &code, exclude_from_context).await,
-        TuiAction::SubmitYieldQueue { text } => {
+        TuiAction::SubmitYieldQueue { text }
+        | TuiAction::SubmitSteering { text }
+        | TuiAction::EnqueueFollowUp { text }
+        | TuiAction::BtwInject { text } => {
             let trimmed = text.trim();
             if trimmed.is_empty() {
                 ActionOutcome::Continue
             } else {
                 ActionOutcome::RunPrompt(trimmed.to_owned())
             }
+        }
+        TuiAction::DequeueToComposer { text, .. } => {
+            state
+                .ui
+                .send(InteractiveRuntimeUpdate::ExternalEditApplied(text))
+                .await;
+            ActionOutcome::Continue
         }
         TuiAction::SubmitContinue => {
             if state.active.is_none() {
@@ -111,25 +140,7 @@ pub(super) async fn handle_tui_action(
             }
             ActionOutcome::RunPrompt("Continue.".to_owned())
         }
-        TuiAction::RetryLastTurn => {
-            if state.active.is_none() {
-                state.ui.warning("RETRY", NO_RUNTIME).await;
-                return ActionOutcome::Continue;
-            }
-            match state.last_user_prompt.clone() {
-                Some(prompt) if !prompt.trim().is_empty() => ActionOutcome::RunPrompt(prompt),
-                _ => {
-                    state
-                        .ui
-                        .info(
-                            "RETRY",
-                            "There is no previous prompt in this session to retry.",
-                        )
-                        .await;
-                    ActionOutcome::Continue
-                }
-            }
-        }
+        TuiAction::RetryLastTurn => handle_retry_action(state).await,
         TuiAction::OpenModelPicker { .. } | TuiAction::OpenAgentHub => {
             send_model_picker_entries(state).await;
             ActionOutcome::Continue
@@ -304,9 +315,40 @@ pub(super) async fn handle_tui_action(
                 .await;
             ActionOutcome::Continue
         }
+        TuiAction::ReloadConfig { mode } => {
+            Box::pin(handle_reload_action(state, mode, shutdown_rx)).await
+        }
+        TuiAction::OpenBranchGraph => {
+            send_tree_nodes(state).await;
+            ActionOutcome::Continue
+        }
+        TuiAction::SwitchBranch { branch_id } => {
+            Box::pin(handle_switch_branch(state, branch_id, shutdown_rx)).await
+        }
+        TuiAction::OpenLink { url, label } => {
+            let clean_url = oms_admin::terminal_text::clean_terminal_text(&url);
+            let clean_label = oms_admin::terminal_text::clean_terminal_text(&label);
+            state
+                .ui
+                .info("LINK", format!("{clean_label}: {clean_url}"))
+                .await;
+            ActionOutcome::Continue
+        }
+        TuiAction::OpenContextInspector => handle_open_context_inspector(state).await,
+        TuiAction::BtwBranch { question, answer } => {
+            let combined = format!(
+                "Follow up from side note.\nQuestion: {}\nAnswer: {}",
+                question.trim(),
+                answer.trim()
+            );
+            ActionOutcome::RunPrompt(combined)
+        }
+        TuiAction::ToggleVimMode { enabled } => handle_toggle_vim_mode(state, enabled).await,
+        TuiAction::CompleteSetup(result) => handle_complete_setup(state, result).await,
         TuiAction::Suspend
         | TuiAction::OpenThinkingSelector
         | TuiAction::OpenTranscriptSearch
+        | TuiAction::OpenLinkBrowser
         | TuiAction::RedrawScreen
         | TuiAction::ToggleLinkHints { .. }
         | TuiAction::ToggleThinking { .. }

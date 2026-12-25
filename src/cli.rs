@@ -105,6 +105,8 @@ pub(crate) enum Commands {
     Beads(BeadsArgs),
     /// Run the Agent Client Protocol (ACP) JSON-RPC 2.0 IDE server over stdio (requires `frontend-acp`).
     Acp(AcpArgs),
+    /// Run the headless JSON-line RPC stdio server (requires `frontend-rpc`; also `--mode rpc`).
+    Rpc(RpcArgs),
     /// Manage local/TUF signed module stores, context-bound host grants & installed profiles.
     Store {
         #[command(subcommand)]
@@ -234,7 +236,7 @@ pub(crate) struct TuiArgs {
     /// Trajectory observer override (`observational`, `off`).
     #[arg(long)]
     pub(crate) observer: Option<String>,
-    /// Execution mode override (`normal`, `plan`, `explore`, `goal`, `prewalk`).
+    /// Execution mode override (`normal`, `plan`, `explore`, `goal`, `prewalk`, or `rpc`).
     #[arg(long)]
     pub(crate) mode: Option<String>,
     /// Start in autonomous Goal Mode with this objective.
@@ -405,7 +407,7 @@ pub(crate) struct RunArgs {
     /// Trajectory observer override (`observational`, `off`).
     #[arg(long)]
     pub(crate) observer: Option<String>,
-    /// Execution mode override (`normal`, `plan`, `explore`, `goal`, `prewalk`).
+    /// Execution mode override (`normal`, `plan`, `explore`, `goal`, `prewalk`, or `rpc`).
     #[arg(long)]
     pub(crate) mode: Option<String>,
     /// Start in autonomous Goal Mode with this objective.
@@ -610,6 +612,41 @@ pub(crate) struct AcpArgs {
     pub(crate) oms_agent_dir: Option<PathBuf>,
 }
 
+#[derive(Debug, Args)]
+#[cfg_attr(
+    not(feature = "frontend-rpc"),
+    expect(
+        dead_code,
+        reason = "the options are read only when the RPC server is compiled in"
+    )
+)]
+pub(crate) struct RpcArgs {
+    /// Workspace root directory (defaults to current working directory).
+    #[arg(long)]
+    pub(crate) workspace: Option<PathBuf>,
+    /// Local OMS host data directory (defaults to `~/.local/share/oms-next`).
+    #[arg(long)]
+    pub(crate) data_dir: Option<PathBuf>,
+    /// Provider override.
+    #[arg(long)]
+    pub(crate) provider: Option<String>,
+    /// Model selector override.
+    #[arg(long)]
+    pub(crate) model: Option<String>,
+    /// Tool pack preset (`standard`, `safe`, `full`, `none`, or comma-separated tool names).
+    #[arg(long)]
+    pub(crate) tools: Option<String>,
+    /// Memory backend override (`mnemopi`, `local`, `off`).
+    #[arg(long)]
+    pub(crate) memory: Option<String>,
+    /// Answer yes to every approval request, also for restricted paths.
+    #[arg(long)]
+    pub(crate) auto_approve: bool,
+    /// Optional `~/.oms/agent` legacy catalog directory override.
+    #[arg(long)]
+    pub(crate) oms_agent_dir: Option<PathBuf>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -680,6 +717,7 @@ mod tests {
             "memory forget -y",
             "beads --workspace . ready",
             "acp --workspace . --tools none --auto-approve",
+            "rpc --workspace . --tools none --auto-approve",
             "store profile --context user",
             "store discover --store-root store --pubkey pub.hex --trust-root tr",
             "store uninstall oms/demo --context user",

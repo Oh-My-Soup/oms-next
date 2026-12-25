@@ -7,8 +7,10 @@
 #![forbid(unsafe_code)]
 
 mod actions;
+mod actions_extra;
 mod clipboard;
 mod commands;
+mod commands_extra;
 mod export;
 #[cfg(feature = "tool-board")]
 mod forum;
@@ -48,8 +50,8 @@ use std::{
 use oms_contracts::{BranchId, RunId, SessionHeader, SessionId};
 use oms_frontend_tui::{
     ComposerShapeId, InteractiveRuntimeUpdate, InteractiveTuiSession, OmsTheme, SettingsSnapshot,
-    ThinkingEffort, TrustedTuiApprovalChannel, UiChromeConfig, UntrustedFrontendUiHandle,
-    WorkerRequest,
+    StatusBarPreset, SymbolPreset, ThinkingEffort, TrustedTuiApprovalChannel, UiChromeConfig,
+    UntrustedFrontendUiHandle, ViewportMode, WorkerRequest,
 };
 use oms_platform_user::home_dir;
 use oms_runtime::AutoApproveTrustedChannel;
@@ -390,6 +392,26 @@ pub async fn run_interactive_tui(
         composer_shape: ComposerShapeId::parse(&state.cfg.composer_shape)
             .unwrap_or(ComposerShapeId::Band),
         theme_name: state.cfg.theme.clone(),
+        symbol_preset: state
+            .cfg
+            .symbol_preset
+            .as_deref()
+            .and_then(SymbolPreset::parse)
+            .unwrap_or_default(),
+        status_bar_preset: state
+            .cfg
+            .status_preset
+            .as_deref()
+            .and_then(StatusBarPreset::parse)
+            .unwrap_or_default(),
+        viewport_mode: state
+            .cfg
+            .viewport_mode
+            .as_deref()
+            .and_then(ViewportMode::parse)
+            .unwrap_or_default(),
+        vim_mode: state.cfg.vim_mode,
+        collapse_read_groups: state.cfg.read_group_collapse,
         ..UiChromeConfig::default()
     };
     // The interface shows what this sends in its first frame.
