@@ -1388,18 +1388,19 @@ mod tests {
     fn windows_drive_relative_and_rooted_paths_preserve_parent_components_for_containment() {
         use std::path::Component;
 
-        let dir = temp_dir("windows-drive-rooted-containment");
-        let workspace = dir.join("workspace");
-        let outside = dir.join("outside");
-        fs::create_dir_all(&workspace).unwrap();
-        fs::create_dir_all(&outside).unwrap();
+        // Anchor against `Cargo.toml` in the current working directory so both `\...` and
+        // `X:...` resolve against the active drive without mutating process-global `current_dir`
+        // (even when `temp_dir()` lives on a different drive, e.g. `C:` vs `D:` on CI runners).
+        let cwd = std::env::current_dir().unwrap();
+        let regular_file = cwd.join("Cargo.toml");
+        assert!(
+            regular_file.is_file(),
+            "expected Cargo.toml regular file in {}",
+            cwd.display()
+        );
+        let outside_ws = temp_dir("windows-drive-rooted-containment");
+        fs::create_dir_all(&outside_ws).unwrap();
 
-        let regular_file = outside.join("file");
-        fs::write(&regular_file, "").unwrap();
-
-        // Extract the drive prefix (e.g. `C:`) and rooted path (`\...\outside\file`) from
-        // `regular_file` so we can exercise both `C:foo` and `\foo` branches in
-        // `initial_components`.
         let mut comps = regular_file.components();
         let Some(Component::Prefix(prefix)) = comps.next() else {
             panic!(
@@ -1411,47 +1412,45 @@ mod tests {
         let rooted_file = comps.as_path().to_path_buf();
         assert!(rooted_file.has_root() && !rooted_file.is_absolute());
 
-        // 1. Rooted path without drive (`\...\outside\file\..\outside-data` vs valid `\...\outside\data`).
-        let rooted_invalid = rooted_file.join("..").join("outside-data");
+        // 1. Rooted path without drive (`\...\Cargo.toml\..\data` vs valid `\...\data`).
+        let rooted_invalid = rooted_file.join("..").join("oms-next-rooted-data");
         assert!(
             resolve_path(&rooted_invalid, None).is_none(),
             "rooted path traversing a regular file then .. must fail closed: {}",
             rooted_invalid.display()
         );
-        assert!(resolve_workspace_policy(&workspace, &rooted_invalid, true).is_err());
+        assert!(resolve_workspace_policy(&outside_ws, &rooted_invalid, true).is_err());
 
-        let rooted_valid = rooted_file.parent().unwrap().join("outside-data");
+        let rooted_valid = rooted_file
+            .parent()
+            .unwrap()
+            .join("oms-next-rooted-nonexistent-data");
         assert!(
             resolve_path(&rooted_valid, None).is_some(),
-            "valid rooted path outside workspace should resolve: {}",
+            "valid rooted path should resolve: {}",
             rooted_valid.display()
         );
-        assert!(resolve_workspace_policy(&workspace, &rooted_valid, true).is_ok());
+        assert!(resolve_workspace_policy(&cwd, &rooted_valid, true).is_err());
+        assert!(resolve_workspace_policy(&outside_ws, &rooted_valid, true).is_ok());
 
-        // 2. Drive-relative path (`C:outside\file\..\outside-data` vs valid `C:outside\data`).
-        let prev_cwd = std::env::current_dir().unwrap();
-        std::env::set_current_dir(&dir).unwrap();
-        let drive_rel_invalid = PathBuf::from(format!("{drive}outside\\file\\..\\outside-data"));
-        let drive_rel_valid = PathBuf::from(format!("{drive}outside\\outside-data"));
-        let invalid_resolved = resolve_path(&drive_rel_invalid, None);
-        let invalid_policy = resolve_workspace_policy(&workspace, &drive_rel_invalid, true);
-        let valid_resolved = resolve_path(&drive_rel_valid, None);
-        let valid_policy = resolve_workspace_policy(&workspace, &drive_rel_valid, true);
-        std::env::set_current_dir(&prev_cwd).unwrap();
-
+        // 2. Drive-relative path (`X:Cargo.toml\..\data` vs valid `X:data`).
+        let drive_rel_invalid = PathBuf::from(format!("{drive}Cargo.toml\\..\\oms-next-rel-data"));
         assert!(
-            invalid_resolved.is_none(),
+            resolve_path(&drive_rel_invalid, None).is_none(),
             "drive-relative path traversing a regular file then .. must fail closed: {}",
             drive_rel_invalid.display()
         );
-        assert!(invalid_policy.is_err());
+        assert!(resolve_workspace_policy(&outside_ws, &drive_rel_invalid, true).is_err());
+
+        let drive_rel_valid = PathBuf::from(format!("{drive}oms-next-drive-rel-nonexistent-data"));
         assert!(
-            valid_resolved.is_some(),
-            "valid drive-relative path outside workspace should resolve: {}",
+            resolve_path(&drive_rel_valid, None).is_some(),
+            "valid drive-relative path should resolve: {}",
             drive_rel_valid.display()
         );
-        assert!(valid_policy.is_ok());
+        assert!(resolve_workspace_policy(&cwd, &drive_rel_valid, true).is_err());
+        assert!(resolve_workspace_policy(&outside_ws, &drive_rel_valid, true).is_ok());
 
-        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&outside_ws).unwrap();
     }
 }
