@@ -17,6 +17,20 @@ mod authority;
 mod board_identity;
 #[cfg(feature = "tool-board")]
 mod signed_board;
+#[cfg(any(
+    feature = "mesh",
+    feature = "tool-board",
+    feature = "tool-browser",
+    feature = "tool-dap",
+    feature = "tool-desktop",
+    feature = "tool-edit",
+    feature = "tool-files",
+    feature = "tool-lsp",
+    feature = "tool-re-disasm",
+    feature = "tool-shell",
+    feature = "tool-ssh"
+))]
+mod workspace_handle;
 
 #[cfg(feature = "tool-board")]
 use std::path::{Path, PathBuf};
