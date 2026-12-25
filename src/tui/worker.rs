@@ -8,6 +8,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::{
     REQUEST_QUEUE, TuiWorkerState,
+    actions::{ActionOutcome, describe_session_bound_action, handle_tui_action},
     commands::{handle_runtime_command, split_command},
     live_stack::teardown_live_stack,
     own_turns::NextTurn,
@@ -55,6 +56,9 @@ pub(super) async fn run_worker(
         let is_ending = match work {
             Work::Request(WorkerRequest::Prompt(prompt)) => {
                 state.own_turns.user_is_here();
+                if !prompt.trim().is_empty() {
+                    state.last_user_prompt = Some(prompt.clone());
+                }
                 run_turn(
                     &mut state,
                     prompt,
@@ -75,6 +79,31 @@ pub(super) async fn run_worker(
                     take_back_requests(&state.ui, &mut waiting, &mut requests).await;
                 }
                 is_ending
+            }
+            Work::Request(WorkerRequest::Action(action)) => {
+                match Box::pin(handle_tui_action(&mut state, action, &mut shutdown_rx)).await {
+                    ActionOutcome::Continue => {
+                        if std::mem::take(&mut state.missed_session) {
+                            take_back_requests(&state.ui, &mut waiting, &mut requests).await;
+                        }
+                        false
+                    }
+                    ActionOutcome::RunPrompt(prompt) => {
+                        state.own_turns.user_is_here();
+                        if !prompt.trim().is_empty() {
+                            state.last_user_prompt = Some(prompt.clone());
+                        }
+                        run_turn(
+                            &mut state,
+                            prompt,
+                            &mut requests,
+                            &mut waiting,
+                            &mut shutdown_rx,
+                        )
+                        .await
+                    }
+                    ActionOutcome::Ending => true,
+                }
             }
             Work::Request(WorkerRequest::ChangeSetting { key, change }) => {
                 let mut changes = SettingChanges::new(key, change);
@@ -120,6 +149,7 @@ pub(super) async fn run_worker(
         }
     }
     save_setting_changes(&mut state, unsaved).await;
+    state.host_ui.dismiss_all();
     teardown_live_stack(state.active.take()).await
 }
 
@@ -160,6 +190,13 @@ async fn take_back_requests(
                 }
             }
             change @ WorkerRequest::ChangeSetting { .. } => kept.push_back(change),
+            WorkerRequest::Action(action) => {
+                if let Some(description) = describe_session_bound_action(&action) {
+                    dropped.push(description);
+                } else {
+                    kept.push_back(WorkerRequest::Action(action));
+                }
+            }
         }
     }
     kept.append(waiting);

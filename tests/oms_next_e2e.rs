@@ -53,12 +53,12 @@ fn oms_next_bin() -> PathBuf {
 }
 
 #[test]
-fn module_catalog_covers_all_26_opt_in_repos_and_resolves_aliases() {
+fn module_catalog_covers_all_opt_in_repos_and_resolves_aliases() {
     let entries = all_module_entries();
     assert_eq!(
         entries.len(),
-        26,
-        "expected 9 providers + 12 tools + 5 other modules"
+        30,
+        "expected 10 providers + 13 tools + 7 other modules"
     );
 
     assert_eq!(
@@ -94,8 +94,23 @@ fn module_catalog_covers_all_26_opt_in_repos_and_resolves_aliases() {
         resolve_module_features("acp").unwrap(),
         vec!["frontend-acp"]
     );
-    assert_eq!(resolve_module_features("all-providers").unwrap().len(), 9);
-    assert_eq!(resolve_module_features("all-tools").unwrap().len(), 12);
+    assert_eq!(
+        resolve_module_features("copilot").unwrap(),
+        vec!["provider-copilot"]
+    );
+    assert_eq!(
+        resolve_module_features("github-copilot").unwrap(),
+        vec!["provider-copilot"]
+    );
+    assert_eq!(resolve_module_features("web").unwrap(), vec!["tool-web"]);
+    assert_eq!(resolve_module_features("fetch").unwrap(), vec!["tool-web"]);
+    assert_eq!(resolve_module_features("auth").unwrap(), vec!["auth"]);
+    assert_eq!(
+        resolve_module_features("context").unwrap(),
+        vec!["context-discovery"]
+    );
+    assert_eq!(resolve_module_features("all-providers").unwrap().len(), 10);
+    assert_eq!(resolve_module_features("all-tools").unwrap().len(), 13);
     assert!(resolve_module_features("nonexistent-widget").is_err());
 
     let normalized = normalize_feature_list(&[
@@ -341,8 +356,8 @@ fn cli_doctor_init_module_toggle_providers_tools_and_memory_json_roundtrip() {
             .unwrap()
             >= 5
     );
-    assert_eq!(doc_json["providers"].as_array().unwrap().len(), 9);
-    assert_eq!(doc_json["tools"].as_array().unwrap().len(), 12);
+    assert_eq!(doc_json["providers"].as_array().unwrap().len(), 10);
+    assert_eq!(doc_json["tools"].as_array().unwrap().len(), 13);
     assert_eq!(
         doc_json["modules"]["compiled_features"]
             .as_array()
@@ -688,6 +703,11 @@ mod terminal_ui {
             ui.send(backspace.as_bytes());
             ui.wait_for(&format!("{backspace:?} deletes a character"), |output| {
                 cursor_column(output) == Some(start + 2)
+            });
+            // First Ctrl+C clears a non-empty composer draft; second Ctrl+C exits.
+            ui.send(b"\x03");
+            ui.wait_for("first Ctrl+C clears the remaining draft", |output| {
+                cursor_column(output) == Some(start)
             });
             ui.send(b"\x03");
             assert!(ui.finish().0.success());

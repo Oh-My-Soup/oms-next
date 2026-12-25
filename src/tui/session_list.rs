@@ -43,7 +43,7 @@ pub(super) async fn list_sessions(state: &TuiWorkerState) -> OmsResult<(Vec<Sess
     summaries.truncate(MAX_LISTED);
 
     let here = workspace_scope(&state.opts).ok();
-    let entries = summaries
+    let mut entries: Vec<SessionEntry> = summaries
         .into_iter()
         .map(|summary| {
             let clean = |text: Option<String>| text.map(|text| state.redact(&text));
@@ -68,6 +68,9 @@ pub(super) async fn list_sessions(state: &TuiWorkerState) -> OmsResult<(Vec<Sess
             }
         })
         .collect();
+    if !state.pinned_sessions.is_empty() {
+        entries.sort_by_key(|entry| !state.pinned_sessions.contains(&entry.session_id));
+    }
     Ok((entries, has_more))
 }
 

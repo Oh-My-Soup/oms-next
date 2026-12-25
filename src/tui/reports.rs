@@ -16,7 +16,7 @@ use crate::{
         inspect_board_summary, query_memory_status_and_recall,
     },
     modules::{ModuleSlot, all_module_entries, compiled_module_features},
-    providers::{ProviderKind, discover_provider_statuses},
+    providers::{ProviderKind, discover_provider_statuses_in},
     runtime_stack::ActiveRuntimeStack,
 };
 
@@ -139,10 +139,13 @@ pub(super) fn observer_summary(stack: &ActiveRuntimeStack) -> String {
 }
 
 pub(super) async fn handle_doctor_command(state: &TuiWorkerState) {
-    let ready_providers = discover_provider_statuses(state.opts.oms_agent_dir.as_deref())
-        .iter()
-        .filter(|status| status.compiled && status.configured)
-        .count();
+    let ready_providers = discover_provider_statuses_in(
+        state.opts.oms_agent_dir.as_deref(),
+        Some(&state.opts.data_dir),
+    )
+    .iter()
+    .filter(|status| status.compiled && status.configured)
+    .count();
     let mut lines = vec![
         format!("oms-next {}", env!("CARGO_PKG_VERSION")),
         format!("  Kernels    {}", verus_line()),

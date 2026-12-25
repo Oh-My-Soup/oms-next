@@ -26,6 +26,10 @@ pub(in crate::tui) enum SettingValue {
     /// The interface uses this and the next one before it sends them.
     Theme(String),
     ComposerShape(ComposerShapeId),
+    /// Persisted resolved default provider (`oms-catalog` or built-in `ProviderKind::as_str`).
+    DefaultProvider(String),
+    /// Persisted resolved default model (`provider/model` for catalog or `model_id` for built-in).
+    DefaultModel(String),
 }
 
 impl SettingValue {
@@ -84,6 +88,8 @@ impl SettingValue {
             Self::Observer(observer) => cfg.observer = *observer,
             Self::Theme(name) => cfg.theme.clone_from(name),
             Self::ComposerShape(shape) => shape.as_str().clone_into(&mut cfg.composer_shape),
+            Self::DefaultProvider(provider) => cfg.default_provider = Some(provider.clone()),
+            Self::DefaultModel(model) => cfg.default_model = Some(model.clone()),
         }
     }
 
@@ -96,6 +102,8 @@ impl SettingValue {
             Self::ToolPack(_) => opts.tools_override = None,
             Self::Memory(_) => opts.memory_override = None,
             Self::Observer(_) => opts.observer_override = None,
+            Self::DefaultProvider(_) => opts.provider_override = None,
+            Self::DefaultModel(_) => opts.model_override = None,
             Self::ShellSandbox(_)
             | Self::BrowserPublicSubresources(_)
             | Self::Theme(_)
@@ -115,7 +123,9 @@ impl SettingValue {
             | Self::ExecutionMode(_)
             | Self::ToolPack(_)
             | Self::Memory(_)
-            | Self::Observer(_) => {}
+            | Self::Observer(_)
+            | Self::DefaultProvider(_)
+            | Self::DefaultModel(_) => {}
         }
     }
 
@@ -130,7 +140,9 @@ impl SettingValue {
             | Self::Memory(_)
             | Self::Observer(_)
             | Self::Theme(_)
-            | Self::ComposerShape(_) => None,
+            | Self::ComposerShape(_)
+            | Self::DefaultProvider(_)
+            | Self::DefaultModel(_) => None,
         }
     }
 
@@ -150,7 +162,10 @@ impl SettingValue {
             Self::ToolPack(pack) => (SettingKey::ToolPack, pack.to_config_text()),
             Self::Memory(backend) => (SettingKey::Memory, backend.as_str().to_owned()),
             Self::Observer(observer) => (SettingKey::Observer, observer.as_str().to_owned()),
-            Self::Theme(_) | Self::ComposerShape(_) => return None,
+            Self::Theme(_)
+            | Self::ComposerShape(_)
+            | Self::DefaultProvider(_)
+            | Self::DefaultModel(_) => return None,
         };
         let meaning = key
             .choices()

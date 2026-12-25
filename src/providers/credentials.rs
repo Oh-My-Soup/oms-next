@@ -10,6 +10,7 @@ use oms_sdk::{Clock, SystemClock};
 #[cfg(any(
     feature = "provider-openai",
     feature = "provider-anthropic",
+    feature = "provider-copilot",
     feature = "provider-google",
     feature = "provider-ollama",
     feature = "provider-azure",
@@ -26,6 +27,7 @@ use url::Url;
 
 #[cfg(any(
     feature = "provider-openai",
+    feature = "provider-copilot",
     feature = "provider-ollama",
     feature = "provider-openrouter",
     feature = "provider-xai",
@@ -68,6 +70,7 @@ pub(super) fn build_redactor_for_secrets(
 #[cfg(any(
     feature = "provider-openai",
     feature = "provider-anthropic",
+    feature = "provider-copilot",
     feature = "provider-google",
     feature = "provider-ollama",
     feature = "provider-azure",
@@ -151,7 +154,8 @@ pub(super) fn build_http_broker(
 ) -> OmsResult<Arc<ScopedHttpCredentialBroker>> {
     let broker = ScopedHttpCredentialBroker::new(epochs)
         .map_err(|error| format!("failed to construct HTTP credential broker: {error}"))?
-        .with_redactor(redactor.clone());
+        .with_redactor(redactor.clone())
+        .map_err(|error| format!("failed to attach streaming secret redactor: {error}"))?;
 
     if let Some(HttpSecret {
         handle,
@@ -276,6 +280,7 @@ pub(super) fn require_first_env(
 
 #[cfg(any(
     feature = "provider-openai",
+    feature = "provider-copilot",
     feature = "provider-ollama",
     feature = "provider-openrouter",
     feature = "provider-xai",

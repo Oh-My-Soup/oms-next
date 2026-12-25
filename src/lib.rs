@@ -9,8 +9,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod auth;
 pub mod beads_command;
 pub mod config;
+#[cfg(feature = "context-discovery")]
+pub mod context_discovery;
 pub mod doctor;
 pub mod init_wizard;
 mod inspection;

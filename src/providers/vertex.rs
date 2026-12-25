@@ -21,7 +21,7 @@ use super::{
     },
     discovery::non_empty_env,
     endpoints::normalize_vertex_base_url,
-    replay::session_replay_store,
+    replay::{session_image_resolver, session_replay_store},
 };
 use crate::config::OmsResult;
 
@@ -111,6 +111,7 @@ pub(super) fn build_vertex_provider(
         }),
     )? as _;
 
+    let image_resolver = session_image_resolver(&store, session_id);
     let provider = VertexGeminiProvider::new(cfg, broker)
         .map_err(|error| format!("failed to construct VertexGeminiProvider: {error}"))?
         .with_epoch_provider(Arc::new(epochs))
@@ -119,7 +120,8 @@ pub(super) fn build_vertex_provider(
             store,
             session_id,
             Some(redactor.clone()),
-        )));
+        )))
+        .with_image_resolver(image_resolver);
 
     Ok(BuiltProvider {
         spec: spec.clone(),

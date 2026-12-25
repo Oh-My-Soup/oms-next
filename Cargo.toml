@@ -40,6 +40,8 @@ preset-local = [
 full = [
     "all-providers",
     "all-tools",
+    "auth",
+    "context-discovery",
     "frontend-acp",
     "frontend-tui",
     "memory-mnemopi",
@@ -53,6 +55,7 @@ all-providers = [
     "provider-anthropic",
     "provider-azure",
     "provider-bedrock",
+    "provider-copilot",
     "provider-google",
     "provider-ollama",
     "provider-openai",
@@ -69,6 +72,7 @@ provider-azure = ["dep:oms-provider-azure"]
 provider-vertex = ["dep:oms-provider-vertex"]
 provider-openrouter = ["dep:oms-provider-openrouter"]
 provider-xai = ["dep:oms-provider-xai"]
+provider-copilot = ["auth", "dep:oms-provider-copilot"]
 
 # Opt-in Static Tools (any tool but the MCP bridge and the mesh can also be loaded from a signed store without compiling it in)
 all-tools = [
@@ -84,6 +88,7 @@ all-tools = [
     "tool-re-disasm",
     "tool-shell",
     "tool-ssh",
+    "tool-web",
 ]
 tool-files = ["dep:oms-tool-files"]
 tool-edit = ["dep:oms-tool-edit"]
@@ -96,23 +101,27 @@ tool-re-disasm = ["dep:oms-tool-re-disasm"]
 tool-ssh = ["dep:oms-tool-ssh"]
 tool-browser = ["dep:oms-tool-browser"]
 tool-desktop = ["dep:oms-tool-desktop"]
+tool-web = ["dep:oms-tool-web"]
 
 # Opt-in swarm: subagents and their channels in this process, and a zero-trust mesh with other machines
 mesh = ["dep:oms-mesh"]
 
-# Opt-in Memory, Observer, Middleware & Frontends
+# Opt-in Auth, Context Discovery, Memory, Observer, Middleware & Frontends
+auth = ["dep:oms-auth"]
+context-discovery = ["dep:oms-context-discovery"]
 memory-mnemopi = ["dep:oms-memory-mnemopi"]
 observer-observational = ["dep:oms-observer-observational"]
 middleware-core = ["dep:oms-middleware-core"]
-frontend-tui = ["dep:oms-frontend-tui", "dep:oms-platform-fs-safe"]
+frontend-tui = ["dep:oms-frontend-tui"]
 frontend-acp = ["dep:oms-frontend-acp"]
 
 [dependencies]
 # Minimal verified core engine, contracts, confinement, SQLite WAL, local memory, store & runtime
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
+oms-provider-support = { path = "../oms-contracts/crates/oms-provider-support" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
 oms-confinement = { path = "../oms-platform/crates/oms-confinement" }
-oms-platform-fs-safe = { path = "../oms-platform/crates/oms-platform-fs-safe", optional = true }
+oms-platform-fs-safe = { path = "../oms-platform/crates/oms-platform-fs-safe" }
 oms-platform-user = { path = "../oms-platform/crates/oms-platform-user" }
 oms-kernel = { path = "../oms-engine/crates/oms-kernel" }
 oms-storage-sqlite = { path = "../oms-engine/crates/oms-storage-sqlite" }
@@ -133,8 +142,9 @@ oms-provider-azure = { path = "../oms-provider-azure", optional = true }
 oms-provider-vertex = { path = "../oms-provider-vertex", optional = true }
 oms-provider-openrouter = { path = "../oms-provider-openrouter", optional = true }
 oms-provider-xai = { path = "../oms-provider-xai", optional = true }
+oms-provider-copilot = { path = "../oms-provider-copilot", optional = true }
 
-# Optional Tools (11 independent tool repos)
+# Optional Tools (12 independent tool repos)
 oms-tool-files = { path = "../oms-tool-files", optional = true }
 oms-tool-edit = { path = "../oms-tool-edit", optional = true }
 oms-tool-shell = { path = "../oms-tool-shell", optional = true }
@@ -146,11 +156,14 @@ oms-tool-re-disasm = { path = "../oms-tool-re-disasm", optional = true }
 oms-tool-ssh = { path = "../oms-tool-ssh", optional = true }
 oms-tool-browser = { path = "../oms-tool-browser", optional = true }
 oms-tool-desktop = { path = "../oms-tool-desktop", optional = true }
+oms-tool-web = { path = "../oms-tool-web", optional = true }
 
 # Optional swarm of subagents
 oms-mesh = { path = "../oms-mesh/crates/oms-mesh", optional = true }
 
-# Optional Memory, Observer, Middleware & Frontends
+# Optional Auth, Context Discovery, Memory, Observer, Middleware & Frontends
+oms-auth = { path = "../oms-auth", optional = true }
+oms-context-discovery = { path = "../oms-context-discovery", optional = true }
 oms-memory-mnemopi = { path = "../oms-memory-mnemopi", optional = true }
 oms-observer-observational = { path = "../oms-observer-observational", optional = true }
 oms-middleware-core = { path = "../oms-middleware-core", optional = true }
@@ -170,6 +183,7 @@ tokio = { version = "1", features = [
     "process",
     "rt",
     "rt-multi-thread",
+    "signal",
     "sync",
     "time",
 ] }

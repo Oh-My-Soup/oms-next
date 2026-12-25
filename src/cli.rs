@@ -64,14 +64,19 @@ pub(crate) enum Commands {
     Doctor(DoctorArgs),
     /// Execute a single durable turn against the selected provider & tools.
     Run(RunArgs),
-    /// List all 9 opt-in LLM providers and their compile/credential status.
+    /// List all 10 opt-in LLM providers and their compile/credential status.
     Providers,
+    /// Inspect encrypted `oms-auth` (`agent.db`) credentials and multi-account status.
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommands,
+    },
     /// Amazon Bedrock control-plane utilities (live model & inference profile discovery; requires `provider-bedrock`).
     Bedrock {
         #[command(subcommand)]
         command: BedrockCommands,
     },
-    /// List all 12 opt-in tool packs (compiled vs dynamically store-installable).
+    /// List all 13 opt-in tool packs (compiled vs dynamically store-installable).
     Tools,
     /// Inspect active memory backend status or run a recall query.
     Memory {
@@ -138,7 +143,7 @@ pub(crate) struct TuiArgs {
     /// Numeric non-zero session ID (resumes if it already exists).
     #[arg(long)]
     pub(crate) session_id: Option<NonZeroU64>,
-    /// Provider override (`openai`, `anthropic`, `google`, `bedrock`, `ollama`, `azure`, `vertex`, `openrouter`, `xai`).
+    /// Provider override (`openai`, `anthropic`, `google`, `bedrock`, `ollama`, `azure`, `vertex`, `openrouter`, `xai`, `copilot`).
     #[arg(long)]
     pub(crate) provider: Option<String>,
     /// Model selector override (`provider/model[:effort]` or bare model ID).
@@ -224,7 +229,7 @@ pub(crate) struct InitArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ModuleCommands {
-    /// List all 26 opt-in modules with compile-time and profile status.
+    /// List all 30 opt-in modules with compile-time and profile status.
     List,
     /// Enable one or more opt-in modules in your profile.
     Enable {
@@ -320,6 +325,58 @@ pub(crate) struct RunArgs {
     /// Optional `~/.oms/agent` legacy catalog directory override.
     #[arg(long)]
     pub(crate) oms_agent_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum AuthCommands {
+    /// Show encrypted credential store (`agent.db`) status without revealing any secrets.
+    Status {
+        /// Local OMS host data directory (defaults to configured `data_dir` or `~/.local/share/oms-next`).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// List non-secret metadata for active credentials stored in `agent.db` (requires `auth`).
+    List {
+        /// Local OMS host data directory (defaults to configured `data_dir` or `~/.local/share/oms-next`).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Optional provider filter (e.g. `anthropic`, `github-copilot`, `openai-codex`).
+        #[arg(long)]
+        provider: Option<String>,
+    },
+    /// Authenticate with a provider using OAuth 2.0 (PKCE or Device Code) and save encrypted tokens in `agent.db` (requires `auth`).
+    Login {
+        /// Provider identifier (`anthropic`, `openai-codex`/`codex`, `github-copilot`/`copilot`, `openrouter`, `xai`).
+        provider: String,
+        /// Local OMS host data directory (defaults to configured `data_dir` or `~/.local/share/oms-next`).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Optional loopback callback port override for PKCE login flows (`0` selects an ephemeral port).
+        #[arg(long)]
+        callback_port: Option<u16>,
+    },
+    /// Store an encrypted API key in `agent.db` read from `--api-key-env` or standard input (requires `auth`).
+    Add {
+        /// Provider identifier (e.g. `openai`, `anthropic`, `google`, `openrouter`, `xai`).
+        provider: String,
+        /// Local OMS host data directory (defaults to configured `data_dir` or `~/.local/share/oms-next`).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Environment variable holding the API key (reads one line from stdin when omitted).
+        #[arg(long)]
+        api_key_env: Option<String>,
+        /// Optional non-secret label for the stored credential.
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Permanently remove a stored credential from `agent.db` by its numeric ID (requires `auth`).
+    Remove {
+        /// Numeric credential ID reported by `oms-next auth list`.
+        id: u64,
+        /// Local OMS host data directory (defaults to configured `data_dir` or `~/.local/share/oms-next`).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -748,6 +805,11 @@ mod tests {
             "run hello --yolo --model gpt-5 --session-id 4 --module oms/x",
             "run -c hello",
             "providers",
+            "auth status",
+            "auth list --provider openai-codex",
+            "auth login openai-codex --callback-port 0",
+            "auth add anthropic --api-key-env ANTHROPIC_API_KEY --label work",
+            "auth remove 1",
             "bedrock models --region us-east-1",
             "tools",
             "memory recall word --limit 3 --workspace .",

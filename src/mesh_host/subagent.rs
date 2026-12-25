@@ -50,7 +50,7 @@ pub(super) async fn run(
         opened = open_session(swarm, &member, agent, record, inbox, &task) => opened,
     };
     match opened {
-        Ok(stack) => work(swarm, &member, inbox, stack).await,
+        Ok(stack) => Box::pin(work(swarm, &member, inbox, stack)).await,
         Err(problem) => {
             let outcome = TurnOutcome::Failed(format!("the subagent did not start: {problem}"));
             member.finish_turn(outcome).await;
@@ -448,6 +448,7 @@ mod tests {
                 approval_mode_override: None,
                 explicit_store_modules: Vec::new(),
                 oms_agent_dir: None,
+                context_home_dir: None,
                 mesh: MeshOptions::default(),
             },
             authority: main_authority,

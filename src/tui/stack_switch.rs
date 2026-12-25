@@ -168,6 +168,8 @@ pub(super) async fn start_stack(
 /// Show the session that is open now in place of the one before, and count its usage from here on.
 pub(super) async fn show_opened_session(state: &mut TuiWorkerState) {
     state.usage = SessionUsage::default();
+    state.last_user_prompt = None;
+    state.tree_labels.clear();
     show_history(state).await;
 }
 

@@ -1,15 +1,30 @@
 //! Registers the tools of a session: the packs that are compiled in, and modules from a store.
 
+#[cfg(test)]
+mod tests;
+
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
-use oms_contracts::{AuthorizationDomain, ExecutionContextScope, PolicyEpoch};
+#[cfg(feature = "tool-files")]
+use oms_contracts::ContentDigest;
+use oms_contracts::{AuthorizationDomain, ExecutionContextScope, PolicyEpoch, SessionId};
+use oms_kernel::CapabilitySet;
 use oms_runtime::{RuntimeError, ToolHost, ToolRegistry, WasmComponentConfig};
+#[cfg(feature = "tool-files")]
+use oms_sdk::SdkError;
 use oms_sdk::Tool;
-use oms_security_runtime::ConfinedFsCapBroker;
+use oms_security_runtime::{ConfinedFsCapBroker, LiveEpochFence, StreamingLiteralRedactor};
+use oms_storage_sqlite::SqliteSessionStore;
+#[cfg(feature = "tool-files")]
+use oms_storage_sqlite::session_blob_scope;
 use oms_store::StoreManager;
 
 #[cfg(feature = "tool-board")]
 use super::board_database;
+#[cfg(feature = "tool-mcp-bridge")]
+use super::mcp;
+#[cfg(feature = "tool-web")]
+use super::web;
 #[cfg(any(
     feature = "mesh",
     feature = "tool-board",
@@ -19,9 +34,11 @@ use super::board_database;
     feature = "tool-edit",
     feature = "tool-files",
     feature = "tool-lsp",
+    feature = "tool-mcp-bridge",
     feature = "tool-re-disasm",
     feature = "tool-shell",
-    feature = "tool-ssh"
+    feature = "tool-ssh",
+    feature = "tool-web"
 ))]
 use super::workspace_handle::bind_workspace_handle;
 use super::{all_tool_infos, normalize_tool_pack_name};
@@ -34,9 +51,11 @@ use super::{all_tool_infos, normalize_tool_pack_name};
     feature = "tool-edit",
     feature = "tool-files",
     feature = "tool-lsp",
+    feature = "tool-mcp-bridge",
     feature = "tool-re-disasm",
     feature = "tool-shell",
-    feature = "tool-ssh"
+    feature = "tool-ssh",
+    feature = "tool-web"
 ))]
 use crate::runtime_stack::workspace_handle;
 #[cfg(any(
@@ -67,12 +86,115 @@ pub(crate) struct AssembledTools {
 }
 
 /// Whether a session with this selection gets the tools of `pack`, if they are compiled in.
-#[cfg(any(feature = "mesh", feature = "tool-board"))]
+#[cfg(any(
+    feature = "context-discovery",
+    feature = "mesh",
+    feature = "tool-board"
+))]
 pub(crate) fn has_tool_pack(preset: &ToolPackPreset, pack: &str) -> bool {
     requested_tool_packs(preset, &mut Vec::new()).contains(&pack)
 }
 
-fn requested_tool_packs(
+/// Compute expected static tool IDs for `preset` without side effects so workspace context
+/// discovery can render `# Tool Inventory` before provider construction.
+#[cfg(feature = "context-discovery")]
+#[cfg_attr(
+    not(any(
+        feature = "tool-files",
+        feature = "tool-edit",
+        feature = "tool-shell",
+        feature = "tool-lsp",
+        feature = "tool-dap",
+        feature = "tool-re-disasm",
+        feature = "tool-board",
+        feature = "tool-ssh",
+        feature = "tool-browser",
+        feature = "tool-desktop",
+        feature = "tool-web",
+        feature = "mesh"
+    )),
+    expect(unused_mut, reason = "no static tool packs are compiled in this build")
+)]
+pub(crate) fn planned_tool_ids(
+    preset: &ToolPackPreset,
+    expose_workspace_root: bool,
+    #[cfg(feature = "mesh")] swarm_tools: &[Arc<dyn Tool>],
+) -> Vec<String> {
+    let mut ids = BTreeSet::new();
+    let mut ignored = Vec::new();
+    let catalog = all_tool_infos();
+    for pack in requested_tool_packs(preset, &mut ignored) {
+        if catalog
+            .iter()
+            .any(|info| info.short_name == pack && !info.compiled)
+        {
+            continue;
+        }
+        if !expose_workspace_root && home_directory_notice(pack).is_some() {
+            continue;
+        }
+        match pack {
+            #[cfg(feature = "tool-files")]
+            "files" => {
+                ids.insert("read_file".to_owned());
+                ids.insert("list_dir".to_owned());
+            }
+            #[cfg(feature = "tool-edit")]
+            "edit" => {
+                ids.insert("edit".to_owned());
+            }
+            #[cfg(feature = "tool-board")]
+            "board" => {
+                ids.insert("beads".to_owned());
+                ids.insert("board".to_owned());
+            }
+            #[cfg(feature = "tool-shell")]
+            "shell" => {
+                ids.insert("shell".to_owned());
+            }
+            #[cfg(feature = "tool-lsp")]
+            "lsp" => {
+                ids.insert("lsp".to_owned());
+            }
+            #[cfg(feature = "tool-dap")]
+            "dap" => {
+                ids.insert("debug".to_owned());
+            }
+            #[cfg(feature = "tool-re-disasm")]
+            "re-disasm" => {
+                ids.insert("disasm".to_owned());
+            }
+            #[cfg(feature = "tool-ssh")]
+            "ssh" => {
+                ids.insert("ssh".to_owned());
+            }
+            #[cfg(feature = "tool-browser")]
+            "browser" => {
+                ids.insert("browser".to_owned());
+            }
+            #[cfg(feature = "tool-desktop")]
+            "desktop" => {
+                ids.insert("desktop_observe".to_owned());
+                ids.insert("desktop".to_owned());
+            }
+            #[cfg(feature = "tool-web")]
+            "web" => {
+                ids.insert("fetch".to_owned());
+                ids.insert("web_search".to_owned());
+            }
+            #[cfg(feature = "mesh")]
+            "mesh" => {
+                for tool in swarm_tools {
+                    ids.insert(tool.descriptor().tool_id);
+                }
+            }
+            _ => {}
+        }
+    }
+    ids.into_iter().collect()
+}
+
+pub(crate) fn requested_tool_packs(
     preset: &ToolPackPreset,
     skipped_notices: &mut Vec<String>,
 ) -> Vec<&'static str> {
@@ -91,6 +213,7 @@ fn requested_tool_packs(
             "ssh",
             "browser",
             "desktop",
+            "web",
             "mcp",
             "mesh",
         ],
@@ -157,9 +280,11 @@ type Adapt<'a> = &'a (dyn Fn(Arc<dyn Tool>) -> Arc<dyn Tool> + Sync);
     feature = "tool-edit",
     feature = "tool-files",
     feature = "tool-lsp",
+    feature = "tool-mcp-bridge",
     feature = "tool-re-disasm",
     feature = "tool-shell",
-    feature = "tool-ssh"
+    feature = "tool-ssh",
+    feature = "tool-web"
 ))]
 fn register(
     registry: &mut ToolRegistry,
@@ -187,6 +312,9 @@ fn register(
 #[cfg_attr(
     not(all(
         feature = "tool-board",
+        feature = "tool-files",
+        feature = "tool-mcp-bridge",
+        feature = "tool-web",
         any(
             feature = "tool-browser",
             feature = "tool-dap",
@@ -197,7 +325,7 @@ fn register(
     )),
     expect(
         unused_variables,
-        reason = "only `board` needs the data directory, and only tools with settings need the config"
+        reason = "only specific tool packs use session_store, session_id, parent_caps, data_dir, epochs, redactor, config, or automatic_approval"
     )
 )]
 pub(crate) async fn assemble_tools(
@@ -205,11 +333,19 @@ pub(crate) async fn assemble_tools(
     workspace: &Path,
     expose_workspace_root: bool,
     data_dir: &Path,
+    session_store: &SqliteSessionStore,
+    session_id: SessionId,
     store_mgr: &StoreManager,
     context_scope: &ExecutionContextScope,
     policy_epoch: PolicyEpoch,
     auth_domain: &AuthorizationDomain,
+    parent_caps: CapabilitySet,
     fs_broker: Arc<ConfinedFsCapBroker>,
+    epochs: &LiveEpochFence,
+    redactor: &StreamingLiteralRedactor,
+    #[cfg(all(feature = "context-discovery", feature = "tool-files"))] context_uri_resolver: Option<
+        Arc<dyn oms_tool_files::InternalUriResolver>,
+    >,
     explicit_store_modules: &[String],
     allow_store_modules: bool,
     #[cfg(feature = "mesh")] swarm_tools: &[Arc<dyn Tool>],
@@ -222,7 +358,11 @@ pub(crate) async fn assemble_tools(
     registry.set_build_identity(BUILD_IDENTITY);
     let mut host = ToolHost::new();
     #[cfg_attr(
-        not(any(feature = "tool-dap", feature = "tool-lsp")),
+        not(any(
+            feature = "tool-dap",
+            feature = "tool-lsp",
+            feature = "tool-mcp-bridge"
+        )),
         expect(unused_mut, reason = "only these tools keep processes running")
     )]
     let mut processes = ToolProcesses::default();
@@ -252,23 +392,41 @@ pub(crate) async fn assemble_tools(
         match pack {
             #[cfg(feature = "tool-files")]
             "files" => {
+                let img_store = session_store.clone();
+                let img_scope = session_blob_scope(session_id);
+                let image_recorder: oms_tool_files::ImageBlobRecorder = Arc::new(
+                    move |expected_ref, _media_type, bytes| {
+                        let digest = ContentDigest::sha256_of(bytes);
+                        let stored_ref = img_store.store_blob_scoped(&img_scope, &digest, bytes)?;
+                        if &stored_ref != expected_ref {
+                            return Err(SdkError::InvalidArgument(format!(
+                                "stored image blob ref `{stored_ref}` did not match expected `{expected_ref}`"
+                            )));
+                        }
+                        Ok(())
+                    },
+                );
+                let read_tool = oms_tool_files::ObservableReadFileTool::new()
+                    .with_image_blob_recorder(image_recorder);
                 #[cfg(feature = "tool-edit")]
-                let read_tool: Arc<dyn Tool> = if edit_requested {
+                let read_tool = if edit_requested {
                     // An edit must name lines that the model has read.
                     let reads = edit_store.clone();
-                    Arc::new(
-                        oms_tool_files::ObservableReadFileTool::new()
-                            .with_default_hashline(true)
-                            .with_observer(Arc::new(move |path, lf_text, displayed| {
-                                reads.record_read(path, lf_text, displayed);
-                            })),
-                    )
+                    read_tool
+                        .with_default_hashline(true)
+                        .with_observer(Arc::new(move |path, lf_text, displayed| {
+                            reads.record_read(path, lf_text, displayed);
+                        }))
                 } else {
-                    Arc::new(oms_tool_files::ReadFileTool)
+                    read_tool
                 };
-                #[cfg(not(feature = "tool-edit"))]
-                let read_tool: Arc<dyn Tool> = Arc::new(oms_tool_files::ReadFileTool);
-                register(&mut registry, adapt, "read_file", read_tool)?;
+                #[cfg(feature = "context-discovery")]
+                let read_tool = if let Some(resolver) = &context_uri_resolver {
+                    read_tool.with_uri_resolver(Arc::clone(resolver))
+                } else {
+                    read_tool
+                };
+                register(&mut registry, adapt, "read_file", Arc::new(read_tool))?;
                 let list_tool = Arc::new(oms_tool_files::ListDirTool);
                 register(&mut registry, adapt, "list_dir", list_tool)?;
             }
@@ -377,15 +535,45 @@ pub(crate) async fn assemble_tools(
                 let observe_tool =
                     oms_tool_desktop::DesktopObserveTool::new(Arc::clone(&supervisor));
                 let desktop_tool = oms_tool_desktop::DesktopTool::from_supervisor(supervisor);
-                register(&mut registry, adapt, "desktop_observe", Arc::new(observe_tool))?;
+                register(
+                    &mut registry,
+                    adapt,
+                    "desktop_observe",
+                    Arc::new(observe_tool),
+                )?;
                 register(&mut registry, adapt, "desktop", Arc::new(desktop_tool))?;
             }
+            #[cfg(feature = "tool-web")]
+            "web" => {
+                let web_tools = web::build_web_tools(epochs.clone(), redactor)?;
+                skipped_notices.extend(web_tools.notices);
+                register(&mut registry, adapt, "fetch", web_tools.fetch)?;
+                if let Some(search_tool) = web_tools.search {
+                    register(&mut registry, adapt, "web_search", search_tool)?;
+                }
+            }
             #[cfg(feature = "tool-mcp-bridge")]
-            "mcp" => skipped_notices.push(format!(
-                "MCP bridge `{}` (protocol {}) is compiled and ready; attach external MCP servers per session via confined store/MCP manifests.",
-                oms_tool_mcp_bridge::MODULE_ID,
-                oms_tool_mcp_bridge::MCP_PROTOCOL_VERSION,
-            )),
+            "mcp" => {
+                let connected = mcp::connect_discovered_mcp_servers(
+                    workspace,
+                    expose_workspace_root,
+                    session_id,
+                    auth_domain,
+                    parent_caps,
+                    epochs,
+                    redactor,
+                    cfg,
+                )
+                .await;
+                skipped_notices.extend(connected.notices);
+                for principal in connected.principals {
+                    processes.watch_mcp_principal(principal);
+                }
+                for tool in connected.tools {
+                    let tool_id = tool.descriptor().tool_id;
+                    register(&mut registry, adapt, &tool_id, tool)?;
+                }
+            }
             #[cfg(feature = "mesh")]
             "mesh" => {
                 for tool in swarm_tools {
@@ -517,319 +705,5 @@ impl SessionStoreModules<'_> {
                 ));
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-
-    #[cfg(feature = "mesh")]
-    use async_trait::async_trait;
-    #[cfg(feature = "mesh")]
-    use oms_contracts::{ToolDescriptor, ToolInvocation, ToolOutput};
-    #[cfg(feature = "mesh")]
-    use oms_sdk::{SdkError, ToolExecutionContext};
-    use oms_security_runtime::LiveEpochFence;
-    use oms_store::HostGrantStore;
-
-    use super::*;
-
-    #[cfg(feature = "mesh")]
-    struct Named(&'static str);
-
-    #[cfg(feature = "mesh")]
-    #[async_trait]
-    impl Tool for Named {
-        fn descriptor(&self) -> ToolDescriptor {
-            ToolDescriptor {
-                tool_id: self.0.to_owned(),
-                description: String::new(),
-                input_schema_json: serde_json::json!({"type": "object"}),
-                scheduling_class: oms_contracts::SchedulingClass::Read,
-                conflict_footprint: None,
-                approval_severity: oms_contracts::ApprovalSeverity::Low,
-                speculation_class: oms_contracts::SpeculationClass::None,
-                mount_mode: oms_contracts::MountMode::TopLevel,
-                required_capabilities: Vec::new(),
-            }
-        }
-
-        async fn execute(
-            &self,
-            _: ToolInvocation,
-            _: ToolExecutionContext,
-        ) -> Result<ToolOutput, SdkError> {
-            Ok(ToolOutput::text(""))
-        }
-    }
-
-    /// A module that has a tool with the same name is then refused, as for every other pack.
-    #[cfg(feature = "mesh")]
-    #[tokio::test]
-    async fn the_swarm_tools_are_there_before_the_store_modules() {
-        let dir = std::env::temp_dir().join(format!("oms-next-order-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let store = StoreManager::new(
-            dir.clone(),
-            HostGrantStore::open_for_data_dir(&dir).unwrap(),
-        );
-        let swarm_tools: [Arc<dyn Tool>; 2] = [Arc::new(Named("swarm")), Arc::new(Named("mesh"))];
-        let registered = std::sync::Mutex::new(Vec::new());
-        let note = |tool: Arc<dyn Tool>| {
-            registered.lock().unwrap().push(tool.descriptor().tool_id);
-            tool
-        };
-        for (modules, is_complete) in [(vec![], true), (vec!["test/missing".to_owned()], false)] {
-            registered.lock().unwrap().clear();
-            let assembled = assemble_tools(
-                &ToolPackPreset::parse("mesh"),
-                &dir,
-                false,
-                &dir,
-                &store,
-                &ExecutionContextScope::UserGlobal,
-                PolicyEpoch::initial(),
-                &AuthorizationDomain::new("test").unwrap(),
-                Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
-                &modules,
-                true,
-                &swarm_tools,
-                &OmsNextConfig::default(),
-                false,
-                &note,
-            )
-            .await;
-            // The missing module stops everything, so what is registered now came before it.
-            assert_eq!(assembled.is_ok(), is_complete);
-            assert_eq!(*registered.lock().unwrap(), ["swarm", "mesh"]);
-            if let Ok(assembled) = assembled {
-                assert_eq!(assembled.active_tool_ids, ["mesh", "swarm"]);
-            }
-        }
-        drop(store);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn store_modules_are_not_left_out_without_a_notice() {
-        let dir = std::env::temp_dir().join(format!("oms-next-profile-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let store = StoreManager::new(
-            dir.clone(),
-            HostGrantStore::open_for_data_dir(&dir).unwrap(),
-        );
-        let scope = ExecutionContextScope::UserGlobal;
-        let notices = async || {
-            assemble_tools(
-                &ToolPackPreset::None,
-                &dir,
-                false,
-                &dir,
-                &store,
-                &scope,
-                PolicyEpoch::initial(),
-                &AuthorizationDomain::new("test").unwrap(),
-                Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
-                &[],
-                true,
-                #[cfg(feature = "mesh")]
-                &[],
-                &OmsNextConfig::default(),
-                false,
-                &std::convert::identity,
-            )
-            .await
-            .unwrap()
-            .skipped_notices
-        };
-        assert_eq!(notices().await, [] as [String; 0]);
-
-        let pointer = store.active_pointer_path("oms/tool-files", &scope);
-        fs::create_dir_all(pointer.parent().unwrap()).unwrap();
-        fs::write(pointer, "not json").unwrap();
-        let notices = notices().await;
-        assert_eq!(notices.len(), 1, "{notices:?}");
-        assert!(notices[0].contains("cannot be read"), "{notices:?}");
-        drop(store);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn disabled_store_loading_skips_explicit_and_active_store_modules() {
-        let dir =
-            std::env::temp_dir().join(format!("oms-next-store-disabled-{}", std::process::id()));
-        fs::remove_dir_all(&dir).ok();
-        fs::create_dir_all(&dir).unwrap();
-        let store = StoreManager::new(
-            dir.clone(),
-            HostGrantStore::open_for_data_dir(&dir).unwrap(),
-        );
-        let scope = ExecutionContextScope::UserGlobal;
-        let pointer = store.active_pointer_path("oms/tool-files", &scope);
-        fs::create_dir_all(pointer.parent().unwrap()).unwrap();
-        fs::write(pointer, "not json").unwrap();
-
-        let explicit = vec!["test/missing".to_owned()];
-        // Positive control: when store loading is enabled, explicit missing module fails.
-        assert!(
-            assemble_tools(
-                &ToolPackPreset::None,
-                &dir,
-                false,
-                &dir,
-                &store,
-                &scope,
-                PolicyEpoch::initial(),
-                &AuthorizationDomain::new("test").unwrap(),
-                Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
-                &explicit,
-                true,
-                #[cfg(feature = "mesh")]
-                &[],
-                &OmsNextConfig::default(),
-                false,
-                &std::convert::identity,
-            )
-            .await
-            .is_err()
-        );
-
-        // When store loading is disabled (e.g. remote guest subagents), neither explicit nor
-        // profile active modules are touched.
-        let assembled = assemble_tools(
-            &ToolPackPreset::None,
-            &dir,
-            false,
-            &dir,
-            &store,
-            &scope,
-            PolicyEpoch::initial(),
-            &AuthorizationDomain::new("test").unwrap(),
-            Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
-            &explicit,
-            false,
-            #[cfg(feature = "mesh")]
-            &[],
-            &OmsNextConfig::default(),
-            false,
-            &std::convert::identity,
-        )
-        .await
-        .unwrap();
-        assert_eq!(assembled.active_tool_ids, [] as [String; 0]);
-        assert_eq!(assembled.skipped_notices, [] as [String; 0]);
-
-        drop(assembled);
-        drop(store);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[cfg(feature = "tool-files")]
-    #[tokio::test]
-    async fn static_file_tools_bind_workspace_root_capabilities_to_host_workspace_handle() {
-        use oms_contracts::CapabilitySpec;
-
-        let dir = std::env::temp_dir().join(format!("oms-next-ws-handle-{}", std::process::id()));
-        fs::remove_dir_all(&dir).ok();
-        fs::create_dir_all(&dir).unwrap();
-        let store = StoreManager::new(
-            dir.clone(),
-            HostGrantStore::open_for_data_dir(&dir).unwrap(),
-        );
-        let registered = std::sync::Mutex::new(Vec::<Arc<dyn Tool>>::new());
-        let capture = |tool: Arc<dyn Tool>| {
-            registered.lock().unwrap().push(Arc::clone(&tool));
-            tool
-        };
-        let assembled = assemble_tools(
-            &ToolPackPreset::parse("files"),
-            &dir,
-            true,
-            &dir,
-            &store,
-            &ExecutionContextScope::UserGlobal,
-            PolicyEpoch::initial(),
-            &AuthorizationDomain::new("test").unwrap(),
-            Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial())),
-            &[],
-            false,
-            #[cfg(feature = "mesh")]
-            &[],
-            &OmsNextConfig::default(),
-            false,
-            &capture,
-        )
-        .await
-        .unwrap();
-
-        let expected = workspace_handle().unwrap();
-        let tools = registered.into_inner().unwrap();
-        assert_eq!(assembled.active_tool_ids, ["list_dir", "read_file"]);
-        for tool in tools {
-            let descriptor = tool.descriptor();
-            let tool_id = descriptor.tool_id;
-            let caps = descriptor.required_capabilities;
-            assert!(
-                caps.iter().any(|cap| matches!(
-                    cap,
-                    CapabilitySpec::FsRead { root_handle, .. } if root_handle == &expected
-                )),
-                "{tool_id} must declare host workspace handle `{}`: {caps:?}",
-                expected.as_str()
-            );
-            // Conflict footprints must pass through unchanged (matching store modules loaded by
-            // `limit_tools` in `oms-runtime`) so built-in tools and store modules conflict on the
-            // same resource name.
-            let footprint = descriptor
-                .conflict_footprint
-                .as_ref()
-                .expect("built-in file tools must declare a conflict footprint");
-            assert!(
-                footprint
-                    .read_resources
-                    .iter()
-                    .any(|resource| resource.as_str() == "workspace-root"),
-                "{tool_id} descriptor conflict footprint must preserve `workspace-root`: {footprint:?}",
-            );
-            assert!(
-                footprint
-                    .read_resources
-                    .iter()
-                    .chain(footprint.write_resources.iter())
-                    .all(|resource| resource != &expected),
-                "{tool_id} descriptor conflict footprint must not be rewritten to `{}`: {footprint:?}",
-                expected.as_str()
-            );
-            let args = serde_json::json!({
-                "root_handle": expected.as_str(),
-                "path": "notes.txt"
-            });
-            let inv_caps = tool.invocation_capabilities(&args).unwrap();
-            assert!(
-                inv_caps.iter().all(|cap| match cap {
-                    CapabilitySpec::FsRead { root_handle, .. }
-                    | CapabilitySpec::FsWrite { root_handle, .. } => root_handle == &expected,
-                    _ => true,
-                }),
-                "{tool_id} invocation capabilities must use `{}`: {inv_caps:?}",
-                expected.as_str()
-            );
-            if let Some(footprint) = tool.invocation_footprint(&args) {
-                assert!(
-                    footprint
-                        .read_resources
-                        .iter()
-                        .chain(footprint.write_resources.iter())
-                        .all(|resource| resource != &expected),
-                    "{tool_id} invocation footprint must not be rewritten to `{}`: {footprint:?}",
-                    expected.as_str()
-                );
-            }
-        }
-
-        drop(assembled);
-        drop(store);
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

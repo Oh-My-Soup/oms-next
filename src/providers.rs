@@ -15,6 +15,7 @@ mod choice;
 #[cfg(any(
     feature = "provider-openai",
     feature = "provider-anthropic",
+    feature = "provider-copilot",
     feature = "provider-google",
     feature = "provider-bedrock",
     feature = "provider-ollama",
@@ -31,6 +32,7 @@ mod model_target;
 #[cfg(any(
     feature = "provider-openai",
     feature = "provider-anthropic",
+    feature = "provider-copilot",
     feature = "provider-google",
     feature = "provider-bedrock",
     feature = "provider-ollama",
@@ -51,6 +53,8 @@ mod anthropic;
 mod azure;
 #[cfg(feature = "provider-bedrock")]
 mod bedrock;
+#[cfg(feature = "provider-copilot")]
+mod copilot;
 #[cfg(feature = "provider-google")]
 mod google;
 #[cfg(feature = "provider-ollama")]
@@ -64,7 +68,7 @@ mod vertex;
 #[cfg(feature = "provider-xai")]
 mod xai;
 
-use std::{fmt, sync::Arc};
+use std::{fmt, path::Path, sync::Arc};
 
 use oms_contracts::{CapabilitySpec, SessionId};
 use oms_sdk::Provider;
@@ -75,11 +79,13 @@ use oms_storage_sqlite::SqliteSessionStore;
 pub(crate) use self::discovery::{aws_credential_process_allowed, non_empty_env};
 #[cfg(feature = "observer-observational")]
 pub(crate) use self::endpoints::hide_url_secrets;
+#[cfg(all(test, feature = "tool-files", feature = "provider-openai"))]
+pub(crate) use self::replay::session_image_resolver;
 pub(crate) use self::resolution::{ResolvedProviderSpec, ResolvedTarget, resolve_target};
 #[cfg(any(feature = "frontend-tui", feature = "mesh"))]
 pub(crate) use self::switch::choose_model;
 pub use self::{
-    discovery::{ProviderStatus, discover_provider_statuses},
+    discovery::{ProviderStatus, discover_provider_statuses, discover_provider_statuses_in},
     kind::ProviderKind,
     model_target::parse_model_target,
     target::Routing,
@@ -94,6 +100,7 @@ use crate::config::OmsResult;
     feature = "provider-anthropic",
     feature = "provider-azure",
     feature = "provider-bedrock",
+    feature = "provider-copilot",
     feature = "provider-google",
     feature = "provider-ollama",
     feature = "provider-openai",
@@ -131,22 +138,41 @@ impl fmt::Debug for BuiltProvider {
 /// broker with `RedirectPolicy::DenyAll` and streaming secret redaction.
 #[cfg_attr(
     not(any(
+        feature = "provider-copilot",
         feature = "provider-ollama",
         feature = "provider-openai",
         feature = "provider-openrouter",
         feature = "provider-xai"
     )),
     expect(
-        clippy::needless_pass_by_value,
         unused_variables,
-        reason = "only these providers keep the thinking hook"
+        reason = "only these providers keep the thinking hook or use data_dir/workspace"
     )
 )]
-pub(crate) fn build_provider(
+#[cfg_attr(
+    not(any(
+        feature = "provider-anthropic",
+        feature = "provider-google",
+        feature = "provider-openai",
+        feature = "provider-openrouter",
+        feature = "provider-xai"
+    )),
+    expect(
+        clippy::unused_async,
+        reason = "only awaits brokered credential lookup when an auth-capable provider is compiled in"
+    )
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "provider assembly binds resolved target, fencing, stores, paths, and hooks once"
+)]
+pub(crate) async fn build_provider(
     resolved: ResolvedTarget,
     epochs: LiveEpochFence,
     store: SqliteSessionStore,
     session_id: SessionId,
+    data_dir: &Path,
+    exposed_workspace: Option<&Path>,
     system_instructions: Option<String>,
     thinking_hook: Option<ThinkingDeltaHook>,
 ) -> OmsResult<BuiltProvider> {
@@ -156,28 +182,48 @@ pub(crate) fn build_provider(
         catalog_model,
     } = resolved;
     let spec = &target.spec;
+    let _ = (data_dir, exposed_workspace);
     match spec.kind {
         #[cfg(feature = "provider-openai")]
-        ProviderKind::OpenAi => openai::build_openai_provider(
-            spec,
-            epochs,
-            store,
-            session_id,
-            system_instructions,
-            thinking_hook,
-            catalog_model.map(|model| *model),
-        ),
+        ProviderKind::OpenAi => {
+            openai::build_openai_provider(
+                spec,
+                epochs,
+                store,
+                session_id,
+                data_dir,
+                exposed_workspace,
+                system_instructions,
+                thinking_hook,
+                catalog_model.map(|model| *model),
+            )
+            .await
+        }
         #[cfg(feature = "provider-anthropic")]
-        ProviderKind::Anthropic => anthropic::build_anthropic_provider(
-            spec,
-            epochs,
-            store,
-            session_id,
-            system_instructions,
-        ),
+        ProviderKind::Anthropic => {
+            anthropic::build_anthropic_provider(
+                spec,
+                epochs,
+                store,
+                session_id,
+                data_dir,
+                exposed_workspace,
+                system_instructions,
+            )
+            .await
+        }
         #[cfg(feature = "provider-google")]
         ProviderKind::Google => {
-            google::build_google_provider(spec, epochs, store, session_id, system_instructions)
+            google::build_google_provider(
+                spec,
+                epochs,
+                store,
+                session_id,
+                data_dir,
+                exposed_workspace,
+                system_instructions,
+            )
+            .await
         }
         #[cfg(feature = "provider-bedrock")]
         ProviderKind::Bedrock => {
@@ -201,20 +247,41 @@ pub(crate) fn build_provider(
             vertex::build_vertex_provider(spec, epochs, store, session_id, system_instructions)
         }
         #[cfg(feature = "provider-openrouter")]
-        ProviderKind::OpenRouter => openrouter::build_openrouter_provider(
-            spec,
-            epochs,
-            store,
-            session_id,
-            system_instructions,
-            thinking_hook,
-        ),
+        ProviderKind::OpenRouter => {
+            openrouter::build_openrouter_provider(
+                spec,
+                epochs,
+                store,
+                session_id,
+                data_dir,
+                exposed_workspace,
+                system_instructions,
+                thinking_hook,
+            )
+            .await
+        }
         #[cfg(feature = "provider-xai")]
-        ProviderKind::Xai => xai::build_xai_provider(
+        ProviderKind::Xai => {
+            xai::build_xai_provider(
+                spec,
+                epochs,
+                store,
+                session_id,
+                data_dir,
+                exposed_workspace,
+                system_instructions,
+                thinking_hook,
+            )
+            .await
+        }
+        #[cfg(feature = "provider-copilot")]
+        ProviderKind::Copilot => copilot::build_copilot_provider(
             spec,
             epochs,
             store,
             session_id,
+            data_dir,
+            exposed_workspace,
             system_instructions,
             thinking_hook,
         ),
@@ -222,6 +289,7 @@ pub(crate) fn build_provider(
             feature = "provider-anthropic",
             feature = "provider-azure",
             feature = "provider-bedrock",
+            feature = "provider-copilot",
             feature = "provider-google",
             feature = "provider-ollama",
             feature = "provider-openai",

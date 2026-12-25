@@ -5,7 +5,12 @@ mod ollama;
 #[path = "../../tests/support/ollama_server.rs"]
 pub(super) mod ollama_server;
 
-use std::{fs, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::PathBuf,
+    sync::Arc,
+};
 
 use oms_frontend_tui::{
     InteractiveRuntimeUpdate, NoticeLevel, SettingChange, SettingKey, SettingsSnapshot,
@@ -17,7 +22,7 @@ use tokio::sync::{mpsc, watch};
 pub(super) use self::ollama::ANSWER;
 use self::ollama::serve_answers;
 use super::{
-    LaunchFlags, TuiWorkerState,
+    HostUiBroker, HostUiPort, LaunchFlags, TuiWorkerState,
     commands::handle_runtime_command,
     live_stack::teardown_live_stack,
     own_turns::OwnTurns,
@@ -91,10 +96,13 @@ impl TestWorker {
             approval_mode_override: None,
             explicit_store_modules: Vec::new(),
             oms_agent_dir: Some(dir.clone()),
+            context_home_dir: Some(dir.join("home")),
             mesh: MeshOptions::default(),
         };
         let (update_tx, updates) = mpsc::channel(1024);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let ui = Ui::new(update_tx);
+        let host_ui = HostUiPort::new(Arc::new(HostUiBroker::new()), ui.sender().clone());
         let state = TuiWorkerState {
             cfg,
             config_path: Some(config_path),
@@ -105,7 +113,9 @@ impl TestWorker {
             },
             opts,
             approval_impl: Arc::new(AutoApproveTrustedChannel),
-            ui: Ui::new(update_tx),
+            ui,
+            host_ui,
+            next_host_ui_id: 1,
             turn_cancel_rx: watch::channel(None).1,
             active: None,
             mesh: MeshKeeper::default(),
@@ -120,6 +130,9 @@ impl TestWorker {
             setting_problem: None,
             unsaved: Vec::new(),
             sent_settings: None,
+            last_user_prompt: None,
+            tree_labels: BTreeMap::new(),
+            pinned_sessions: BTreeSet::new(),
         };
         Self {
             dir,
