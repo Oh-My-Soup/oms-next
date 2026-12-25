@@ -42,6 +42,10 @@ use crate::config::OmsResult;
 #[cfg(not(feature = "auth"))]
 use crate::modules::format_enable_hint;
 
+/// Canonical `oms-auth` providers that read API keys from `agent.db` in `oms-next`.
+#[cfg(feature = "auth")]
+const API_KEY_AUTH_PROVIDERS: &[&str] = &["openai", "anthropic", "google", "openrouter", "xai"];
+
 /// Map friendly CLI aliases (`codex`, `copilot`, `gemini`, `claude`) to canonical `oms-auth`
 /// [`ProviderId`]s.
 #[cfg(feature = "auth")]
@@ -154,10 +158,17 @@ pub async fn run_auth_login_cmd(
     #[cfg(feature = "auth")]
     {
         let provider_id = normalize_auth_provider_id(provider)?;
+        if provider_id == ProviderId::google() {
+            return Err(
+                "OAuth login for `google` is not yet available (no registered Google OAuth client ID); set `GEMINI_API_KEY` or run `oms-next auth add google`"
+                    .to_owned(),
+            );
+        }
         let Some(descriptor) = builtin_oauth_descriptor(&provider_id) else {
             let descriptors = builtin_oauth_descriptors();
             let supported: Vec<&str> = descriptors
                 .iter()
+                .filter(|entry| entry.provider != ProviderId::google())
                 .map(|entry| entry.provider.as_str())
                 .collect();
             return Err(format!(
@@ -350,6 +361,12 @@ pub(super) fn add_api_key_credential(
         );
     }
     let provider_id = normalize_auth_provider_id(provider)?;
+    if !API_KEY_AUTH_PROVIDERS.contains(&provider_id.as_str()) {
+        return Err(format!(
+            "provider `{provider_id}` does not read API keys from `agent.db` (supported providers for `oms-next auth add`: {})",
+            API_KEY_AUTH_PROVIDERS.join(", ")
+        ));
+    }
     let secret_str =
         SecretString::new(raw_key).map_err(|error| format!("invalid API key secret: {error}"))?;
     let mut api_key = ApiKeySecret::new(secret_str);

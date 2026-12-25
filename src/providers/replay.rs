@@ -71,7 +71,7 @@ impl oms_provider_bedrock::ImageBlobResolver for SessionImageBlobAdapter {
     feature = "provider-vertex",
     feature = "provider-xai",
 ))]
-pub(super) fn session_image_resolver(
+pub(crate) fn session_image_resolver(
     store: &SqliteSessionStore,
     session_id: SessionId,
 ) -> Arc<dyn ImagePayloadResolver> {

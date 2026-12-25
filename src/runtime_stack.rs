@@ -38,8 +38,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use oms_contracts::{AuthorizationDomain, BranchId, EngineEvent, SessionId};
 use oms_platform_user::private::create_dir_all;
 use oms_runtime::{
-    AutoApproveTrustedChannel, ContributionBlobLoader, RuntimeError, SessionCoordinator,
-    SessionCoordinatorConfig, ToolHost, TurnSummary,
+    AutoApproveTrustedChannel, CompactionPolicyConfig, ContributionBlobLoader, RuntimeError,
+    SessionCoordinator, SessionCoordinatorConfig, ToolHost, TurnSummary,
 };
 use oms_sdk::{CancelSignal, Tool, TrustedApprovalChannel};
 use oms_security_runtime::{
@@ -528,6 +528,7 @@ async fn try_build_runtime_stack(
             cfg!(feature = "tool-files") && tools::has_tool_pack(&preset, "files");
         match crate::context_discovery::build_workspace_system_prompt(
             &opts.workspace,
+            opts.context_home_dir.as_deref(),
             opts.agent_dir(cfg),
             resolved.target.model_id(),
             &planned_tools,
@@ -714,6 +715,12 @@ async fn try_build_runtime_stack(
         None => None,
     };
 
+    let mut compaction_policy = CompactionPolicyConfig::default();
+    if built_provider.spec.context_window_tokens > 0 {
+        compaction_policy.auto_enabled = true;
+        compaction_policy.context_window_tokens = Some(built_provider.spec.context_window_tokens);
+    }
+
     let mut builder =
         SessionCoordinator::builder(coord_cfg, session_store.clone(), built_provider.provider)
             .with_provider_capabilities(built_provider.capabilities)
@@ -722,7 +729,9 @@ async fn try_build_runtime_stack(
             .with_tools(assembled.registry)
             .with_host_caps(fs_broker)
             .with_redactor(built_provider.redactor.clone())
-            .with_approval_channel(effective_approval);
+            .with_approval_channel(effective_approval)
+            .with_compaction_policy(compaction_policy)
+            .map_err(|error| format!("invalid compaction policy: {error}"))?;
 
     if let Some(tx) = event_tx {
         builder = builder.with_event_sender(tx);

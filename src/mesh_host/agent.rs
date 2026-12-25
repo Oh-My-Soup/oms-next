@@ -253,6 +253,7 @@ mod tests {
                 approval_mode_override: None,
                 explicit_store_modules: Vec::new(),
                 oms_agent_dir: None,
+                context_home_dir: None,
                 mesh: MeshOptions::default(),
             },
             authority,

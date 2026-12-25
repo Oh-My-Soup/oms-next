@@ -6,13 +6,13 @@
 //! - Never scans `$HOME` or escapes VCS repository root ceilings (`CS-48`, `CS-49`).
 //! - Remote guest subagents NEVER receive user skills, rules, or `APPEND_SYSTEM.md` from the host
 //!   agent directory (`R13`).
-//! - Direct and transitive `@import` directives inside `AGENTS.md` / `CLAUDE.md` that resolve
-//!   inside `restricted_paths` are skipped unread with a warning (`R13`).
+//! - Direct and transitive `@import` directives inside `AGENTS.md`, `CLAUDE.md`,
+//!   `.oms/SYSTEM.md`, and `.oms/APPEND_SYSTEM.md` that resolve inside `restricted_paths`
+//!   (compared with `may_be_same_name`, `CS-48`) are skipped unread with a warning (`R13`).
 //! - All discovered slash commands are purely declarative Markdown (zero executable code, `R16`).
 
 #![forbid(unsafe_code)]
 
-mod imports;
 #[cfg(feature = "tool-files")]
 mod uri_resolver;
 
@@ -74,10 +74,11 @@ pub struct DiscoveredWorkspacePrompt {
 ///   `true` (meaning `read_file` has registered `skill://` and `rule://` resolvers).
 #[expect(
     clippy::too_many_arguments,
-    reason = "context discovery binds workspace, agent dir, model, tools, base instructions, role, restricted paths, and URI resolver availability once"
+    reason = "context discovery binds workspace, home/agent dirs, model, tools, base instructions, role, restricted paths, and URI resolver availability once"
 )]
 pub fn build_workspace_system_prompt(
     workspace: &Path,
+    home_dir: Option<&Path>,
     agent_dir: Option<&Path>,
     model_id: &str,
     active_tool_ids: &[String],
@@ -129,6 +130,7 @@ pub fn build_workspace_system_prompt(
         )
     })?;
     let options = DiscoveryContextOptions {
+        home_dir: home_dir.map(PathBuf::from),
         agent_dir: agent_dir.map(PathBuf::from),
         ..DiscoveryContextOptions::default()
     };
@@ -138,19 +140,14 @@ pub fn build_workspace_system_prompt(
     let mut warnings = Vec::new();
 
     let context_cfg = ContextDiscoveryConfig {
-        expand_at_imports: false,
+        expand_at_imports: true,
         exclude_agents_md: is_subagent,
+        restricted_paths: restricted_paths.to_vec(),
         ..ContextDiscoveryConfig::default()
     };
     let project_ctx = discover_project_context(&ctx, &context_cfg)
         .map_err(|error| format!("project context discovery failed: {error}"))?;
     warnings.extend(project_ctx.warnings);
-    let expanded_context = imports::expand_context_files_with_restricted_paths(
-        project_ctx.files,
-        &project_ctx.workspace_root,
-        restricted_paths,
-    )?;
-    warnings.extend(expanded_context.warnings);
 
     let skill_result = discover_skills(&ctx, &SkillDiscoveryConfig::default());
     warnings.extend(skill_result.warnings);
@@ -199,8 +196,9 @@ pub fn build_workspace_system_prompt(
     let mut builder = SystemPromptBuilder::new(ctx)
         .with_model(model_id)
         .with_tools(active_tool_ids.to_vec())
-        .with_context_files(expanded_context.files)
+        .with_context_files(project_ctx.files)
         .with_generic_rules(generic_rules)
+        .with_restricted_paths(restricted_paths.to_vec())
         .with_exclude_agents_md(is_subagent);
 
     if include_uri_resources {
@@ -241,23 +239,26 @@ mod tests {
 
     use super::*;
 
-    fn temp_repo(label: &str) -> PathBuf {
+    fn temp_repo(label: &str) -> (PathBuf, PathBuf, PathBuf) {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
+        let root = std::env::temp_dir().join(format!(
             "oms-next-ctx-{label}-{}-{nanos}",
             std::process::id()
         ));
-        fs::create_dir_all(dir.join(".git")).unwrap();
-        dir
+        let repo = root.join("repo");
+        let fake_home = root.join("home");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&fake_home).unwrap();
+        (root, repo, fake_home)
     }
 
     #[test]
     fn workspace_system_prompt_discovers_agents_md_and_preserves_handle_instructions() {
-        let repo = temp_repo("agents");
-        let agent_dir = repo.join(".isolated-agent");
+        let (root, repo, fake_home) = temp_repo("agents");
+        let agent_dir = root.join("isolated-agent");
         fs::create_dir_all(&agent_dir).unwrap();
         fs::write(
             repo.join("AGENTS.md"),
@@ -267,6 +268,7 @@ mod tests {
 
         let prompt = build_workspace_system_prompt(
             &repo,
+            Some(&fake_home),
             Some(&agent_dir),
             "claude-sonnet-4-6",
             &["read_file".to_owned(), "edit".to_owned()],
@@ -293,13 +295,13 @@ mod tests {
             prompt.combined_instructions
         );
 
-        fs::remove_dir_all(&repo).unwrap();
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn guest_subagent_skips_host_agent_dir_discovery_completely() {
-        let repo = temp_repo("guest");
-        let agent_dir = repo.join(".isolated-agent");
+        let (root, repo, fake_home) = temp_repo("guest");
+        let agent_dir = root.join("isolated-agent");
         fs::create_dir_all(agent_dir.join("skills/private-skill")).unwrap();
         fs::write(
             agent_dir.join("APPEND_SYSTEM.md"),
@@ -314,6 +316,7 @@ mod tests {
 
         let prompt = build_workspace_system_prompt(
             &repo,
+            Some(&fake_home),
             Some(&agent_dir),
             "claude-sonnet-4-6",
             &["read_file".to_owned()],
@@ -330,13 +333,13 @@ mod tests {
         assert!(!prompt.combined_instructions.contains("HOST-ONLY-PRIVATE"));
         assert!(!prompt.combined_instructions.contains("private-skill"));
 
-        fs::remove_dir_all(&repo).unwrap();
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn agents_md_imports_in_restricted_paths_are_skipped_with_warning() {
-        let repo = temp_repo("restricted-imports");
-        let agent_dir = repo.join(".isolated-agent");
+        let (root, repo, fake_home) = temp_repo("restricted-imports");
+        let agent_dir = root.join("isolated-agent");
         fs::create_dir_all(&agent_dir).unwrap();
         fs::create_dir_all(repo.join("secrets")).unwrap();
         fs::create_dir_all(repo.join("docs")).unwrap();
@@ -354,6 +357,7 @@ mod tests {
 
         let prompt = build_workspace_system_prompt(
             &repo,
+            Some(&fake_home),
             Some(&agent_dir),
             "claude-sonnet-4-6",
             &["read_file".to_owned()],
@@ -390,6 +394,125 @@ mod tests {
             "URI references must be omitted when include_uri_resources is false"
         );
 
-        fs::remove_dir_all(&repo).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn system_md_and_append_system_md_block_restricted_imports_with_warning() {
+        let (root, repo, fake_home) = temp_repo("system-md-restricted");
+        let agent_dir = root.join("isolated-agent");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(repo.join(".oms")).unwrap();
+        fs::create_dir_all(repo.join("secrets")).unwrap();
+        fs::write(repo.join("secrets/one.md"), "RESTRICTED_SYSTEM_SECRET_111").unwrap();
+        fs::write(repo.join("secrets/two.md"), "RESTRICTED_APPEND_SECRET_222").unwrap();
+        fs::write(
+            repo.join(".oms/SYSTEM.md"),
+            "Custom system header.\n@../secrets/one.md\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join(".oms/APPEND_SYSTEM.md"),
+            "Custom append footer.\n@../secrets/two.md\n",
+        )
+        .unwrap();
+
+        let prompt = build_workspace_system_prompt(
+            &repo,
+            Some(&fake_home),
+            Some(&agent_dir),
+            "claude-sonnet-4-6",
+            &["read_file".to_owned()],
+            "Base instructions.",
+            PromptRole::Main,
+            &["secrets".to_owned()],
+            false,
+        )
+        .unwrap();
+
+        assert!(
+            !prompt
+                .combined_instructions
+                .contains("RESTRICTED_SYSTEM_SECRET_111"),
+            ".oms/SYSTEM.md restricted @import leaked into prompt: {}",
+            prompt.combined_instructions
+        );
+        assert!(
+            !prompt
+                .combined_instructions
+                .contains("RESTRICTED_APPEND_SECRET_222"),
+            ".oms/APPEND_SYSTEM.md restricted @import leaked into prompt: {}",
+            prompt.combined_instructions
+        );
+        assert!(
+            prompt
+                .combined_instructions
+                .contains("Custom system header.")
+                && prompt
+                    .combined_instructions
+                    .contains("Custom append footer."),
+            "non-restricted text must remain: {}",
+            prompt.combined_instructions
+        );
+        assert!(
+            prompt
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("restricted_paths")),
+            "expected restricted_paths warning for .oms/SYSTEM.md / APPEND_SYSTEM.md: {:?}",
+            prompt.warnings
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn restricted_paths_blocks_case_variant_imports_in_agents_md() {
+        let (root, repo, fake_home) = temp_repo("case-variant-restricted");
+        let agent_dir = root.join("isolated-agent");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::create_dir_all(repo.join("private")).unwrap();
+        fs::write(repo.join("private/four.md"), "CASE_VARIANT_SECRET_444").unwrap();
+        fs::write(
+            repo.join("AGENTS.md"),
+            "# Rules\nSafe note.\n@private/four.md\n",
+        )
+        .unwrap();
+
+        let prompt = build_workspace_system_prompt(
+            &repo,
+            Some(&fake_home),
+            Some(&agent_dir),
+            "claude-sonnet-4-6",
+            &["read_file".to_owned()],
+            "Base instructions.",
+            PromptRole::Main,
+            &["Private".to_owned()],
+            false,
+        )
+        .unwrap();
+
+        assert!(
+            !prompt
+                .combined_instructions
+                .contains("CASE_VARIANT_SECRET_444"),
+            "case-variant restricted @import leaked into prompt: {}",
+            prompt.combined_instructions
+        );
+        assert!(
+            prompt.combined_instructions.contains("Safe note."),
+            "safe content should still be present: {}",
+            prompt.combined_instructions
+        );
+        assert!(
+            prompt
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("restricted_paths")),
+            "expected restricted_paths warning for case-variant @import: {:?}",
+            prompt.warnings
+        );
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

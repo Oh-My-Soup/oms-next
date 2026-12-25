@@ -21,7 +21,11 @@ use std::{
     feature = "provider-openrouter",
     feature = "provider-xai",
 ))]
-use std::{path::Path, sync::PoisonError};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex as StdMutex, PoisonError},
+};
 
 #[cfg(any(
     test,
@@ -41,8 +45,9 @@ use async_trait::async_trait;
     feature = "provider-xai",
 ))]
 use oms_auth::{
-    AccountPoolManager, BrokerRegistrationSpec, BrokeredCredentialHandle, CredentialId,
-    CredentialKind, ProviderId, SelectionOptions, StoredCredentialMeta,
+    AccountPoolManager, AuthError, BrokerRegistrationSpec, BrokeredCredentialHandle, CredentialId,
+    CredentialKind, CredentialSecret, ProviderId, RefreshOutcome, SelectionOptions,
+    StoredCredentialMeta,
 };
 use oms_auth::{
     CredentialStore, DEFAULT_OAUTH_HTTP_TIMEOUT, OAuthHttpTransport, OAuthRefreshCoordinator,
@@ -85,7 +90,7 @@ use oms_security_runtime::{ScopedHttpCredentialBroker, canonical_origin};
     feature = "provider-openrouter",
     feature = "provider-xai",
 ))]
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 #[cfg(any(
     test,
     feature = "provider-anthropic",
@@ -209,9 +214,136 @@ struct ActiveBrokerHandle {
     expires_at_unix_ms: Option<u64>,
 }
 
+/// Lock file placed beside `agent.db` to serialize single-use OAuth refresh-token exchanges
+/// across concurrent sessions, subagents, and separate `oms-next` processes.
+#[cfg(any(
+    test,
+    feature = "provider-anthropic",
+    feature = "provider-google",
+    feature = "provider-openai",
+    feature = "provider-openrouter",
+    feature = "provider-xai",
+))]
+const OAUTH_REFRESH_LOCK_FILENAME: &str = "agent.db.oauth-refresh.lock";
+
+/// Process-wide per-`data_dir` mutexes serializing OAuth refresh exchanges across sessions and
+/// subagents in the same process before acquiring the cross-process OS file lock (`CS-21`).
+#[cfg(any(
+    test,
+    feature = "provider-anthropic",
+    feature = "provider-google",
+    feature = "provider-openai",
+    feature = "provider-openrouter",
+    feature = "provider-xai",
+))]
+static PROCESS_REFRESH_LOCKS: LazyLock<StdMutex<BTreeMap<PathBuf, Arc<AsyncMutex<()>>>>> =
+    LazyLock::new(|| StdMutex::new(BTreeMap::new()));
+
+/// Guard holding both the cross-process OS file lock (`_file`, unlocked first on drop) and the
+/// in-process async mutex (`_process_guard`) for one `data_dir`.
+#[cfg(any(
+    test,
+    feature = "provider-anthropic",
+    feature = "provider-google",
+    feature = "provider-openai",
+    feature = "provider-openrouter",
+    feature = "provider-xai",
+))]
+struct RefreshLockGuard {
+    _file: File,
+    _process_guard: OwnedMutexGuard<()>,
+}
+
+#[cfg(any(
+    test,
+    feature = "provider-anthropic",
+    feature = "provider-google",
+    feature = "provider-openai",
+    feature = "provider-openrouter",
+    feature = "provider-xai",
+))]
+async fn acquire_cross_process_refresh_lock(
+    data_dir: &Path,
+) -> Result<RefreshLockGuard, AuthError> {
+    let lock_dir = oms_platform_user::canonicalize(data_dir)
+        .or_else(|_| std::path::absolute(data_dir))
+        .unwrap_or_else(|_| data_dir.to_path_buf());
+    let process_mutex = {
+        let mut map = PROCESS_REFRESH_LOCKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(
+            map.entry(lock_dir.clone())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    };
+    let process_guard = process_mutex.lock_owned().await;
+    let lock_path = lock_dir.join(OAUTH_REFRESH_LOCK_FILENAME);
+    let file = tokio::task::spawn_blocking(move || -> std::io::Result<File> {
+        let file = oms_platform_user::private::open_or_create_file(&lock_path)?;
+        file.lock()?;
+        Ok(file)
+    })
+    .await
+    .map_err(|error| AuthError::OAuthHttp {
+        status: None,
+        message: format!("OAuth refresh lock task failed: {error}"),
+    })?
+    .map_err(|error| AuthError::OAuthHttp {
+        status: None,
+        message: format!("failed acquiring OAuth refresh lock file: {error}"),
+    })?;
+    Ok(RefreshLockGuard {
+        _file: file,
+        _process_guard: process_guard,
+    })
+}
+
+/// Serialize OAuth token freshness checks and refreshes across concurrent sessions, subagents,
+/// and separate `oms-next` processes via a file lock beside `agent.db`.
+///
+/// If a proactive refresh fails with a transient error (anything other than
+/// [`AuthError::OAuthGrantRevoked`]) while the stored access token is still unexpired, keeps
+/// using the current valid token until it actually expires.
+#[cfg(any(
+    test,
+    feature = "provider-anthropic",
+    feature = "provider-google",
+    feature = "provider-openai",
+    feature = "provider-openrouter",
+    feature = "provider-xai",
+))]
+async fn ensure_fresh_or_still_valid_token(
+    data_dir: &Path,
+    store: &CredentialStore,
+    refresher: &OAuthRefreshCoordinator,
+    credential_id: CredentialId,
+) -> Result<RefreshOutcome, AuthError> {
+    let _lock = acquire_cross_process_refresh_lock(data_dir).await?;
+    match refresher.ensure_fresh_token(credential_id).await {
+        Ok(outcome) => Ok(outcome),
+        Err(error @ AuthError::OAuthGrantRevoked { .. }) => Err(error),
+        Err(error) => {
+            if let Ok((meta, CredentialSecret::OAuth(ref oauth))) = store.load_secret(credential_id)
+            {
+                let now_ms = store.clock().now_unix_ms();
+                if meta.disabled_reason.is_none() && !oauth.needs_refresh(now_ms, 0) {
+                    return Ok(RefreshOutcome {
+                        meta,
+                        refreshed: false,
+                        coalesced: false,
+                    });
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
 /// [`HttpCredentialBroker`] wrapper that keeps a provider's logical [`SecretHandleId`] stable
 /// across mid-session OAuth refreshes by calling [`OAuthRefreshCoordinator::ensure_fresh_token`]
-/// and re-registering rotated access tokens directly inside [`ScopedHttpCredentialBroker`].
+/// under a cross-process lock beside `agent.db` and re-registering rotated access tokens directly
+/// inside [`ScopedHttpCredentialBroker`].
 #[cfg(any(
     test,
     feature = "provider-anthropic",
@@ -221,6 +353,7 @@ struct ActiveBrokerHandle {
     feature = "provider-xai",
 ))]
 pub(crate) struct OAuthRefreshingBroker {
+    data_dir: PathBuf,
     inner: Arc<ScopedHttpCredentialBroker>,
     store: Arc<CredentialStore>,
     refresher: Arc<OAuthRefreshCoordinator>,
@@ -241,6 +374,7 @@ pub(crate) struct OAuthRefreshingBroker {
 ))]
 impl OAuthRefreshingBroker {
     fn new(
+        data_dir: PathBuf,
         inner: Arc<ScopedHttpCredentialBroker>,
         store: Arc<CredentialStore>,
         refresher: Arc<OAuthRefreshCoordinator>,
@@ -249,6 +383,7 @@ impl OAuthRefreshingBroker {
         initial: ActiveBrokerHandle,
     ) -> Self {
         Self {
+            data_dir,
             inner,
             store,
             refresher,
@@ -261,16 +396,19 @@ impl OAuthRefreshingBroker {
     }
 
     async fn resolve_current_handle(&self) -> Result<SecretHandleId, SdkError> {
-        let outcome = self
-            .refresher
-            .ensure_fresh_token(self.credential_id)
-            .await
-            .map_err(|error| {
-                SdkError::Internal(format!(
-                    "failed refreshing OAuth token for credential {}: {error}",
-                    self.credential_id
-                ))
-            })?;
+        let outcome = ensure_fresh_or_still_valid_token(
+            &self.data_dir,
+            &self.store,
+            &self.refresher,
+            self.credential_id,
+        )
+        .await
+        .map_err(|error| {
+            SdkError::Internal(format!(
+                "failed refreshing OAuth token for credential {}: {error}",
+                self.credential_id
+            ))
+        })?;
 
         let current = self
             .active
@@ -469,15 +607,18 @@ pub(crate) async fn select_and_register_for_provider_id_with_transport(
             }
             None => build_oauth_refresh_coordinator(Arc::clone(&store))?,
         };
-        let refresh_result = refresher
-            .ensure_fresh_token(selected.meta.id)
-            .await
-            .map_err(|error| format!("failed refreshing `{provider_id}` OAuth token: {error}"))?;
+        let refresh_result =
+            ensure_fresh_or_still_valid_token(data_dir, &store, &refresher, selected.meta.id)
+                .await
+                .map_err(|error| {
+                    format!("failed refreshing `{provider_id}` OAuth token: {error}")
+                })?;
         let meta = refresh_result.meta;
         let handle = store
             .register_in_broker(meta.id, &broker, &spec)
             .map_err(|error| format!("failed registering `{provider_id}` OAuth handle: {error}"))?;
         let refreshing_broker = OAuthRefreshingBroker::new(
+            data_dir.to_path_buf(),
             broker,
             store,
             refresher,

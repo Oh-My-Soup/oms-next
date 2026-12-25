@@ -516,6 +516,7 @@ mod tests {
             approval_mode_override: None,
             explicit_store_modules: Vec::new(),
             oms_agent_dir: Some(dir.to_owned()),
+            context_home_dir: Some(dir.join("home")),
             mesh: MeshOptions::default(),
         }
     }

@@ -120,6 +120,7 @@ fn build_launch_options_from_tui(
         auto_approve: args.auto_approve,
         approval_mode_override: approval_mode_override(args.yolo),
         oms_agent_dir: args.oms_agent_dir.clone(),
+        context_home_dir: None,
         mesh: MeshOptions {
             uses_network: true,
             listen: args.mesh_listen.clone(),
@@ -177,6 +178,7 @@ fn build_launch_options_from_acp(
         auto_approve: args.auto_approve,
         approval_mode_override: None,
         oms_agent_dir: args.oms_agent_dir.clone(),
+        context_home_dir: None,
         mesh: MeshOptions::default(),
     })
 }
@@ -214,6 +216,7 @@ fn build_launch_options_from_rpc(
         auto_approve: args.auto_approve,
         approval_mode_override: None,
         oms_agent_dir: args.oms_agent_dir.clone(),
+        context_home_dir: None,
         mesh: MeshOptions::default(),
     })
 }

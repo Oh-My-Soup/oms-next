@@ -302,6 +302,7 @@ fn build_launch_options_from_run(
         auto_approve: args.auto_approve,
         approval_mode_override: approval_mode_override(args.yolo),
         oms_agent_dir: args.oms_agent_dir.clone(),
+        context_home_dir: None,
         mesh: MeshOptions::default(),
     };
     if let Some(preset_name) = args.preset.as_deref() {

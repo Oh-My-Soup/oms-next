@@ -23,8 +23,8 @@ use oms_contracts::{AuthorizationDomain, RedirectPolicy, SecretHandleId, Session
 use oms_kernel::{CapFlags, CapabilitySet, ResourceScope};
 use oms_sdk::{HttpCredentialBroker, Tool};
 use oms_security_runtime::{
-    BrokerSecretEntry, LiveEpochFence, ScopedHttpCredentialBroker, StreamingLiteralRedactor,
-    canonical_origin,
+    BrokerSecretEntry, LiveEpochFence, MIN_REDACTED_KEY_BYTES, ProtectedSecret,
+    ScopedHttpCredentialBroker, StreamingLiteralRedactor, canonical_origin,
 };
 use oms_tool_mcp_bridge::{
     HttpBrokerEpochs, LegacySseMcpClient, MCP_PROTOCOL_VERSION, MODULE_ID, McpAuthorizedRoot,
@@ -99,20 +99,26 @@ fn sanitize_handle_segment(raw: &str) -> String {
     }
 }
 
-/// Extract a single brokered credential header (preferring `authorization`) from an MCP HTTP/SSE
-/// server's configured headers, registering its secret value directly in `broker` scoped strictly
-/// to `url`'s origin with `RedirectPolicy::DenyAll`.
+/// Register a single brokered credential header from an MCP HTTP/SSE server's configured
+/// headers directly in `broker` scoped strictly to `url`'s origin with `RedirectPolicy::DenyAll`.
+///
+/// Fails closed if more than one header is configured so security-relevant headers (such as
+/// `X-MCP-Readonly`) are never dropped silently.
 fn register_http_server_headers(
     server_name: &str,
     url: &str,
     headers: &BTreeMap<String, String>,
     broker: &ScopedHttpCredentialBroker,
 ) -> OmsResult<(Option<SecretHandleId>, Option<String>, Option<String>)> {
-    let chosen = headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-        .or_else(|| headers.iter().next());
-    let Some((header_name, header_value)) = chosen else {
+    if headers.len() > 1 {
+        let names: Vec<&str> = headers.keys().map(String::as_str).collect();
+        return Err(format!(
+            "HTTP/SSE MCP server `{server_name}` configures {} headers ({}), but the MCP HTTP bridge currently supports at most one brokered header; skipping server rather than dropping headers",
+            names.len(),
+            names.join(", ")
+        ));
+    }
+    let Some((header_name, header_value)) = headers.iter().next() else {
         return Ok((None, None, None));
     };
 
@@ -145,6 +151,41 @@ fn register_http_server_headers(
         .map_err(|error| format!("failed registering MCP secret for `{server_name}`: {error}"))?;
 
     Ok((Some(handle), Some(header_name.to_ascii_lowercase()), prefix))
+}
+
+/// Register every stdio MCP `env` value expanded from a `${VAR}` reference with the session
+/// redactor before spawning the server (`CS-55`).
+fn protect_stdio_env_secrets(
+    server_name: &str,
+    raw_transport: &McpTransportConfig,
+    resolved_env: &BTreeMap<String, String>,
+    redactor: &StreamingLiteralRedactor,
+) -> OmsResult<()> {
+    let McpTransportConfig::Stdio { env: raw_env, .. } = raw_transport else {
+        return Ok(());
+    };
+    for (key, raw_val) in raw_env {
+        if !raw_val.contains("${") {
+            continue;
+        }
+        let Some(resolved_val) = resolved_env.get(key) else {
+            continue;
+        };
+        if resolved_val.len() >= MIN_REDACTED_KEY_BYTES {
+            redactor
+                .protect(ProtectedSecret::new(
+                    format!("mcp-env-{}-{key}", sanitize_handle_segment(server_name)),
+                    resolved_val.as_bytes().to_vec(),
+                    b"[REDACTED]".to_vec(),
+                ))
+                .map_err(|error| {
+                    format!(
+                        "failed registering MCP env secret `{key}` for `{server_name}` in redactor: {error}"
+                    )
+                })?;
+        }
+    }
+    Ok(())
 }
 
 fn build_client_config(
@@ -225,6 +266,7 @@ async fn connect_single_server(
             cwd,
         } => {
             let exec_path = resolve_stdio_executable(command)?;
+            protect_stdio_env_secrets(&resolved.name, &server.transport, env, redactor)?;
             let mut policy = ConfinementPolicy::new(exec_path, auth_domain.as_str());
             policy.allowed_env = env
                 .iter()
@@ -350,7 +392,17 @@ pub(super) async fn connect_discovered_mcp_servers(
     if let Some(allowlist) = &cfg.mcp.only_mcp {
         opts = opts.with_only_mcp(allowlist.iter().cloned());
     }
-    let user_cfg_dir = oms_platform_user::config_home().map(|dir| dir.join("oms-next"));
+    let raw_user_cfg_dir = oms_platform_user::config_home().map(|dir| dir.join("oms-next"));
+    let user_cfg_dir = match raw_user_cfg_dir {
+        Some(dir) if path_inside_workspace(&dir, workspace) => {
+            notices.push(format!(
+                "Skipped user MCP config directory `{}` because it resides inside the workspace (R13).",
+                dir.display()
+            ));
+            None
+        }
+        other => other,
+    };
     let discovered = discover_mcp_configs_with_options(
         expose_workspace_root.then_some(workspace),
         user_cfg_dir.as_deref(),
@@ -445,5 +497,69 @@ pub(super) async fn connect_discovered_mcp_servers(
         tools,
         principals,
         notices,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use oms_security_runtime::DEFAULT_MAX_PATTERN_BYTES;
+
+    use super::*;
+
+    #[test]
+    fn http_server_with_multiple_headers_is_refused_naming_all_headers() {
+        let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap();
+        let headers = BTreeMap::from([
+            (
+                "Authorization".to_owned(),
+                "Bearer ghp_test_token_1234567890".to_owned(),
+            ),
+            ("X-MCP-Readonly".to_owned(), "true".to_owned()),
+        ]);
+        let err = register_http_server_headers(
+            "github",
+            "https://api.githubcopilot.com/mcp/",
+            &headers,
+            &broker,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("Authorization") && err.contains("X-MCP-Readonly"),
+            "error must name every configured header: {err}"
+        );
+    }
+
+    #[test]
+    fn stdio_env_secret_refs_are_registered_with_redactor() {
+        let redactor =
+            StreamingLiteralRedactor::new(Vec::new(), DEFAULT_MAX_PATTERN_BYTES).unwrap();
+        let raw = McpTransportConfig::Stdio {
+            command: "echo".to_owned(),
+            args: Vec::new(),
+            env: BTreeMap::from([
+                ("SVC_TOKEN".to_owned(), "${SVC_TOKEN}".to_owned()),
+                (
+                    "PLAIN_FLAG".to_owned(),
+                    "plain-visible-value-123".to_owned(),
+                ),
+            ]),
+            cwd: None,
+        };
+        let resolved_env = BTreeMap::from([
+            (
+                "SVC_TOKEN".to_owned(),
+                "mcp-super-secret-token-987654".to_owned(),
+            ),
+            (
+                "PLAIN_FLAG".to_owned(),
+                "plain-visible-value-123".to_owned(),
+            ),
+        ]);
+
+        protect_stdio_env_secrets("svc", &raw, &resolved_env, &redactor).unwrap();
+        assert_eq!(
+            redactor.redact_bytes(b"echo mcp-super-secret-token-987654 plain-visible-value-123"),
+            b"echo [REDACTED] plain-visible-value-123"
+        );
     }
 }

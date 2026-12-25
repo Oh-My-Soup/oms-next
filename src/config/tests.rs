@@ -299,7 +299,9 @@ fn yolo_from_a_nested_symlink_inside_the_workspace_is_ignored() {
 fn deep_and_cyclic_symlink_chains_resolve_past_ntfs_limit_and_fail_closed_when_exhausted() {
     use std::os::unix::fs::symlink;
 
-    let dir = temp_dir("symlink-depth");
+    // Canonicalize the temp root so platform ancestor symlinks (such as `/var -> /private/var`
+    // on macOS) are not re-counted on every hop of the absolute symlink chain.
+    let dir = fs::canonicalize(temp_dir("symlink-depth")).unwrap();
     let workspace = dir.join("workspace");
     let outside = dir.join("outside");
     fs::create_dir_all(&workspace).unwrap();
