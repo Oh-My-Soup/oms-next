@@ -57,8 +57,8 @@ fn module_catalog_covers_all_opt_in_repos_and_resolves_aliases() {
     let entries = all_module_entries();
     assert_eq!(
         entries.len(),
-        43,
-        "expected 10 providers + 20 tools + 13 other modules"
+        44,
+        "expected 10 providers + 21 tools + 13 other modules"
     );
 
     assert_eq!(
@@ -110,7 +110,9 @@ fn module_catalog_covers_all_opt_in_repos_and_resolves_aliases() {
         vec!["context-discovery"]
     );
     assert_eq!(resolve_module_features("all-providers").unwrap().len(), 10);
-    assert_eq!(resolve_module_features("all-tools").unwrap().len(), 20);
+    assert_eq!(resolve_module_features("all-tools").unwrap().len(), 21);
+    assert_eq!(resolve_module_features("a2a").unwrap(), vec!["a2a"]);
+    assert_eq!(resolve_module_features("agent2agent").unwrap(), vec!["a2a"]);
     assert_eq!(resolve_module_features("wt").unwrap(), vec!["worktree"]);
     assert_eq!(resolve_module_features("commit").unwrap(), vec!["tool-git"]);
     assert_eq!(
@@ -388,7 +390,7 @@ fn cli_doctor_init_module_toggle_providers_tools_and_memory_json_roundtrip() {
             >= 5
     );
     assert_eq!(doc_json["providers"].as_array().unwrap().len(), 10);
-    assert_eq!(doc_json["tools"].as_array().unwrap().len(), 20);
+    assert_eq!(doc_json["tools"].as_array().unwrap().len(), 21);
     assert_eq!(
         doc_json["modules"]["compiled_features"]
             .as_array()

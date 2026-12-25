@@ -178,8 +178,9 @@ fn allow_home_still_fails_closed_when_data_dir_resides_inside_workspace() {
 #[test]
 fn optional_sibling_modules_are_registered_in_module_provider_and_tool_catalogs() {
     let modules = all_module_entries();
-    assert_eq!(modules.len(), 43);
+    assert_eq!(modules.len(), 44);
     for feature in [
+        "a2a",
         "auth",
         "context-discovery",
         "provider-copilot",

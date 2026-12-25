@@ -212,5 +212,25 @@ fn extension_subcommands_either_run_cleanly_or_report_opt_in_enable_hint() {
         assert!(stderr.contains("session-ops"), "{stderr}");
     }
 
+    // `a2a --help`: works under `a2a`, emits enable hint in lean builds.
+    let a2a = Command::new(oms_bin())
+        .args(["a2a", "--help"])
+        .output()
+        .expect("a2a --help should execute");
+    if cfg!(feature = "a2a") {
+        assert!(
+            a2a.status.success(),
+            "a2a --help failed: {}",
+            String::from_utf8_lossy(&a2a.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&a2a.stdout);
+        assert!(stdout.contains("discover"), "{stdout}");
+        assert!(stdout.contains("bridge"), "{stdout}");
+    } else {
+        assert!(!a2a.status.success());
+        let stderr = String::from_utf8_lossy(&a2a.stderr);
+        assert!(stderr.contains("a2a"), "{stderr}");
+    }
+
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -686,3 +686,94 @@ fn mcp_assembly_connects_discovered_http_server_and_registers_bridged_tools() {
         "stdout: {stdout}\nstderr: {stderr}"
     );
 }
+
+#[cfg(feature = "a2a")]
+#[tokio::test]
+async fn a2a_tool_registers_with_strict_network_connect_capabilities_and_authority() {
+    use oms_contracts::NetworkProtocol;
+
+    let ws_handle = workspace_handle().unwrap();
+    let layers =
+        crate::tools::build_authority_layers(&ws_handle, &ToolPackPreset::parse("a2a"), true);
+    let effective = layers.effective();
+    assert!(effective.flags.network_connect);
+    assert!(!effective.flags.fs_read);
+    assert!(!effective.flags.fs_write);
+    assert!(!effective.flags.process_spawn);
+    assert!(!effective.flags.secret_use);
+
+    let dir = std::env::temp_dir().join(format!("oms-next-a2a-tool-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    fs::create_dir_all(&dir).unwrap();
+    let session_store = open_test_session_store(&dir);
+    let store = StoreManager::new(
+        dir.clone(),
+        HostGrantStore::open_for_data_dir(&dir).unwrap(),
+    );
+    let registered = std::sync::Mutex::new(Vec::<Arc<dyn Tool>>::new());
+    let capture = |tool: Arc<dyn Tool>| {
+        registered.lock().unwrap().push(Arc::clone(&tool));
+        tool
+    };
+    let epochs = LiveEpochFence::initial();
+    let redactor = test_redactor();
+    let assembled = assemble_tools(
+        &ToolPackPreset::parse("a2a"),
+        &dir,
+        true,
+        &dir,
+        &session_store,
+        SessionId::new(1),
+        &store,
+        &ExecutionContextScope::UserGlobal,
+        PolicyEpoch::initial(),
+        &AuthorizationDomain::new("test").unwrap(),
+        CapabilitySet::unbounded(),
+        Arc::new(ConfinedFsCapBroker::new(epochs.clone())),
+        &epochs,
+        &redactor,
+        #[cfg(all(feature = "context-discovery", feature = "tool-files"))]
+        None,
+        &[],
+        false,
+        #[cfg(feature = "mesh")]
+        &[],
+        &OmsNextConfig::default(),
+        false,
+        &capture,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(assembled.active_tool_ids, [oms_a2a::tool::A2A_TOOL_NAME]);
+    let tools = registered.into_inner().unwrap();
+    let a2a_tool = &tools[0];
+    let caps = a2a_tool
+        .invocation_capabilities(&serde_json::json!({
+            "operation": "discover",
+            "url": "https://agent.example.com"
+        }))
+        .unwrap();
+    assert!(caps.iter().any(|cap| matches!(
+        cap,
+        CapabilitySpec::NetworkConnect {
+            origin,
+            protocol: NetworkProtocol::Https,
+            ..
+        } if origin == "https://agent.example.com:443"
+    )));
+    // Plaintext loopback / metadata endpoints must fail closed under strict SSRF defaults.
+    assert!(
+        a2a_tool
+            .invocation_capabilities(&serde_json::json!({
+                "operation": "discover",
+                "url": "http://127.0.0.1:8080"
+            }))
+            .is_err()
+    );
+
+    drop(assembled);
+    drop(store);
+    drop(session_store);
+    fs::remove_dir_all(&dir).unwrap();
+}

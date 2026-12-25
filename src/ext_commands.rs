@@ -1,4 +1,4 @@
-//! Opt-in extension CLI command implementations (`worktree`, `commit`, `jobs`, `schedule`,
+//! Opt-in extension CLI command implementations (`a2a`, `worktree`, `commit`, `jobs`, `schedule`,
 //! `secrets`, `stats`, `toks`, `ttsr`, `import`, `export-html`, `anonymize`, `archive`,
 //! `service`, `update`, and `skills`).
 //!
@@ -7,11 +7,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod a2a_ops;
 pub mod secrets_stats;
 pub mod session_ops;
 pub mod workspace_ops;
 
 pub use self::{
+    a2a_ops::run_a2a_cmd,
     secrets_stats::{SecretsAction, run_secrets_cmd, run_stats_cmd, run_toks_cmd},
     session_ops::{
         ArchiveAction, SkillsAction, run_anonymize_cmd, run_archive_cmd, run_export_html_cmd,

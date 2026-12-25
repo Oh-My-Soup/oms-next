@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 #[cfg(any(
+    feature = "a2a",
     feature = "tool-docs",
     feature = "tool-eval",
     feature = "tool-files",
@@ -31,6 +32,7 @@ use oms_storage_sqlite::{SqliteSessionStore, session_blob_scope};
 
 use super::assembly::Adapt;
 #[cfg(any(
+    feature = "a2a",
     feature = "tool-docs",
     feature = "tool-eval",
     feature = "tool-files",
@@ -50,6 +52,7 @@ use crate::config::OmsResult;
 #[cfg(feature = "context-discovery")]
 #[cfg_attr(
     not(any(
+        feature = "a2a",
         feature = "tool-git",
         feature = "tool-forge",
         feature = "tool-ast",
@@ -98,6 +101,10 @@ pub(super) fn append_planned_ext_tool_ids(pack: &str, ids: &mut BTreeSet<String>
         #[cfg(feature = "async-jobs")]
         "async-jobs" => {
             ids.insert(oms_async_jobs::WAIT_TOOL_ID.to_owned());
+        }
+        #[cfg(feature = "a2a")]
+        "a2a" => {
+            ids.insert(oms_a2a::tool::A2A_TOOL_NAME.to_owned());
         }
         #[cfg(feature = "middleware-advanced")]
         "middleware-advanced" => {
@@ -233,6 +240,7 @@ pub(super) fn register_files_pack(
 )]
 #[cfg_attr(
     not(any(
+        feature = "a2a",
         feature = "tool-git",
         feature = "tool-forge",
         feature = "tool-ast",
@@ -256,6 +264,7 @@ pub(super) fn register_files_pack(
 )]
 #[cfg_attr(
     not(all(
+        feature = "a2a",
         feature = "tool-git",
         feature = "tool-forge",
         feature = "tool-ast",
@@ -282,6 +291,18 @@ pub(super) fn register_extension_pack(
     skipped_notices: &mut Vec<String>,
 ) -> OmsResult<()> {
     match pack {
+        #[cfg(feature = "a2a")]
+        "a2a" => {
+            let tool = oms_a2a::tool::A2aClientTool::strict().map_err(|error| {
+                format!("failed initializing a2a tool: {}", error.public_message())
+            })?;
+            register(
+                registry,
+                adapt,
+                oms_a2a::tool::A2A_TOOL_NAME,
+                Arc::new(tool),
+            )?;
+        }
         #[cfg(feature = "tool-git")]
         "git" => {
             let config = oms_tool_git::GitToolConfig::new(workspace);

@@ -12,9 +12,9 @@ use self::{
         BuildArgs, DaemonCommands, GcArgs, MvArgs, PsArgs, SessionCommands, StoreCommands,
     },
     ext_args::{
-        AnonymizeArgs, ArchiveArgs, CommitArgs, ExportHtmlArgs, ImportArgs, JobsArgs, ScheduleArgs,
-        SecretsArgs, ServiceArgs, SkillsArgs, StatsArgs, ToksArgs, TtsrArgs, UpdateArgs,
-        WorktreeArgs,
+        A2aArgs, AnonymizeArgs, ArchiveArgs, CommitArgs, ExportHtmlArgs, ImportArgs, JobsArgs,
+        ScheduleArgs, SecretsArgs, ServiceArgs, SkillsArgs, StatsArgs, ToksArgs, TtsrArgs,
+        UpdateArgs, WorktreeArgs,
     },
 };
 
@@ -195,6 +195,9 @@ pub(crate) enum Commands {
     Update(UpdateArgs),
     /// Manage local and verified skill bundles under the confined skills registry (requires `session-ops`).
     Skills(SkillsArgs),
+    /// Run `Agent2Agent` (A2A) v1.0.1 + v0.3.0 client, server, or OMS mesh bridge commands (requires `a2a`).
+    #[command(disable_help_flag = true)]
+    A2a(A2aArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -355,7 +358,7 @@ pub(crate) struct InitArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ModuleCommands {
-    /// List all 43 opt-in modules with compile-time and profile status.
+    /// List all 44 opt-in modules with compile-time and profile status.
     List,
     /// Enable one or more opt-in modules in your profile.
     Enable {
@@ -835,6 +838,8 @@ mod tests {
             "service generate --platform linux",
             "update --check",
             "skills list",
+            "a2a discover --url https://example.com",
+            "a2a bridge --bind 127.0.0.1:8090",
             "profile list",
             "profile alias oms-work --profile work --shell zsh",
             "--config used.toml --json run hello",

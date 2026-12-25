@@ -64,7 +64,7 @@ pub struct ModuleCatalogEntry {
     pub compiled: bool,
 }
 
-/// Complete catalog of all 43 optional `Oh-My-Soup/oms-*` modules with compile-time status.
+/// Complete catalog of all 44 optional `Oh-My-Soup/oms-*` modules with compile-time status.
 pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
     vec![
         // --- Slot 1: Providers (10 independent repos) ---
@@ -158,7 +158,7 @@ pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
             description: "GitHub Copilot provider (Device-Code OAuth & brokered session exchange)",
             compiled: cfg!(feature = "provider-copilot"),
         },
-        // --- Slot 3: Tools (20 independent repos; all but `mcp` and `mesh` also dynamically loadable from stores) ---
+        // --- Slot 3: Tools (21 independent repos; all but `mcp`, `a2a`, and `mesh` also dynamically loadable from stores) ---
         ModuleCatalogEntry {
             feature: "tool-files",
             short_name: "files",
@@ -331,6 +331,15 @@ pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
             compiled: cfg!(feature = "async-jobs"),
         },
         ModuleCatalogEntry {
+            feature: "a2a",
+            short_name: "a2a",
+            repo: "oms-a2a",
+            slot: ModuleSlot::Tool,
+            store_module_id: None,
+            description: "Agent2Agent (A2A) v1.0.1 + v0.3.0 multi-binding client, server, tool & mesh bridge",
+            compiled: cfg!(feature = "a2a"),
+        },
+        ModuleCatalogEntry {
             feature: "mesh",
             short_name: "mesh",
             repo: "oms-mesh",
@@ -494,6 +503,7 @@ pub fn resolve_module_features(input: &str) -> OmsResult<Vec<&'static str>> {
             .map(|entry| entry.feature)
             .collect()),
         "beads" => Ok(vec!["tool-board"]),
+        "agent2agent" => Ok(vec!["a2a"]),
         "swarm" => Ok(vec!["mesh"]),
         "hashline" | "hashline-edit" => Ok(vec!["tool-edit"]),
         "mcp-bridge" | "oms/tool-mcp-bridge" => Ok(vec!["tool-mcp-bridge"]),

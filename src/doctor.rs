@@ -209,6 +209,7 @@ struct ExtensionsReport {
     stats_compiled: bool,
     session_ops_compiled: bool,
     async_jobs_compiled: bool,
+    a2a_compiled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -496,6 +497,7 @@ pub fn run_doctor(
         stats_compiled: cfg!(feature = "stats"),
         session_ops_compiled: cfg!(feature = "session-ops"),
         async_jobs_compiled: cfg!(feature = "async-jobs"),
+        a2a_compiled: cfg!(feature = "a2a"),
     };
 
     let config_path = config_path.map_or_else(default_config_path, |path| Some(path.to_path_buf()));
@@ -700,12 +702,13 @@ pub fn run_doctor(
         report.middleware.mode
     );
     println!(
-        "  {} extensions : worktree={}  secrets={}  stats={}  session_ops={}  async_jobs={}",
+        "  {} extensions : worktree={}  secrets={}  stats={}  session_ops={}  async_jobs={}  a2a={}",
         if report.extensions.worktree_compiled
             || report.extensions.secrets_compiled
             || report.extensions.stats_compiled
             || report.extensions.session_ops_compiled
             || report.extensions.async_jobs_compiled
+            || report.extensions.a2a_compiled
         {
             "✓"
         } else {
@@ -715,7 +718,8 @@ pub fn run_doctor(
         report.extensions.secrets_compiled,
         report.extensions.stats_compiled,
         report.extensions.session_ops_compiled,
-        report.extensions.async_jobs_compiled
+        report.extensions.async_jobs_compiled,
+        report.extensions.a2a_compiled
     );
     println!(
         "  {} frontends  : tui={}  acp={}  rpc={}",

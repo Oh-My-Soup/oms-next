@@ -6,6 +6,7 @@ mod tests;
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 #[cfg(any(
+    feature = "a2a",
     feature = "async-jobs",
     feature = "mesh",
     feature = "middleware-advanced",
@@ -31,6 +32,7 @@ use std::{collections::BTreeSet, path::Path, sync::Arc};
 use async_trait::async_trait;
 use oms_contracts::{AuthorizationDomain, ExecutionContextScope, PolicyEpoch, SessionId};
 #[cfg(any(
+    feature = "a2a",
     feature = "async-jobs",
     feature = "mesh",
     feature = "middleware-advanced",
@@ -60,6 +62,7 @@ use oms_kernel::CapabilitySet;
 use oms_runtime::{ToolHost, ToolRegistry, WasmComponentConfig};
 use oms_sdk::Tool;
 #[cfg(any(
+    feature = "a2a",
     feature = "async-jobs",
     feature = "mesh",
     feature = "middleware-advanced",
@@ -87,6 +90,7 @@ use oms_security_runtime::{ConfinedFsCapBroker, LiveEpochFence, StreamingLiteral
 use oms_storage_sqlite::SqliteSessionStore;
 use oms_store::StoreManager;
 #[cfg(any(
+    feature = "a2a",
     feature = "async-jobs",
     feature = "mesh",
     feature = "middleware-advanced",
@@ -111,6 +115,7 @@ use oms_store::StoreManager;
 ))]
 use oms_store::with_workspace_handle;
 #[cfg(any(
+    feature = "a2a",
     feature = "async-jobs",
     feature = "mesh",
     feature = "middleware-advanced",
@@ -147,6 +152,7 @@ use super::mcp;
 use super::web;
 use super::{all_tool_infos, assembly_ext::register_extension_pack, normalize_tool_pack_name};
 #[cfg(any(
+    feature = "a2a",
     feature = "async-jobs",
     feature = "mesh",
     feature = "middleware-advanced",
@@ -214,6 +220,7 @@ pub(crate) fn has_tool_pack(preset: &ToolPackPreset, pack: &str) -> bool {
 #[cfg(feature = "context-discovery")]
 #[cfg_attr(
     not(any(
+        feature = "a2a",
         feature = "async-jobs",
         feature = "mesh",
         feature = "middleware-advanced",
@@ -349,6 +356,7 @@ fn requested_tool_packs(
             "eval",
             "interact",
             "async-jobs",
+            "a2a",
         ],
         ToolPackPreset::Custom(items) => {
             let mut seen = BTreeSet::new();
@@ -413,6 +421,7 @@ pub(super) type Adapt<'a> = &'a (dyn Fn(Arc<dyn Tool>) -> Arc<dyn Tool> + Sync);
 /// loading store modules and keeping `root_handle` validation strict (no untrusted argument
 /// rewriting).
 #[cfg(any(
+    feature = "a2a",
     feature = "async-jobs",
     feature = "mesh",
     feature = "middleware-advanced",
@@ -441,6 +450,7 @@ struct WorkspaceHandleTool {
 }
 
 #[cfg(any(
+    feature = "a2a",
     feature = "async-jobs",
     feature = "mesh",
     feature = "middleware-advanced",
@@ -479,6 +489,7 @@ impl WorkspaceHandleTool {
 }
 
 #[cfg(any(
+    feature = "a2a",
     feature = "async-jobs",
     feature = "mesh",
     feature = "middleware-advanced",
@@ -534,6 +545,7 @@ impl Tool for WorkspaceHandleTool {
 }
 
 #[cfg(any(
+    feature = "a2a",
     feature = "async-jobs",
     feature = "mesh",
     feature = "middleware-advanced",

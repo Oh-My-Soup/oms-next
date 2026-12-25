@@ -31,7 +31,7 @@ jobs:
         with:
           cache: "false"
           siblings: >-
-            oms-async-jobs oms-auth oms-context-discovery oms-contracts oms-engine oms-platform
+            oms-a2a oms-async-jobs oms-auth oms-context-discovery oms-contracts oms-engine oms-platform
             oms-secrets oms-session-ops oms-stats oms-store-dev oms-worktree
             oms-frontend-acp oms-frontend-rpc oms-frontend-tui
             oms-mesh
@@ -89,6 +89,7 @@ jobs:
           # Programs for Windows then need no separate Visual C++ runtime.
           if [[ "$RUNNER_OS" == Windows ]]; then export RUSTFLAGS="-C target-feature=+crt-static"; fi
           cargo build --locked --release --features full --target "$TARGET"
+          cargo build --manifest-path ../oms-a2a/Cargo.toml --locked --release --target "$TARGET"
 
       - name: Pack
         run: |
@@ -96,10 +97,12 @@ jobs:
           cp LICENSE README.md "$PACKAGE"
           if [[ "$RUNNER_OS" == Windows ]]; then
             cp "target/$TARGET/release/oms-next.exe" "$PACKAGE"
+            cp "../oms-a2a/target/$TARGET/release/oms-a2a.exe" "$PACKAGE"
             archive="$PACKAGE.zip"
             7z a "$archive" "$PACKAGE"
           else
             cp "target/$TARGET/release/oms-next" "$PACKAGE"
+            cp "../oms-a2a/target/$TARGET/release/oms-a2a" "$PACKAGE"
             archive="$PACKAGE.tar.gz"
             tar -czf "$archive" "$PACKAGE"
           fi

@@ -25,7 +25,7 @@ for repo in oms-next oms-contracts oms-engine oms-platform \
   oms-auth oms-context-discovery oms-secrets oms-worktree oms-stats oms-session-ops \
   oms-provider-{openai,anthropic,google,bedrock,ollama,azure,vertex,openrouter,xai,copilot} \
   oms-tool-{files,edit,shell,board,mcp-bridge,lsp,dap,re-disasm,ssh,browser,desktop,web,git,forge,ast,docs,eval,interact} \
-  oms-async-jobs oms-mesh \
+  oms-async-jobs oms-a2a oms-mesh \
   oms-memory-mnemopi oms-observer-observational oms-middleware-{core,advanced} \
   oms-frontend-{tui,acp,rpc}; do
   git clone "https://github.com/Oh-My-Soup/$repo"
@@ -116,6 +116,7 @@ Use the alias with `oms-next module enable` or the `--modules` option of the ins
 | `eval` | [oms-tool-eval](https://github.com/Oh-My-Soup/oms-tool-eval) | Confined stateful Python/JavaScript eval kernels and pure-Rust sandboxed expression evaluator |
 | `interact` | [oms-tool-interact](https://github.com/Oh-My-Soup/oms-tool-interact) | Interactive `ask` forms (isolated from approvals), session `todo` checklists & `notes` |
 | `async-jobs` | [oms-async-jobs](https://github.com/Oh-My-Soup/oms-async-jobs) | Cross-turn async job manager, unified `wait` tool, job widgets & crash-safe schedules/heartbeats |
+| `a2a` | [oms-a2a](https://github.com/Oh-My-Soup/oms-a2a) | Agent2Agent (A2A) v1.0.1 + v0.3.0 multi-binding client, server, tool & OMS mesh bridge |
 | `mesh` | [oms-mesh](https://github.com/Oh-My-Soup/oms-mesh) | [Subagents](docs/cli.md#subagents) that work beside the agent and talk to each other, also on [other machines](docs/cli.md#other-machines) |
 | `worktree` | [oms-worktree](https://github.com/Oh-My-Soup/oms-worktree) | Managed Git worktrees & CoW/reflink workspace isolation (`oms-next worktree`/`wt`) |
 | `auth` | [oms-auth](https://github.com/Oh-My-Soup/oms-auth) | Encrypted credential store (`agent.db`) and multi-account OAuth/API-key pool |

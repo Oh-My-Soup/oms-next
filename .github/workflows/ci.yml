@@ -25,7 +25,7 @@ jobs:
     with:
       each-feature: true
       siblings: >-
-        oms-async-jobs oms-auth oms-context-discovery oms-contracts oms-engine oms-platform
+        oms-a2a oms-async-jobs oms-auth oms-context-discovery oms-contracts oms-engine oms-platform
         oms-secrets oms-session-ops oms-stats oms-store-dev oms-worktree
         oms-frontend-acp oms-frontend-rpc oms-frontend-tui
         oms-mesh

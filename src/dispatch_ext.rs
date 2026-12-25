@@ -10,19 +10,20 @@ use oms_next::{
     config::{OmsNextConfig, OmsResult, default_data_dir},
     ext_commands::{
         ArchiveAction, ScheduleAction, SecretsAction, SkillsAction, TtsrAction, WorktreeAction,
-        run_anonymize_cmd, run_archive_cmd, run_commit_cmd, run_export_html_cmd, run_import_cmd,
-        run_jobs_cmd, run_schedule_cmd, run_secrets_cmd, run_service_generate_cmd, run_skills_cmd,
-        run_stats_cmd, run_toks_cmd, run_ttsr_cmd, run_update_cmd, run_worktree_cmd,
+        run_a2a_cmd, run_anonymize_cmd, run_archive_cmd, run_commit_cmd, run_export_html_cmd,
+        run_import_cmd, run_jobs_cmd, run_schedule_cmd, run_secrets_cmd, run_service_generate_cmd,
+        run_skills_cmd, run_stats_cmd, run_toks_cmd, run_ttsr_cmd, run_update_cmd,
+        run_worktree_cmd,
     },
     profiles::profile_data_dir,
 };
 
 use crate::{
     cli::ext_args::{
-        AnonymizeArgs, ArchiveArgs, ArchiveSubcommands, CommitArgs, ExportHtmlArgs, ImportArgs,
-        JobsArgs, ScheduleArgs, ScheduleSubcommands, SecretsArgs, SecretsSubcommands, ServiceArgs,
-        ServiceSubcommands, SkillsArgs, SkillsSubcommands, StatsArgs, ToksArgs, TtsrArgs,
-        TtsrSubcommands, UpdateArgs, WorktreeArgs, WorktreeSubcommands,
+        A2aArgs, AnonymizeArgs, ArchiveArgs, ArchiveSubcommands, CommitArgs, ExportHtmlArgs,
+        ImportArgs, JobsArgs, ScheduleArgs, ScheduleSubcommands, SecretsArgs, SecretsSubcommands,
+        ServiceArgs, ServiceSubcommands, SkillsArgs, SkillsSubcommands, StatsArgs, ToksArgs,
+        TtsrArgs, TtsrSubcommands, UpdateArgs, WorktreeArgs, WorktreeSubcommands,
     },
     default_workspace,
 };
@@ -245,4 +246,8 @@ pub(crate) fn dispatch_skills(
         SkillsSubcommands::Install { dir, force } => SkillsAction::Install { dir, force },
     };
     run_skills_cmd(&skills_root, action, json_out)
+}
+
+pub(crate) async fn dispatch_a2a(args: A2aArgs) -> OmsResult<()> {
+    run_a2a_cmd(&args.args).await
 }

@@ -34,7 +34,7 @@ $ToolFeatures = @(
     'tool-files', 'tool-edit', 'tool-shell', 'tool-board', 'tool-mcp-bridge', 'tool-lsp',
     'tool-dap', 'tool-re-disasm', 'tool-ssh', 'tool-browser', 'tool-desktop', 'tool-web',
     'tool-git', 'tool-forge', 'tool-ast', 'tool-docs', 'tool-eval', 'tool-interact',
-    'async-jobs', 'mesh'
+    'async-jobs', 'a2a', 'mesh'
 )
 $OtherFeatures = @(
     'auth', 'secrets', 'context-discovery', 'memory-mnemopi', 'observer-observational', 'stats',
@@ -78,6 +78,7 @@ $Aliases = @{
     'schedule'       = 'async-jobs'
     'heartbeat'      = 'async-jobs'
     'oms/async-jobs' = 'async-jobs'
+    'agent2agent'    = 'a2a'
     'wt'             = 'worktree'
     'context'        = 'context-discovery'
     'mnemopi'        = 'memory-mnemopi'
@@ -210,7 +211,7 @@ function Read-Selection {
     Write-Host ''
     Write-Host '5) Tools (comma-separated, `none`, or `all-tools`):'
     Write-Host '   files, edit, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, desktop, web,'
-    Write-Host '   git, forge, ast, docs, eval, interact, async-jobs, mesh'
+    Write-Host '   git, forge, ast, docs, eval, interact, async-jobs, a2a, mesh'
     $picked += Read-Line '   Select tools' 'none'
 
     Write-Host ''

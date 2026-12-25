@@ -2,17 +2,10 @@
 
 #[cfg(feature = "frontend-tui")]
 use std::num::NonZeroU64;
-#[cfg(any(
-    feature = "frontend-tui",
-    feature = "frontend-acp",
-    feature = "frontend-rpc"
-))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(feature = "frontend-tui")]
 use oms_contracts::SessionId;
-use oms_next::config::{OmsNextConfig, OmsResult};
 #[cfg(any(feature = "frontend-acp", feature = "frontend-rpc"))]
 use oms_next::runtime_stack::GoalLaunchBudget;
 #[cfg(feature = "frontend-tui")]
@@ -23,11 +16,12 @@ use oms_next::tui::{FirstSession, TuiLaunch};
     feature = "frontend-rpc"
 ))]
 use oms_next::{
-    config::{ToolPackPreset, default_data_dir},
-    mesh_options::MeshOptions,
-    profiles::profile_data_dir,
-    providers::Routing,
+    config::ToolPackPreset, mesh_options::MeshOptions, providers::Routing,
     runtime_stack::RuntimeLaunchOptions,
+};
+use oms_next::{
+    config::{OmsNextConfig, OmsResult, default_data_dir},
+    profiles::profile_data_dir,
 };
 #[cfg(feature = "frontend-tui")]
 use oms_next::{

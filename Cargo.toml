@@ -38,6 +38,7 @@ preset-local = [
     "tool-files",
 ]
 full = [
+    "a2a",
     "all-providers",
     "all-tools",
     "auth",
@@ -82,6 +83,7 @@ provider-copilot = ["auth", "dep:oms-provider-copilot"]
 
 # Opt-in Static Tools (any tool but the MCP bridge and the mesh can also be loaded from a signed store without compiling it in)
 all-tools = [
+    "a2a",
     "async-jobs",
     "mesh",
     "tool-ast",
@@ -123,8 +125,11 @@ tool-eval = ["dep:oms-tool-eval"]
 tool-interact = ["dep:oms-tool-interact"]
 async-jobs = ["dep:oms-async-jobs"]
 
+# Opt-in Agent2Agent (A2A) v1.0.1 + v0.3.0 protocol client, server, tool & mesh bridge
+a2a = ["dep:oms-a2a"]
+
 # Opt-in swarm: subagents and their channels in this process, and a zero-trust mesh with other machines
-mesh = ["dep:oms-mesh"]
+mesh = ["dep:oms-mesh", "oms-a2a?/mesh-bridge"]
 
 # Opt-in Auth, Secrets, Context Discovery, Worktrees, Memory, Observer, Stats, Middleware, Session Ops & Frontends
 auth = ["dep:oms-auth"]
@@ -191,6 +196,9 @@ oms-tool-docs = { path = "../oms-tool-docs", optional = true }
 oms-tool-eval = { path = "../oms-tool-eval", optional = true }
 oms-tool-interact = { path = "../oms-tool-interact", optional = true }
 oms-async-jobs = { path = "../oms-async-jobs", optional = true }
+
+# Optional Agent2Agent (A2A) protocol interoperability crate
+oms-a2a = { path = "../oms-a2a", optional = true, default-features = false }
 
 # Optional swarm of subagents
 oms-mesh = { path = "../oms-mesh/crates/oms-mesh", optional = true }

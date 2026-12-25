@@ -69,7 +69,7 @@ use self::{
         dispatch_store,
     },
     dispatch_ext::{
-        dispatch_anonymize, dispatch_archive, dispatch_commit, dispatch_export_html,
+        dispatch_a2a, dispatch_anonymize, dispatch_archive, dispatch_commit, dispatch_export_html,
         dispatch_import, dispatch_jobs, dispatch_schedule, dispatch_secrets, dispatch_service,
         dispatch_skills, dispatch_stats, dispatch_toks, dispatch_ttsr, dispatch_update,
         dispatch_worktree,
@@ -736,6 +736,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
         Some(Commands::Skills(args)) => {
             dispatch_skills(args, &cfg, active_profile.as_deref(), json_out)
         }
+        Some(Commands::A2a(args)) => dispatch_a2a(args).await,
     }
 }
 

@@ -47,6 +47,7 @@ pub(crate) use self::{board_identity::BoardIdentity, signed_board::sign_board};
 
 /// Names of the tools that the packs below can register.
 pub(crate) const BUILT_IN_TOOL_IDS: [&str; 44] = [
+    "a2a",
     "advise",
     "ask",
     "ast_edit",
@@ -90,7 +91,6 @@ pub(crate) const BUILT_IN_TOOL_IDS: [&str; 44] = [
     "vibe_status",
     "wait",
     "web_search",
-    "write_file",
 ];
 
 /// Metadata describing an opt-in static (and dynamically loadable) tool pack.
@@ -104,7 +104,7 @@ pub struct ToolPackInfo {
     pub description: &'static str,
 }
 
-/// Complete catalog of all 20 opt-in tool packs with compile-time presence flags.
+/// Complete catalog of all 21 opt-in tool packs with compile-time presence flags.
 pub fn all_tool_infos() -> Vec<ToolPackInfo> {
     vec![
         ToolPackInfo {
@@ -241,6 +241,13 @@ pub fn all_tool_infos() -> Vec<ToolPackInfo> {
             description: "Cross-turn async job manager, unified `wait` tool, widgets & scheduler",
         },
         ToolPackInfo {
+            short_name: "a2a",
+            feature: "a2a",
+            store_module_id: None,
+            compiled: cfg!(feature = "a2a"),
+            description: "Agent2Agent (A2A) v1.0.1 + v0.3.0 external agent client tool",
+        },
+        ToolPackInfo {
             short_name: "mesh",
             feature: "mesh",
             store_module_id: None,
@@ -287,6 +294,7 @@ fn normalize_tool_pack_name(raw: &str) -> Option<&'static str> {
             Some("interact")
         }
         "async-jobs" | "jobs" | "wait" | "scheduler" | "oms/async-jobs" => Some("async-jobs"),
+        "a2a" | "agent2agent" | "oms-a2a" => Some("a2a"),
         "mesh" | "swarm" | "oms-mesh" => Some("mesh"),
         _ => None,
     }
@@ -297,9 +305,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_tool_infos_lists_twenty_packs() {
+    fn all_tool_infos_lists_twenty_one_packs() {
         let infos = all_tool_infos();
-        assert_eq!(infos.len(), 20);
+        assert_eq!(infos.len(), 21);
         assert!(infos.iter().any(|info| info.short_name == "files"));
         assert!(infos.iter().any(|info| info.short_name == "edit"));
         assert!(infos.iter().any(|info| info.short_name == "board"));
@@ -312,11 +320,14 @@ mod tests {
         assert!(infos.iter().any(|info| info.short_name == "eval"));
         assert!(infos.iter().any(|info| info.short_name == "interact"));
         assert!(infos.iter().any(|info| info.short_name == "async-jobs"));
+        assert!(infos.iter().any(|info| info.short_name == "a2a"));
     }
 
     #[test]
     fn compiled_tools_have_a_known_name() {
         let compiled: &[&str] = &[
+            #[cfg(feature = "a2a")]
+            oms_a2a::tool::A2A_TOOL_NAME,
             #[cfg(feature = "tool-board")]
             oms_tool_board::BEADS_TOOL_ID,
             #[cfg(feature = "tool-board")]

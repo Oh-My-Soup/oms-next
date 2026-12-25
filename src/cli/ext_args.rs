@@ -346,3 +346,11 @@ pub(crate) enum SkillsSubcommands {
         force: bool,
     },
 }
+
+#[derive(Debug, Args)]
+pub(crate) struct A2aArgs {
+    /// Arguments forwarded directly to `oms-a2a` (`discover`, `verify-card`, `send`, `stream`,
+    /// `get`, `list`, `cancel`, `subscribe`, `extended-card`, `push-config`, `serve`, `bridge`).
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub(crate) args: Vec<String>,
+}

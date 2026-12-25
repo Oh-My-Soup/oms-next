@@ -53,6 +53,7 @@ ALL_TOOL_FEATURES=(
   tool-eval
   tool-interact
   async-jobs
+  a2a
   mesh
 )
 
@@ -90,7 +91,7 @@ Options:
                                   anthropic  (tui, provider-anthropic, tool-files, tool-shell)
                                   google     (tui, provider-google, tool-files)
                                   local      (tui, provider-ollama, tool-files, tool-board, memory-mnemopi)
-                                  full       (all 43 optional modules)
+                                  full       (all 44 optional modules)
   --release                     Build optimized release binary (default: fast debug build)
   --prefix <dir>                Install prefix (default: $HOME/.local)
   --non-interactive, -y, --yes  Skip interactive prompts
@@ -145,6 +146,7 @@ resolve_module_token() {
     eval|tool-eval|oms-tool-eval|oms/tool-eval) printf '%s\n' "tool-eval" ;;
     interact|ask|todo|notes|tool-interact|oms-tool-interact|oms/tool-interact) printf '%s\n' "tool-interact" ;;
     async-jobs|jobs|wait|scheduler|schedule|heartbeat|oms-async-jobs|oms/async-jobs) printf '%s\n' "async-jobs" ;;
+    a2a|agent2agent|oms-a2a) printf '%s\n' "a2a" ;;
     mesh|swarm|oms-mesh) printf '%s\n' "mesh" ;;
 
     worktree|wt|oms-worktree) printf '%s\n' "worktree" ;;
@@ -346,8 +348,8 @@ BANNER
 
   printf '\n5) Static Tools (comma-separated, `none`, or `all-tools`):\n' >&2
   printf '   files, edit, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, desktop, web,\n' >&2
-  printf '   git, forge, ast, docs, eval, interact, async-jobs, mesh\n' >&2
-  printf '   (Tip: all but mcp and mesh can also be installed dynamically from signed stores without compiling them in.)\n' >&2
+  printf '   git, forge, ast, docs, eval, interact, async-jobs, a2a, mesh\n' >&2
+  printf '   (Tip: all but mcp, a2a, and mesh can also be installed dynamically from signed stores without compiling them in.)\n' >&2
   tool_choice="$(prompt_line '   Select static tools' 'none')"
   if [ "$tool_choice" != "none" ]; then
     picked+=("$tool_choice")

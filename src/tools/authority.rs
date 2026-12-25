@@ -173,6 +173,12 @@ pub(crate) fn build_authority_layers(
                         needs_any_resource = true;
                         needs_secret_scope = true;
                     }
+                    Some("a2a") => {
+                        only_files = false;
+                        only_workspace_fs = false;
+                        flags.network_connect = true;
+                        needs_any_resource = true;
+                    }
                     Some("browser") => {
                         only_files = false;
                         only_workspace_fs = false;
