@@ -263,6 +263,8 @@ async fn stored_credential_registers_opaque_handle_in_broker_and_auto_redacts_ap
     assert_eq!(summary.credential_count, 1);
     assert_eq!(summary.providers, vec!["anthropic"]);
 
+    drop(registered.broker);
+    drop(oauth_registered);
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -375,6 +377,8 @@ async fn auth_login_pkce_and_device_code_persist_oauth_tokens_offline() {
     assert_eq!(summary.credential_count, 2);
     assert_eq!(summary.providers, vec!["github-copilot", "openai-codex"]);
 
+    drop(engine);
+    drop(store);
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -539,5 +543,6 @@ async fn oauth_broker_refreshes_expiring_token_at_startup_and_mid_session() {
         b"t1=[REDACTED] t2=[REDACTED]"
     );
 
+    drop(registered);
     fs::remove_dir_all(&dir).unwrap();
 }

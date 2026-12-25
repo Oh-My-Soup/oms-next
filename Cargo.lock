@@ -2439,7 +2439,6 @@ dependencies = [
  "oms-provider-support",
  "oms-sdk",
  "oms-wire",
- "regex",
  "serde",
  "serde_json",
 ]

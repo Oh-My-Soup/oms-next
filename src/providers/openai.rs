@@ -744,6 +744,7 @@ mod tests {
             b"leak=[REDACTED]"
         );
 
+        drop(provider);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
