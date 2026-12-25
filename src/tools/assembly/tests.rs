@@ -375,6 +375,89 @@ async fn static_file_tools_bind_workspace_root_capabilities_to_host_workspace_ha
     fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The runtime only orders two calls that name the same resource.
+#[cfg(all(feature = "tool-edit", feature = "tool-files", feature = "tool-shell"))]
+#[tokio::test]
+async fn built_in_tools_name_the_workspace_alike_so_that_edits_and_commands_conflict() {
+    let dir = std::env::temp_dir().join(format!("oms-next-ws-footprint-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    fs::create_dir_all(&dir).unwrap();
+    let session_store = open_test_session_store(&dir);
+    let store = StoreManager::new(
+        dir.clone(),
+        HostGrantStore::open_for_data_dir(&dir).unwrap(),
+    );
+    let registered = std::sync::Mutex::new(Vec::<Arc<dyn Tool>>::new());
+    let capture = |tool: Arc<dyn Tool>| {
+        registered.lock().unwrap().push(Arc::clone(&tool));
+        tool
+    };
+    let epochs = LiveEpochFence::initial();
+    let redactor = test_redactor();
+    let assembled = assemble_tools(
+        &ToolPackPreset::parse("files,edit,shell"),
+        &dir,
+        true,
+        &dir,
+        &session_store,
+        SessionId::new(1),
+        &store,
+        &ExecutionContextScope::UserGlobal,
+        PolicyEpoch::initial(),
+        &AuthorizationDomain::new("test").unwrap(),
+        CapabilitySet::unbounded(),
+        Arc::new(ConfinedFsCapBroker::new(epochs.clone())),
+        &epochs,
+        &redactor,
+        #[cfg(all(feature = "context-discovery", feature = "tool-files"))]
+        None,
+        &[],
+        false,
+        #[cfg(feature = "mesh")]
+        &[],
+        &OmsNextConfig::default(),
+        false,
+        &capture,
+    )
+    .await
+    .unwrap();
+
+    let tools = registered.into_inner().unwrap();
+    let footprint_of = |tool_id: &str, arguments| {
+        let tool = tools
+            .iter()
+            .find(|tool| tool.descriptor().tool_id == tool_id)
+            .unwrap();
+        tool.invocation_footprint(&arguments).unwrap()
+    };
+    let command = footprint_of("shell", serde_json::json!({"command": "cat notes.txt"}));
+    for root in [None, Some("workspace"), Some("workspace-root")] {
+        let mut edit_arguments = serde_json::json!({"input": ""});
+        let mut read_arguments = serde_json::json!({"path": "notes.txt"});
+        if let Some(root) = root {
+            edit_arguments["root_handle"] = root.into();
+            read_arguments["root_handle"] = root.into();
+        }
+        let edit = footprint_of("edit", edit_arguments);
+        let read = footprint_of("read_file", read_arguments);
+        for other in [&command, &read] {
+            assert!(
+                other
+                    .read_resources
+                    .iter()
+                    .any(|resource| edit.write_resources.contains(resource)),
+                "root={root:?}: {edit:?} must conflict with {other:?}"
+            );
+        }
+    }
+
+    drop(tools);
+    drop(assembled);
+    drop(store);
+    drop(session_store);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 #[cfg(feature = "tool-mcp-bridge")]
 #[test]
 fn mcp_assembly_enforces_empty_only_mcp_allowlist_and_skips_unconsented_project_mcp() {
