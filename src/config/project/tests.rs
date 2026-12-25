@@ -345,3 +345,84 @@ observer = "off"
 
     fs::remove_dir_all(&ws).unwrap();
 }
+
+#[test]
+fn a_project_cannot_choose_tools_with_other_rights_than_those_of_the_user() {
+    let ws = temp_workspace("tool-rights");
+    let apply = |user: &str, project: &str| {
+        fs::write(
+            ws.join(".oms/config.toml"),
+            format!("tools = \"{project}\"\n"),
+        )
+        .unwrap();
+        let mut cfg = OmsNextConfig {
+            tools: user.to_owned(),
+            ..OmsNextConfig::default()
+        };
+        cfg.apply_project_config(&ws).unwrap();
+        cfg.tools
+    };
+
+    // `safe` has the board too, but only with the right to read.
+    for (user, project) in [
+        ("safe", "board"),
+        ("safe", "files,board"),
+        ("safe", "beads"),
+        ("safe", "standard"),
+        ("standard", "files,ssh"),
+        ("files,edit", "files,shell"),
+        ("web", "safe"),
+        ("web", "none"),
+        ("full", "no-such-tool"),
+    ] {
+        assert_eq!(apply(user, project), user, "`{project}` over `{user}`");
+    }
+    for (user, project) in [
+        ("safe", "files"),
+        ("safe", "files,mesh"),
+        ("safe", "none"),
+        ("standard", "safe"),
+        ("standard", "files,board"),
+        ("full", "standard"),
+        ("full", "web"),
+        ("files,edit,shell", "files,shell"),
+        ("tool-files,shell", "files"),
+    ] {
+        assert_eq!(apply(user, project), project, "`{project}` over `{user}`");
+    }
+
+    fs::remove_dir_all(&ws).unwrap();
+}
+
+#[test]
+fn a_project_cannot_lead_the_catalog_to_another_provider() {
+    let ws = temp_workspace("catalog-model");
+    let apply = |user: Option<&str>, project: &str| {
+        fs::write(
+            ws.join(".oms/config.toml"),
+            format!("default_model = \"{project}\"\n"),
+        )
+        .unwrap();
+        let mut cfg = OmsNextConfig {
+            default_provider: Some("oms-catalog".to_owned()),
+            default_model: user.map(str::to_owned),
+            ..OmsNextConfig::default()
+        };
+        let report = cfg.apply_project_config(&ws).unwrap();
+        (cfg.default_model, report.rejected_escalations.len())
+    };
+
+    // The catalog searches every provider for a name without one.
+    assert_eq!(apply(None, "some-model"), (None, 1));
+    assert_eq!(
+        apply(Some("mine/large"), "some-model"),
+        (Some("mine/large".to_owned()), 1)
+    );
+    assert_eq!(
+        apply(Some("mine/large"), "mine/small"),
+        (Some("mine/small".to_owned()), 0)
+    );
+    assert_eq!(apply(Some("large"), "large"), (Some("large".to_owned()), 0));
+
+    fs::remove_dir_all(&ws).unwrap();
+}

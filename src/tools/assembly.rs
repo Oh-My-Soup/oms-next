@@ -194,7 +194,7 @@ pub(crate) fn planned_tool_ids(
     ids.into_iter().collect()
 }
 
-fn requested_tool_packs(
+pub(crate) fn requested_tool_packs(
     preset: &ToolPackPreset,
     skipped_notices: &mut Vec<String>,
 ) -> Vec<&'static str> {

@@ -14,8 +14,8 @@
 //! - `shell_sandbox = "off"` and `browser_public_subresources = true` are ALWAYS blocked when
 //!   they would weaken the user's policy.
 //! - `denied_tools` and `restricted_paths` only UNION (add restrictions; never remove user rules).
-//! - `mode` and `tools` only narrow (never escalate `plan`/`explore` -> `normal`, or narrow tool
-//!   packs to broader packs).
+//! - `mode` and `tools` only narrow (never escalate `plan`/`explore` -> `normal`, or change the tool
+//!   pack to one with other packs or more rights).
 //! - Symlinks escaping the workspace and oversized files (`> MAX_PROJECT_CONFIG_BYTES`) fail
 //!   closed (`CS-34`, `CS-37`, `CS-48`).
 
@@ -35,7 +35,11 @@ use super::{
     ApprovalModeChoice, ExecutionModeChoice, MemoryBackendChoice, ObserverChoice, OmsNextConfig,
     OmsResult, ShellSandboxChoice, ToolPackPreset, is_in_workspace_with_allow_home, resolve_path,
 };
-use crate::tool_config::{DebugAdapterConfig, LanguageServerConfig};
+use crate::{
+    runtime_stack::workspace_handle,
+    tool_config::{DebugAdapterConfig, LanguageServerConfig},
+    tools::{build_authority_layers, requested_tool_packs},
+};
 
 /// Relative path of the optional project-local configuration file inside a workspace.
 const PROJECT_CONFIG_REL_PATH: &str = ".oms/config.toml";
@@ -348,52 +352,28 @@ const fn mode_strictness(mode: ExecutionModeChoice) -> u8 {
     }
 }
 
-const fn tool_preset_rank(preset: &ToolPackPreset) -> Option<u8> {
-    match preset {
-        ToolPackPreset::None => Some(0),
-        ToolPackPreset::Safe => Some(1),
-        ToolPackPreset::Standard => Some(2),
-        ToolPackPreset::Full => Some(3),
-        ToolPackPreset::Custom(_) => None,
-    }
-}
-
 fn is_narrower_tool_pack(current: &ToolPackPreset, requested: &ToolPackPreset) -> bool {
-    if requested == &ToolPackPreset::None || requested == current {
+    if requested == current {
         return true;
     }
-    match (tool_preset_rank(current), tool_preset_rank(requested)) {
-        (Some(cur_rank), Some(req_rank)) => req_rank <= cur_rank,
-        (Some(3), None) => true, // Custom is strictly narrower than Full.
-        (Some(2), None) => {
-            if let ToolPackPreset::Custom(items) = requested {
-                items.iter().all(|item| {
-                    matches!(item.as_str(), "files" | "edit" | "board" | "shell" | "mesh")
-                })
-            } else {
-                false
-            }
-        }
-        (Some(1), None) => {
-            if let ToolPackPreset::Custom(items) = requested {
-                items
-                    .iter()
-                    .all(|item| matches!(item.as_str(), "files" | "board" | "mesh"))
-            } else {
-                false
-            }
-        }
-        (None, None) => {
-            if let (ToolPackPreset::Custom(cur), ToolPackPreset::Custom(req)) = (current, requested)
-            {
-                let cur_set: BTreeSet<&str> = cur.iter().map(String::as_str).collect();
-                req.iter().all(|item| cur_set.contains(item.as_str()))
-            } else {
-                false
-            }
-        }
-        _ => false,
+    let Ok(workspace) = workspace_handle() else {
+        return false;
+    };
+
+    let allowed_packs = requested_tool_packs(current, &mut Vec::new());
+    let mut unknown_packs = Vec::new();
+    let has_only_allowed_packs = requested_tool_packs(requested, &mut unknown_packs)
+        .iter()
+        // A build without `mesh` leaves it out of the presets.
+        .all(|pack| allowed_packs.contains(pack) || (*pack == "mesh" && !cfg!(feature = "mesh")));
+    if !has_only_allowed_packs || !unknown_packs.is_empty() {
+        return false;
     }
+
+    // The names do not decide alone: `board` may write if it is named, but not as a part of `safe`.
+    let rights =
+        |preset: &ToolPackPreset| build_authority_layers(&workspace, preset, true).effective();
+    rights(requested).subset_of(&rights(current))
 }
 
 fn merge_sanitized_overlay(
@@ -679,7 +659,7 @@ fn merge_sanitized_overlay(
                 report,
                 "tools",
                 format!(
-                    "project config cannot broaden tool pack from `{}` to `{}` (R13)",
+                    "project config cannot change the tool pack from `{}` to `{}`, which allows something else (R13)",
                     current.to_config_text(),
                     requested.to_config_text()
                 ),
@@ -751,14 +731,16 @@ fn merge_sanitized_overlay(
                     !prefix.eq_ignore_ascii_case(current_provider)
                 }
             } else {
-                false
+                // The catalog looks for such a name in all of its providers.
+                current_provider.eq_ignore_ascii_case("oms-catalog")
+                    && cfg.default_model.as_deref() != Some(model.as_str())
             };
             if model_switches_provider {
                 reject(
                     report,
                     "default_model",
                     format!(
-                        "project config `default_model = \"{model}\"` targets a different provider than `{current_provider}` (R13/R19)"
+                        "project config `default_model = \"{model}\"` can lead to another provider than the one the user chose with `{current_provider}` (R13/R19)"
                     ),
                 );
             } else if cfg.default_model.as_deref() != Some(model.as_str()) {

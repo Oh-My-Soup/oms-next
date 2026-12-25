@@ -82,21 +82,18 @@ fn safe_data_dir_for_workspace(
     default_data_dir()
 }
 
-/// Resolve the host data directory from explicit `--data-dir`, then user-level `cfg.data_dir`
-/// (already stripped if the config file lives inside `workspace`), then default XDG/AppData.
-fn data_dir_for_config(explicit: Option<PathBuf>, cfg: &OmsNextConfig) -> OmsResult<PathBuf> {
-    if let Some(dir) = explicit {
-        return Ok(dir);
-    }
-    if let Some(configured) = cfg
-        .data_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        return Ok(PathBuf::from(configured));
-    }
-    default_data_dir()
+/// The data directory for a command that writes a credential. Fails if tools that work in the
+/// current directory could read it (`R13`/`R19`), as a session there would.
+fn credential_data_dir(
+    explicit: Option<PathBuf>,
+    cfg: &OmsNextConfig,
+    config_path: Option<&Path>,
+) -> OmsResult<PathBuf> {
+    let workspace = default_workspace();
+    let is_explicit = explicit.is_some();
+    let dir = safe_data_dir_for_workspace(explicit, cfg, config_path, &workspace)?;
+    resolve_workspace_policy(&workspace, &dir, is_explicit)?;
+    Ok(dir)
 }
 
 /// Enforce `R13`/`R19` workspace trust boundaries on `cfg`: sanitize if the user `--config`
@@ -267,11 +264,15 @@ fn session_by_id(id: Option<NonZeroU64>) -> SessionRequest {
 fn build_launch_options_from_run(
     args: &RunArgs,
     cfg: &OmsNextConfig,
+    config_path: Option<&Path>,
 ) -> OmsResult<RuntimeLaunchOptions> {
     let explicit_data_dir = args.data_dir.is_some();
+    let workspace = args.workspace.clone().unwrap_or_else(default_workspace);
+    let data_dir =
+        safe_data_dir_for_workspace(args.data_dir.clone(), cfg, config_path, &workspace)?;
     Ok(RuntimeLaunchOptions {
-        workspace: args.workspace.clone().unwrap_or_else(default_workspace),
-        data_dir: data_dir_for_config(args.data_dir.clone(), cfg)?,
+        workspace,
+        data_dir,
         explicit_data_dir,
         session_id: None,
         branch_id: None,
@@ -386,6 +387,14 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
         Some(path) => OmsNextConfig::load_from_path(path)?,
         None => OmsNextConfig::load_default()?,
     };
+    let host_data_dir = |explicit: Option<PathBuf>| {
+        safe_data_dir_for_workspace(
+            explicit,
+            &cfg,
+            config_override.as_deref(),
+            &default_workspace(),
+        )
+    };
 
     let runs_a_session = matches!(
         cli.command,
@@ -450,7 +459,12 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
         Some(Commands::Doctor(args)) => {
             let workspace = args.workspace.unwrap_or_else(default_workspace);
             apply_workspace_config_guards(&mut cfg, config_override.as_deref(), &workspace)?;
-            let data_dir = data_dir_for_config(args.data_dir, &cfg)?;
+            let data_dir = safe_data_dir_for_workspace(
+                args.data_dir,
+                &cfg,
+                config_override.as_deref(),
+                &workspace,
+            )?;
             run_doctor(
                 &cfg,
                 config_override.as_deref(),
@@ -462,7 +476,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
         Some(Commands::Run(args)) => {
             let workspace = args.workspace.clone().unwrap_or_else(default_workspace);
             apply_workspace_config_guards(&mut cfg, config_override.as_deref(), &workspace)?;
-            let mut opts = build_launch_options_from_run(&args, &cfg)?;
+            let mut opts = build_launch_options_from_run(&args, &cfg, config_override.as_deref())?;
             let request = if args.continue_last {
                 SessionRequest::Latest
             } else {
@@ -475,11 +489,11 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
         Some(Commands::Providers) => run_providers_cmd(&cfg, json_out),
         Some(Commands::Auth { command }) => match command {
             AuthCommands::Status { data_dir } => {
-                let dir = data_dir_for_config(data_dir, &cfg)?;
+                let dir = host_data_dir(data_dir)?;
                 run_auth_status_cmd(&dir, json_out)
             }
             AuthCommands::List { data_dir, provider } => {
-                let dir = data_dir_for_config(data_dir, &cfg)?;
+                let dir = host_data_dir(data_dir)?;
                 run_auth_list_cmd(&dir, provider.as_deref(), json_out)
             }
             AuthCommands::Login {
@@ -487,7 +501,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 data_dir,
                 callback_port,
             } => {
-                let dir = data_dir_for_config(data_dir, &cfg)?;
+                let dir = credential_data_dir(data_dir, &cfg, config_override.as_deref())?;
                 run_auth_login_cmd(&dir, &provider, callback_port, json_out).await
             }
             AuthCommands::Add {
@@ -496,7 +510,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 api_key_env,
                 label,
             } => {
-                let dir = data_dir_for_config(data_dir, &cfg)?;
+                let dir = credential_data_dir(data_dir, &cfg, config_override.as_deref())?;
                 run_auth_add_cmd(
                     &dir,
                     &provider,
@@ -506,7 +520,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 )
             }
             AuthCommands::Remove { id, data_dir } => {
-                let dir = data_dir_for_config(data_dir, &cfg)?;
+                let dir = host_data_dir(data_dir)?;
                 run_auth_remove_cmd(&dir, id, json_out)
             }
         },
@@ -623,7 +637,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 version,
                 context,
             } => {
-                let dir = data_dir_for_config(data_dir, &cfg)?;
+                let dir = host_data_dir(data_dir)?;
                 run_store_grant(
                     &dir,
                     store_root.as_deref(),
@@ -644,7 +658,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 module,
                 context,
             } => {
-                let dir = data_dir_for_config(data_dir, &cfg)?;
+                let dir = host_data_dir(data_dir)?;
                 run_store_revoke(&dir, &module, &context, json_out)
             }
             StoreCommands::Install {
@@ -657,7 +671,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 context,
                 allow_ungranted,
             } => {
-                let dir = data_dir_for_config(data_dir, &cfg)?;
+                let dir = host_data_dir(data_dir)?;
                 run_store_install(
                     &module_id,
                     &dir,
@@ -676,11 +690,11 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 data_dir,
                 context,
             } => {
-                let dir = data_dir_for_config(data_dir, &cfg)?;
+                let dir = host_data_dir(data_dir)?;
                 run_store_verify(&module_id, &dir, &context, json_out)
             }
             StoreCommands::Profile { data_dir, context } => {
-                let dir = data_dir_for_config(data_dir, &cfg)?;
+                let dir = host_data_dir(data_dir)?;
                 run_profile_show(&dir, &context, json_out)
             }
         },
@@ -690,7 +704,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 limit,
                 offset,
             } => {
-                let dir = data_dir_for_config(data_dir, &cfg)?;
+                let dir = host_data_dir(data_dir)?;
                 run_session_list(&dir, limit, offset, json_out).await
             }
             SessionCommands::ImportV3 {
@@ -698,7 +712,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 jsonl,
                 session_id,
             } => {
-                let dir = data_dir_for_config(data_dir, &cfg)?;
+                let dir = host_data_dir(data_dir)?;
                 run_session_import_v3(&dir, &jsonl, session_id, json_out)
             }
             SessionCommands::ExportV4 {
@@ -706,11 +720,11 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 session_id,
                 out,
             } => {
-                let dir = data_dir_for_config(data_dir, &cfg)?;
+                let dir = host_data_dir(data_dir)?;
                 run_session_export_v4(&dir, session_id, out.as_deref(), json_out)
             }
             SessionCommands::ImportV4 { data_dir, jsonl } => {
-                let dir = data_dir_for_config(data_dir, &cfg)?;
+                let dir = host_data_dir(data_dir)?;
                 run_session_import_v4(&dir, &jsonl, json_out)
             }
             SessionCommands::Move {

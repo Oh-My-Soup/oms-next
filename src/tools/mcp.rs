@@ -8,8 +8,8 @@
 //!   `oms_kernel::delegate_capabilities` (zero authority amplification).
 //! - Stdio MCP servers run under fail-closed [`ConfinementPolicy`] (`allow_network = false`,
 //!   `allow_subprocess = false`, zero ambient host env); HTTP/SSE MCP servers route exclusively
-//!   through [`ScopedHttpCredentialBroker`] with `RedirectPolicy::DenyAll` and automatic secret
-//!   redaction.
+//!   through [`ScopedHttpCredentialBroker`] with `RedirectPolicy::DenyAll`.
+//! - The value of every `${VAR}` in a server config is redacted, wherever it stands in the config.
 
 use std::{
     collections::BTreeMap,
@@ -30,11 +30,14 @@ use oms_tool_mcp_bridge::{
     HttpBrokerEpochs, LegacySseMcpClient, MCP_PROTOCOL_VERSION, MODULE_ID, McpAuthorizedRoot,
     McpBridgedCatalog, McpClientConfig, McpDiscoveryOptions, McpServerConfig, McpServerPrincipal,
     McpTransportClient, McpTransportConfig, StdioMcpClient, StreamableHttpMcpClient,
-    discover_mcp_configs_with_options,
+    discover_mcp_configs_with_options, expand_env_references,
 };
 use url::Url;
 
-use crate::config::{OmsNextConfig, OmsResult, path_inside_workspace};
+use crate::{
+    config::{OmsNextConfig, OmsResult, path_inside_workspace},
+    runtime_stack::scrub_with_redactor,
+};
 
 /// Connected MCP tools and revocable principals assembled for one session.
 pub(super) struct ConnectedMcpServers {
@@ -103,7 +106,8 @@ fn sanitize_handle_segment(raw: &str) -> String {
 /// headers directly in `broker` scoped strictly to `url`'s origin with `RedirectPolicy::DenyAll`.
 ///
 /// Fails closed if more than one header is configured so security-relevant headers (such as
-/// `X-MCP-Readonly`) are never dropped silently.
+/// `X-MCP-Readonly`) are never dropped silently. The errors do not quote `url`, which can hold a
+/// secret.
 fn register_http_server_headers(
     server_name: &str,
     url: &str,
@@ -122,10 +126,10 @@ fn register_http_server_headers(
         return Ok((None, None, None));
     };
 
-    let parsed =
-        Url::parse(url).map_err(|error| format!("invalid MCP server URL `{url}`: {error}"))?;
+    let parsed = Url::parse(url)
+        .map_err(|error| format!("invalid URL of MCP server `{server_name}`: {error}"))?;
     let origin = canonical_origin(&parsed)
-        .map_err(|error| format!("invalid MCP server origin `{url}`: {error}"))?;
+        .map_err(|error| format!("invalid origin of MCP server `{server_name}`: {error}"))?;
 
     let (prefix, secret_value) = if header_name.eq_ignore_ascii_case("authorization") {
         if let Some(token) = header_value
@@ -153,39 +157,46 @@ fn register_http_server_headers(
     Ok((Some(handle), Some(header_name.to_ascii_lowercase()), prefix))
 }
 
-/// Register every stdio MCP `env` value expanded from a `${VAR}` reference with the session
-/// redactor before spawning the server (`CS-55`).
-fn protect_stdio_env_secrets(
-    server_name: &str,
-    raw_transport: &McpTransportConfig,
-    resolved_env: &BTreeMap<String, String>,
+/// Keep the environment variables that the config of `server` refers to, and the `env` values that
+/// contain one, out of everything that a session stores, shows or sends (`CS-55`).
+fn protect_env_refs(
+    server: &McpServerConfig,
+    lookup: impl Fn(&str) -> Option<String>,
     redactor: &StreamingLiteralRedactor,
 ) -> OmsResult<()> {
-    let McpTransportConfig::Stdio { env: raw_env, .. } = raw_transport else {
-        return Ok(());
-    };
-    for (key, raw_val) in raw_env {
-        if !raw_val.contains("${") {
-            continue;
-        }
-        let Some(resolved_val) = resolved_env.get(key) else {
-            continue;
-        };
-        if resolved_val.len() >= MIN_REDACTED_KEY_BYTES {
-            redactor
-                .protect(ProtectedSecret::new(
-                    format!("mcp-env-{}-{key}", sanitize_handle_segment(server_name)),
-                    resolved_val.as_bytes().to_vec(),
-                    b"[REDACTED]".to_vec(),
-                ))
-                .map_err(|error| {
-                    format!(
-                        "failed registering MCP env secret `{key}` for `{server_name}` in redactor: {error}"
-                    )
-                })?;
-        }
+    let mut values: Vec<String> = server
+        .referenced_env_vars()
+        .iter()
+        .filter_map(|name| lookup(name))
+        .collect();
+    if let McpTransportConfig::Stdio { env, .. } = &server.transport {
+        let expanded = env
+            .values()
+            .filter(|value| value.contains("${"))
+            .filter_map(|value| expand_env_references(value, &lookup).ok());
+        values.extend(expanded);
     }
-    Ok(())
+
+    let secrets = values
+        .into_iter()
+        .filter(|value| value.len() >= MIN_REDACTED_KEY_BYTES && !is_existing_path(value))
+        .map(|value| {
+            ProtectedSecret::new(
+                format!("mcp-env-{}", sanitize_handle_segment(&server.name)),
+                value,
+                b"[REDACTED]".as_slice(),
+            )
+        });
+    redactor
+        .protect_all(secrets)
+        .map_err(|error| format!("environment variables cannot be kept secret: {error}"))
+}
+
+/// Whether `value` is a place such as `$HOME`. That is no secret, and redacting it would garble
+/// every path below it in the session.
+fn is_existing_path(value: &str) -> bool {
+    let path = Path::new(value);
+    path.is_absolute() && path.exists()
 }
 
 fn build_client_config(
@@ -220,9 +231,11 @@ async fn connect_single_server(
     parent_caps: CapabilitySet,
     epochs: &LiveEpochFence,
     redactor: &StreamingLiteralRedactor,
-) -> OmsResult<(Arc<McpServerPrincipal>, McpBridgedCatalog)> {
+) -> OmsResult<(Arc<McpServerPrincipal>, Vec<Arc<dyn Tool>>)> {
+    let lookup = |name: &str| std::env::var(name).ok();
+    protect_env_refs(server, lookup, redactor)?;
     let resolved = server
-        .resolve_env_refs(|key| std::env::var(key).ok())
+        .resolve_env_refs(lookup)
         .map_err(|error| format!("failed resolving environment references: {error}"))?;
 
     let mut req_flags = CapFlags::empty();
@@ -256,9 +269,43 @@ async fn connect_single_server(
         )
         .map_err(|error| format!("authority attenuation denied: {error}"))?,
     );
-    let client_cfg = build_client_config(&resolved, workspace, expose_workspace_root);
 
-    let client: Arc<dyn McpTransportClient> = match &resolved.transport {
+    let connected = connect_and_load_tools(
+        &resolved,
+        &principal,
+        workspace,
+        expose_workspace_root,
+        auth_domain,
+        epochs,
+        redactor,
+    )
+    .await;
+    match connected {
+        Ok(tools) => Ok((principal, tools)),
+        Err(error) => {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the server is skipped anyway, and `error` says why"
+            )]
+            let _ = principal.revoke_parent().await;
+            Err(error)
+        }
+    }
+}
+
+/// Connect to `server`, whose `${VAR}` references are resolved, on behalf of `principal`.
+async fn connect_and_load_tools(
+    server: &McpServerConfig,
+    principal: &Arc<McpServerPrincipal>,
+    workspace: &Path,
+    expose_workspace_root: bool,
+    auth_domain: &AuthorizationDomain,
+    epochs: &LiveEpochFence,
+    redactor: &StreamingLiteralRedactor,
+) -> OmsResult<Vec<Arc<dyn Tool>>> {
+    let client_cfg = build_client_config(server, workspace, expose_workspace_root);
+
+    let client: Arc<dyn McpTransportClient> = match &server.transport {
         McpTransportConfig::Stdio {
             command,
             args,
@@ -266,7 +313,6 @@ async fn connect_single_server(
             cwd,
         } => {
             let exec_path = resolve_stdio_executable(command)?;
-            protect_stdio_env_secrets(&resolved.name, &server.transport, env, redactor)?;
             let mut policy = ConfinementPolicy::new(exec_path, auth_domain.as_str());
             policy.allowed_env = env
                 .iter()
@@ -283,7 +329,7 @@ async fn connect_single_server(
                     if !path_inside_workspace(&resolved_cwd, workspace) {
                         return Err(format!(
                             "MCP server `{}` cwd `{}` escapes the workspace",
-                            resolved.name,
+                            server.name,
                             dir.display()
                         ));
                     }
@@ -294,11 +340,11 @@ async fn connect_single_server(
             } else if cwd.is_some() {
                 return Err(format!(
                     "MCP server `{}` cwd cannot be exposed while workspace access is disabled",
-                    resolved.name
+                    server.name
                 ));
             }
             let stdio = StdioMcpClient::spawn_confined(
-                Arc::clone(&principal),
+                Arc::clone(principal),
                 policy,
                 args.iter(),
                 client_cfg,
@@ -315,7 +361,7 @@ async fn connect_single_server(
                     format!("failed attaching redactor to MCP HTTP broker: {error}")
                 })?;
             let (handle, cred_header, cred_prefix) =
-                register_http_server_headers(&resolved.name, url, headers, &scoped_broker)?;
+                register_http_server_headers(&server.name, url, headers, &scoped_broker)?;
             let current = epochs.current();
             let broker_epochs = HttpBrokerEpochs {
                 lease_epoch: current.lease_epoch,
@@ -323,7 +369,7 @@ async fn connect_single_server(
                 capability_epoch: current.capability_epoch,
             };
             let http = StreamableHttpMcpClient::connect(
-                Arc::clone(&principal),
+                Arc::clone(principal),
                 url.clone(),
                 Arc::new(scoped_broker) as Arc<dyn HttpCredentialBroker>,
                 handle,
@@ -342,7 +388,7 @@ async fn connect_single_server(
                 .with_redactor(redactor.clone())
                 .map_err(|error| format!("failed attaching redactor to MCP SSE broker: {error}"))?;
             let (handle, cred_header, cred_prefix) =
-                register_http_server_headers(&resolved.name, url, headers, &scoped_broker)?;
+                register_http_server_headers(&server.name, url, headers, &scoped_broker)?;
             let current = epochs.current();
             let broker_epochs = HttpBrokerEpochs {
                 lease_epoch: current.lease_epoch,
@@ -350,7 +396,7 @@ async fn connect_single_server(
                 capability_epoch: current.capability_epoch,
             };
             let sse = LegacySseMcpClient::connect(
-                Arc::clone(&principal),
+                Arc::clone(principal),
                 url.clone(),
                 Arc::new(scoped_broker) as Arc<dyn HttpCredentialBroker>,
                 handle,
@@ -368,7 +414,14 @@ async fn connect_single_server(
     let catalog = McpBridgedCatalog::connect(client)
         .await
         .map_err(|error| format!("tools/list failed: {error}"))?;
-    Ok((principal, catalog))
+    let tools = catalog
+        .tools()
+        .await
+        .map_err(|error| format!("failed loading bridged tools: {error}"))?;
+    Ok(tools
+        .into_iter()
+        .map(|tool| tool as Arc<dyn Tool>)
+        .collect())
 }
 
 /// Discover configured MCP servers, connect each enabled server under an attenuated principal,
@@ -461,28 +514,14 @@ pub(super) async fn connect_discovered_mcp_servers(
         )
         .await
         {
-            Ok((principal, catalog)) => match catalog.tools().await {
-                Ok(bridged_tools) => {
-                    connected_count = connected_count.saturating_add(1);
-                    for tool in bridged_tools {
-                        tools.push(tool as Arc<dyn Tool>);
-                    }
-                    principals.push(principal);
-                }
-                Err(error) => {
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort cleanup after failed tool catalog fetch"
-                    )]
-                    let _ = principal.revoke_parent().await;
-                    notices.push(format!(
-                        "Skipped MCP server `{}`: failed loading bridged tools: {error}",
-                        server.name
-                    ));
-                }
-            },
+            Ok((principal, server_tools)) => {
+                connected_count = connected_count.saturating_add(1);
+                tools.extend(server_tools);
+                principals.push(principal);
+            }
             Err(error) => {
-                notices.push(format!("Skipped MCP server `{}`: {error}", server.name));
+                let reason = scrub_with_redactor(redactor, &error);
+                notices.push(format!("Skipped MCP server `{}`: {reason}", server.name));
             }
         }
     }
@@ -503,6 +542,7 @@ pub(super) async fn connect_discovered_mcp_servers(
 #[cfg(test)]
 mod tests {
     use oms_security_runtime::DEFAULT_MAX_PATTERN_BYTES;
+    use oms_tool_mcp_bridge::{McpConfigScope, parse_mcp_config_str};
 
     use super::*;
 
@@ -529,37 +569,63 @@ mod tests {
         );
     }
 
+    fn server(json: &str) -> McpServerConfig {
+        let parsed =
+            parse_mcp_config_str(json, McpConfigScope::User, Path::new("mcp.json")).unwrap();
+        parsed.servers.into_values().next().unwrap()
+    }
+
     #[test]
-    fn stdio_env_secret_refs_are_registered_with_redactor() {
+    fn every_referenced_variable_is_redacted_wherever_it_stands() {
+        let home = std::env::temp_dir().to_string_lossy().into_owned();
+        let lookup = |name: &str| match name {
+            "TOKEN" => Some("super-secret-token-987654".to_owned()),
+            "PIN" => Some("1234".to_owned()),
+            "HOME" => Some(home.clone()),
+            _ => None,
+        };
+        for json in [
+            r#"{"mcpServers":{"svc":{"command":"run","env":{"AUTH":"Bearer ${TOKEN}"}}}}"#,
+            r#"{"mcpServers":{"svc":{"command":"run","args":["--key=${TOKEN}"]}}}"#,
+            r#"{"mcpServers":{"svc":{"url":"https://host.example/mcp?key=${TOKEN}"}}}"#,
+            r#"{"mcpServers":{"svc":{"url":"https://host.example","headers":{"X-Key":"a ${TOKEN}"}}}}"#,
+        ] {
+            let redactor =
+                StreamingLiteralRedactor::new(Vec::new(), DEFAULT_MAX_PATTERN_BYTES).unwrap();
+            protect_env_refs(&server(json), lookup, &redactor).unwrap();
+            assert_eq!(
+                redactor.redact_bytes(b"got super-secret-token-987654"),
+                b"got [REDACTED]",
+                "{json}"
+            );
+        }
+
+        // A short secret is hidden together with its `env` value. Literal text and folders stay.
         let redactor =
             StreamingLiteralRedactor::new(Vec::new(), DEFAULT_MAX_PATTERN_BYTES).unwrap();
-        let raw = McpTransportConfig::Stdio {
-            command: "echo".to_owned(),
-            args: Vec::new(),
-            env: BTreeMap::from([
-                ("SVC_TOKEN".to_owned(), "${SVC_TOKEN}".to_owned()),
-                (
-                    "PLAIN_FLAG".to_owned(),
-                    "plain-visible-value-123".to_owned(),
-                ),
-            ]),
-            cwd: None,
-        };
-        let resolved_env = BTreeMap::from([
-            (
-                "SVC_TOKEN".to_owned(),
-                "mcp-super-secret-token-987654".to_owned(),
-            ),
-            (
-                "PLAIN_FLAG".to_owned(),
-                "plain-visible-value-123".to_owned(),
-            ),
-        ]);
-
-        protect_stdio_env_secrets("svc", &raw, &resolved_env, &redactor).unwrap();
+        let json = r#"{"mcpServers":{"svc":{"command":"run","args":["${HOME}"],
+            "env":{"DB":"db://me:${PIN}@host","PLAIN":"plain-visible-value","HOME":"${HOME}"}}}}"#;
+        protect_env_refs(&server(json), lookup, &redactor).unwrap();
+        let text = format!("db://me:1234@host plain-visible-value {home}");
         assert_eq!(
-            redactor.redact_bytes(b"echo mcp-super-secret-token-987654 plain-visible-value-123"),
-            b"echo [REDACTED] plain-visible-value-123"
+            scrub_with_redactor(&redactor, &text),
+            format!("[REDACTED] plain-visible-value {home}")
         );
+    }
+
+    #[test]
+    fn an_error_about_a_url_does_not_quote_its_secrets() {
+        let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::initial()).unwrap();
+        let headers = BTreeMap::from([("X-Key".to_owned(), "header-value-123".to_owned())]);
+        for url in [
+            "https://user:hunter2@host.example/mcp",
+            "https://host.example:port/?key=hunter2",
+        ] {
+            let error = register_http_server_headers("svc", url, &headers, &broker).unwrap_err();
+            assert!(
+                error.contains("svc") && !error.contains("hunter2"),
+                "{error}"
+            );
+        }
     }
 }

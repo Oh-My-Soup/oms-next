@@ -346,7 +346,7 @@ pub(crate) enum AuthCommands {
     },
     /// Authenticate with a provider using OAuth 2.0 (PKCE or Device Code) and save encrypted tokens in `agent.db` (requires `auth`).
     Login {
-        /// Provider identifier (`anthropic`, `openai-codex`/`codex`, `github-copilot`/`copilot`, `google`, `openrouter`, `xai`).
+        /// Provider identifier (`anthropic`, `openai-codex`/`codex`, `github-copilot`/`copilot`, `openrouter`, `xai`).
         provider: String,
         /// Local OMS host data directory (defaults to configured `data_dir` or `~/.local/share/oms-next`).
         #[arg(long)]

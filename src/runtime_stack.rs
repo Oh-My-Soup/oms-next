@@ -683,6 +683,7 @@ async fn try_build_runtime_stack(
                         Some(crate::context_discovery::build_context_uri_resolver(
                             discovered.skills,
                             discovered.rules,
+                            discovered.restricted,
                         ));
                 }
                 discovered.combined_instructions
