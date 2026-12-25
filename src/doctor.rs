@@ -199,6 +199,10 @@ struct FrontendsSlotReport {
 }
 
 #[derive(Debug, Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "JSON diagnostic report exposes one boolean per optional extension crate"
+)]
 struct ExtensionsReport {
     worktree_compiled: bool,
     secrets_compiled: bool,

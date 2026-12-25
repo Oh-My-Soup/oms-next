@@ -66,6 +66,7 @@ pub(crate) use self::{
 use crate::mesh_host::{Agent, MainMember};
 use crate::{
     config::{self, ExecutionModeChoice, OmsNextConfig, OmsResult},
+    daemon_client::DaemonSessionLease,
     mesh_options::MeshSettings,
     providers::{self, ResolvedProviderSpec, Routing, ThinkingDeltaHook},
     tool_processes::ToolProcesses,
@@ -147,6 +148,7 @@ pub(crate) struct ActiveRuntimeStack {
     pub tool_host: ToolHost,
     tool_processes: ToolProcesses,
     observer: ObserverConnection,
+    daemon_lease: Option<DaemonSessionLease>,
     pub provider_spec: ResolvedProviderSpec,
     /// For the options of the next runtime of this session, so that it runs on the same target.
     #[cfg_attr(
@@ -280,6 +282,9 @@ impl ActiveRuntimeStack {
         }
         if let Err(err) = self.tool_processes.end_session(self.session_id).await {
             report.errors.push(err);
+        }
+        if let Some(lease) = self.daemon_lease.take() {
+            lease.release().await;
         }
     }
 }
@@ -439,6 +444,12 @@ fn render_system_instructions(
         ExecutionModeChoice::Explore => {
             " Execution mode is EXPLORE (read-only reconnaissance; inspect before mutating)."
         }
+        ExecutionModeChoice::Goal => {
+            " Execution mode is GOAL (autonomous goal-driven execution within configured budgets)."
+        }
+        ExecutionModeChoice::Prewalk => {
+            " Execution mode is PREWALK (read-only planning pass before approved execution handoff)."
+        }
     };
     let goal_clause = goal
         .map(str::trim)
@@ -578,18 +589,15 @@ async fn try_build_runtime_stack(
         .clone()
         .unwrap_or_else(|| cfg.tool_pack());
     let ws_handle = workspace_handle()?;
-    let authority_layers = match mode {
-        ExecutionModeChoice::Plan | ExecutionModeChoice::Explore => {
-            tools::readonly_fs_authority_layers(expose_workspace_root)
-        }
-        ExecutionModeChoice::Normal => {
-            tools::build_authority_layers(&ws_handle, &preset, expose_workspace_root)
-        }
+    let authority_layers = if mode.is_read_only() {
+        tools::readonly_fs_authority_layers(expose_workspace_root)
+    } else {
+        tools::build_authority_layers(&ws_handle, &preset, expose_workspace_root)
     };
     #[cfg(feature = "mesh")]
     let authority_layers = role.authority(authority_layers, &preset);
     let allow_broker_write = expose_workspace_root
-        && mode == ExecutionModeChoice::Normal
+        && !mode.is_read_only()
         && authority_layers.effective().flags.fs_write;
 
     let fs_broker = Arc::new(ConfinedFsCapBroker::new(epochs.clone()));
@@ -607,8 +615,24 @@ async fn try_build_runtime_stack(
         fs_broker.register_root(workspace_root);
     }
 
-    // 4. Allocate or resume durable `(session_id, branch_id)`.
+    // 4. Allocate or resume durable `(session_id, branch_id)` and engine ID.
     let (session_id, branch_id, should_recover) = choose_session(&session_store, opts).await?;
+    let engine_id = session_store
+        .allocate_engine_id()
+        .map_err(|error| format!("failed allocating an engine ID: {error}"))?;
+
+    // 4b. Claim an optional coordination lease from `oms-daemon` (fail-closed when
+    //     `OMS_DAEMON_SOCKET` is explicitly configured; best-effort otherwise).
+    let explicit_daemon_socket = std::env::var_os("OMS_DAEMON_SOCKET").map(PathBuf::from);
+    let daemon_auto_spawn = std::env::var("OMS_DAEMON_AUTO_SPAWN")
+        .is_ok_and(|val| matches!(val.trim(), "1" | "true" | "TRUE" | "yes"));
+    let daemon_lease = DaemonSessionLease::try_claim(
+        explicit_daemon_socket.as_deref(),
+        session_id,
+        engine_id,
+        daemon_auto_spawn,
+    )
+    .await?;
 
     // 5. Resolve & construct active Slot 1 provider behind scoped credential broker.
     let resolved = providers::resolve_target(cfg, opts, Some(&epochs))?;
@@ -742,9 +766,6 @@ async fn try_build_runtime_stack(
         .extend(unknown_denied_tools(cfg, &assembled.active_tool_ids));
 
     // 8. Build SessionCoordinatorConfig with approval policy.
-    let engine_id = session_store
-        .allocate_engine_id()
-        .map_err(|error| format!("failed allocating an engine ID: {error}"))?;
     let mut coord_cfg = SessionCoordinatorConfig::new(
         engine_id,
         session_id,
@@ -840,6 +861,9 @@ async fn try_build_runtime_stack(
     let coordinator = match started {
         Ok(coordinator) => coordinator,
         Err(error) => {
+            if let Some(lease) = daemon_lease {
+                lease.release().await;
+            }
             observer.connection.shutdown().await;
             #[expect(
                 clippy::let_underscore_must_use,
@@ -879,6 +903,7 @@ async fn try_build_runtime_stack(
         tool_host: assembled.host,
         tool_processes: assembled.processes,
         observer: observer.connection,
+        daemon_lease,
         provider_spec: built_provider.spec,
         routing,
         redactor: built_provider.redactor,

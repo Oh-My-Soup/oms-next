@@ -23,7 +23,8 @@ pub(super) fn connect_mode_gate(
     let agent_mode = match mode {
         ExecutionModeChoice::Normal => AgentMode::Normal,
         ExecutionModeChoice::Plan => AgentMode::Plan,
-        ExecutionModeChoice::Explore => AgentMode::Prewalk,
+        ExecutionModeChoice::Explore | ExecutionModeChoice::Prewalk => AgentMode::Prewalk,
+        ExecutionModeChoice::Goal => AgentMode::Goal,
     };
     let mw_module_id = ModuleId::new("oms/middleware-core")
         .map_err(|error| format!("invalid middleware module_id: {error}"))?;

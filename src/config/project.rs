@@ -23,7 +23,7 @@
 mod tests;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -36,7 +36,10 @@ use super::{
     OmsResult, ShellSandboxChoice, ToolPackPreset, is_in_workspace_with_allow_home,
     resolve_for_containment,
 };
-use crate::tool_config::{DebugAdapterConfig, LanguageServerConfig};
+use crate::{
+    model_presets::{ModelPreset, validate_preset_name},
+    tool_config::{DebugAdapterConfig, LanguageServerConfig},
+};
 
 /// Relative path of the optional project-local configuration file inside a workspace.
 const PROJECT_CONFIG_REL_PATH: &str = ".oms/config.toml";
@@ -155,9 +158,21 @@ struct ProjectConfigOverlay {
     #[serde(default)]
     composer_shape: Option<String>,
     #[serde(default)]
+    symbol_preset: Option<String>,
+    #[serde(default)]
+    status_preset: Option<String>,
+    #[serde(default)]
+    viewport_mode: Option<String>,
+    #[serde(default)]
+    vim_mode: Option<bool>,
+    #[serde(default)]
+    read_group_collapse: Option<bool>,
+    #[serde(default)]
     oms_agent_dir: Option<String>,
     #[serde(default)]
     source_dir: Option<String>,
+    #[serde(default)]
+    model_presets: Option<BTreeMap<String, ModelPreset>>,
     #[serde(default)]
     mcp: Option<ProjectMcpOverlay>,
     #[serde(default)]
@@ -337,9 +352,10 @@ const fn approval_strictness(mode: ApprovalModeChoice) -> u8 {
 
 const fn mode_strictness(mode: ExecutionModeChoice) -> u8 {
     match mode {
-        ExecutionModeChoice::Normal => 0,
-        ExecutionModeChoice::Plan => 1,
-        ExecutionModeChoice::Explore => 2,
+        ExecutionModeChoice::Normal | ExecutionModeChoice::Goal => 0,
+        ExecutionModeChoice::Prewalk => 1,
+        ExecutionModeChoice::Plan => 2,
+        ExecutionModeChoice::Explore => 3,
     }
 }
 
@@ -735,6 +751,53 @@ fn merge_sanitized_overlay(
     {
         cfg.composer_shape = shape;
         report.applied_fields.push("composer_shape");
+    }
+    if let Some(symbol) = overlay
+        .symbol_preset
+        .map(|val| val.trim().to_ascii_lowercase())
+        .filter(|val| matches!(val.as_str(), "unicode" | "ascii" | "nerd"))
+    {
+        cfg.symbol_preset = Some(symbol);
+        report.applied_fields.push("symbol_preset");
+    }
+    if let Some(status) = overlay
+        .status_preset
+        .map(|val| val.trim().to_ascii_lowercase())
+        .filter(|val| matches!(val.as_str(), "default" | "minimal" | "dense" | "powerline"))
+    {
+        cfg.status_preset = Some(status);
+        report.applied_fields.push("status_preset");
+    }
+    if let Some(viewport) = overlay
+        .viewport_mode
+        .map(|val| val.trim().to_ascii_lowercase())
+        .filter(|val| matches!(val.as_str(), "fullscreen" | "inline"))
+    {
+        cfg.viewport_mode = Some(viewport);
+        report.applied_fields.push("viewport_mode");
+    }
+    if let Some(vim) = overlay.vim_mode {
+        cfg.vim_mode = vim;
+        report.applied_fields.push("vim_mode");
+    }
+    if let Some(collapse) = overlay.read_group_collapse {
+        cfg.read_group_collapse = collapse;
+        report.applied_fields.push("read_group_collapse");
+    }
+    if let Some(presets) = overlay.model_presets {
+        let mut applied_any = false;
+        for (raw_name, preset) in presets {
+            if let Ok(name) = validate_preset_name(&raw_name) {
+                if preset.validate().is_ok() {
+                    // User-defined presets win over project presets of the same name.
+                    cfg.model_presets.entry(name).or_insert(preset);
+                    applied_any = true;
+                }
+            }
+        }
+        if applied_any {
+            report.applied_fields.push("model_presets");
+        }
     }
     if let Some(name) = overlay
         .mesh_node_name

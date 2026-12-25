@@ -11,9 +11,11 @@
 
 pub mod auth;
 pub mod beads_command;
+pub mod completions;
 pub mod config;
 #[cfg(feature = "context-discovery")]
 pub mod context_discovery;
+pub mod daemon_client;
 pub mod doctor;
 pub mod init_wizard;
 mod inspection;
@@ -21,9 +23,11 @@ pub mod memory_command;
 #[cfg(feature = "mesh")]
 mod mesh_host;
 pub mod mesh_options;
+pub mod model_presets;
 pub mod module_selection;
 pub mod modules;
 pub mod ops;
+pub mod profiles;
 pub mod provider_listing;
 pub mod providers;
 pub mod runtime_stack;
@@ -33,6 +37,7 @@ mod tool_config;
 pub mod tool_listing;
 mod tool_processes;
 pub mod tools;
+pub mod usage_cli;
 
 #[cfg(feature = "frontend-tui")]
 pub mod tui;
