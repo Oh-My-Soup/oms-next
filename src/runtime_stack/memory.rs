@@ -34,9 +34,12 @@ impl ContributionBlobLoader for MnemopiContributionBlobLoader {
     }
 }
 
-/// Resolves mode-gate static contribution blobs (`blob:mode:*`), memory-backend blobs,
-/// and session-scoped SQLite blobs cleanly across all memory/middleware feature combos.
+/// Resolves mode-gate contribution blobs (delegating to `ModeGateMiddleware::load_contribution_bytes`
+/// when `middleware-core` is compiled), memory-backend blobs, and session-scoped SQLite blobs
+/// cleanly across all memory/middleware feature combos.
 pub(super) struct CompositeContributionBlobLoader {
+    #[cfg(feature = "middleware-core")]
+    pub(super) mode_gate: Option<Arc<oms_middleware_core::ModeGateMiddleware>>,
     pub(super) inner: Option<Arc<dyn ContributionBlobLoader>>,
     pub(super) session_store: SqliteSessionStore,
     pub(super) session_id: SessionId,
@@ -44,6 +47,15 @@ pub(super) struct CompositeContributionBlobLoader {
 
 impl ContributionBlobLoader for CompositeContributionBlobLoader {
     fn load_bytes(&self, blob_ref: &BlobRef) -> Result<Vec<u8>, SdkError> {
+        #[cfg(feature = "middleware-core")]
+        if let Some(ref gate) = self.mode_gate {
+            match gate.load_contribution_bytes(blob_ref) {
+                Ok(bytes) => return Ok(bytes),
+                Err(SdkError::NotFound(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+
         let raw = blob_ref.as_str();
         if raw.starts_with("blob:mode:plan:") {
             return Ok(

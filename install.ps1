@@ -233,10 +233,10 @@ function Get-KeptToolRules([string]$Path) {
     foreach ($line in [IO.File]::ReadAllLines($Path)) {
         if ($depth -eq 0 -and $line -cmatch '^[ \t]*\[') {
             $inTable = $true
-            $kept = $line -cmatch '^[ \t]*\[\[[ \t]*(language_servers|debug_adapters)[ \t]*\]\]'
+            $kept = $line -cmatch '^[ \t]*(\[\[[ \t]*(language_servers|debug_adapters)[ \t]*\]\]|\[[ \t]*mcp[ \t]*\])'
         }
         elseif ($depth -eq 0 -and -not $inTable) {
-            $kept = $line -cmatch '^[ \t]*(approval_mode|denied_tools|restricted_paths|shell_sandbox|shell_program|ssh_hosts|browser_origins|browser_public_subresources|mesh_listen|mesh_control_plane|mesh_node_name)[ \t]*='
+            $kept = $line -cmatch '^[ \t]*(data_dir|allow_home|approval_mode|denied_tools|restricted_paths|shell_sandbox|shell_program|ssh_hosts|browser_origins|browser_public_subresources|mesh_listen|mesh_control_plane|mesh_node_name)[ \t]*='
         }
         if ($kept) { $rules += $line }
         $depth = Get-BracketDepth $line $depth
@@ -248,7 +248,7 @@ function Get-KeptToolRules([string]$Path) {
 function Assert-UniqueKeys([string[]]$Lines) {
     $seen = @{}
     foreach ($line in $Lines) {
-        if ($line -cmatch '^\s*\[\[') { break }
+        if ($line -cmatch '^\s*\[') { break }
         if ($line -cmatch '^\s*([A-Za-z0-9_-]+)\s*=') {
             $key = $Matches[1]
             if ($seen.ContainsKey($key)) {

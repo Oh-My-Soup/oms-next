@@ -302,8 +302,6 @@ fn provider_statuses(agent_dir: Option<&Path>, data_dir: Option<&Path>) -> Vec<P
                     let base_model = kind.default_model().to_owned();
                     if non_empty_env("GITHUB_COPILOT_TOKEN").is_some() {
                         (true, "env:GITHUB_COPILOT_TOKEN".to_owned(), base_model)
-                    } else if non_empty_env("GITHUB_TOKEN").is_some() {
-                        (true, "env:GITHUB_TOKEN".to_owned(), base_model)
                     } else if auth_store_has_provider(data_dir, kind) {
                         (true, "oms-auth:agent.db".to_owned(), base_model)
                     } else {

@@ -10,7 +10,9 @@ use super::{
     actions::{send_rewind_entries, send_tree_nodes},
     export::handle_export_command,
     live_stack::LiveStackHandle,
-    model_commands::{handle_effort_command, handle_model_command, handle_provider_command},
+    model_commands::{
+        ModelCommandOutcome, handle_effort_command, handle_model_command, handle_provider_command,
+    },
     reports::{
         handle_beads_command, handle_board_command, handle_doctor_command, handle_memory_command,
         handle_status_command, handle_tools_command,
@@ -50,7 +52,12 @@ pub(super) async fn handle_runtime_command(
     }
     let (name, arg) = split_command(raw_cmd);
     match name.as_str() {
-        "/model" => return Box::pin(handle_model_command(state, arg, shutdown_rx)).await,
+        "/model" => {
+            return matches!(
+                Box::pin(handle_model_command(state, arg, shutdown_rx)).await,
+                ModelCommandOutcome::Ending
+            );
+        }
         "/provider" | "/providers" => {
             return Box::pin(handle_provider_command(state, arg, shutdown_rx)).await;
         }

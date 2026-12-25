@@ -331,18 +331,51 @@ pub(crate) struct RunArgs {
 pub(crate) enum AuthCommands {
     /// Show encrypted credential store (`agent.db`) status without revealing any secrets.
     Status {
-        /// Local OMS host data directory (defaults to `~/.local/share/oms-next`).
+        /// Local OMS host data directory (defaults to configured `data_dir` or `~/.local/share/oms-next`).
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
     /// List non-secret metadata for active credentials stored in `agent.db` (requires `auth`).
     List {
-        /// Local OMS host data directory (defaults to `~/.local/share/oms-next`).
+        /// Local OMS host data directory (defaults to configured `data_dir` or `~/.local/share/oms-next`).
         #[arg(long)]
         data_dir: Option<PathBuf>,
         /// Optional provider filter (e.g. `anthropic`, `github-copilot`, `openai-codex`).
         #[arg(long)]
         provider: Option<String>,
+    },
+    /// Authenticate with a provider using OAuth 2.0 (PKCE or Device Code) and save encrypted tokens in `agent.db` (requires `auth`).
+    Login {
+        /// Provider identifier (`anthropic`, `openai-codex`/`codex`, `github-copilot`/`copilot`, `google`, `openrouter`, `xai`).
+        provider: String,
+        /// Local OMS host data directory (defaults to configured `data_dir` or `~/.local/share/oms-next`).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Optional loopback callback port override for PKCE login flows (`0` selects an ephemeral port).
+        #[arg(long)]
+        callback_port: Option<u16>,
+    },
+    /// Store an encrypted API key in `agent.db` read from `--api-key-env` or standard input (requires `auth`).
+    Add {
+        /// Provider identifier (e.g. `openai`, `anthropic`, `google`, `openrouter`, `xai`).
+        provider: String,
+        /// Local OMS host data directory (defaults to configured `data_dir` or `~/.local/share/oms-next`).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Environment variable holding the API key (reads one line from stdin when omitted).
+        #[arg(long)]
+        api_key_env: Option<String>,
+        /// Optional non-secret label for the stored credential.
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Permanently remove a stored credential from `agent.db` by its numeric ID (requires `auth`).
+    Remove {
+        /// Numeric credential ID reported by `oms-next auth list`.
+        id: u64,
+        /// Local OMS host data directory (defaults to configured `data_dir` or `~/.local/share/oms-next`).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
     },
 }
 
@@ -772,6 +805,11 @@ mod tests {
             "run hello --yolo --model gpt-5 --session-id 4 --module oms/x",
             "run -c hello",
             "providers",
+            "auth status",
+            "auth list --provider openai-codex",
+            "auth login openai-codex --callback-port 0",
+            "auth add anthropic --api-key-env ANTHROPIC_API_KEY --label work",
+            "auth remove 1",
             "bedrock models --region us-east-1",
             "tools",
             "memory recall word --limit 3 --workspace .",

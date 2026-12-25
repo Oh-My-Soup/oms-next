@@ -143,16 +143,28 @@ impl fmt::Debug for BuiltProvider {
         feature = "provider-xai"
     )),
     expect(
-        clippy::needless_pass_by_value,
         unused_variables,
         reason = "only these providers keep the thinking hook or use data_dir/workspace"
+    )
+)]
+#[cfg_attr(
+    not(any(
+        feature = "provider-anthropic",
+        feature = "provider-google",
+        feature = "provider-openai",
+        feature = "provider-openrouter",
+        feature = "provider-xai"
+    )),
+    expect(
+        clippy::unused_async,
+        reason = "only awaits brokered credential lookup when an auth-capable provider is compiled in"
     )
 )]
 #[expect(
     clippy::too_many_arguments,
     reason = "provider assembly binds resolved target, fencing, stores, paths, and hooks once"
 )]
-pub(crate) fn build_provider(
+pub(crate) async fn build_provider(
     resolved: ResolvedTarget,
     epochs: LiveEpochFence,
     store: SqliteSessionStore,
@@ -171,37 +183,46 @@ pub(crate) fn build_provider(
     let _ = (data_dir, exposed_workspace);
     match spec.kind {
         #[cfg(feature = "provider-openai")]
-        ProviderKind::OpenAi => openai::build_openai_provider(
-            spec,
-            epochs,
-            store,
-            session_id,
-            data_dir,
-            exposed_workspace,
-            system_instructions,
-            thinking_hook,
-            catalog_model.map(|model| *model),
-        ),
+        ProviderKind::OpenAi => {
+            openai::build_openai_provider(
+                spec,
+                epochs,
+                store,
+                session_id,
+                data_dir,
+                exposed_workspace,
+                system_instructions,
+                thinking_hook,
+                catalog_model.map(|model| *model),
+            )
+            .await
+        }
         #[cfg(feature = "provider-anthropic")]
-        ProviderKind::Anthropic => anthropic::build_anthropic_provider(
-            spec,
-            epochs,
-            store,
-            session_id,
-            data_dir,
-            exposed_workspace,
-            system_instructions,
-        ),
+        ProviderKind::Anthropic => {
+            anthropic::build_anthropic_provider(
+                spec,
+                epochs,
+                store,
+                session_id,
+                data_dir,
+                exposed_workspace,
+                system_instructions,
+            )
+            .await
+        }
         #[cfg(feature = "provider-google")]
-        ProviderKind::Google => google::build_google_provider(
-            spec,
-            epochs,
-            store,
-            session_id,
-            data_dir,
-            exposed_workspace,
-            system_instructions,
-        ),
+        ProviderKind::Google => {
+            google::build_google_provider(
+                spec,
+                epochs,
+                store,
+                session_id,
+                data_dir,
+                exposed_workspace,
+                system_instructions,
+            )
+            .await
+        }
         #[cfg(feature = "provider-bedrock")]
         ProviderKind::Bedrock => {
             bedrock::build_bedrock_provider(spec, epochs, store, session_id, system_instructions)
@@ -224,27 +245,33 @@ pub(crate) fn build_provider(
             vertex::build_vertex_provider(spec, epochs, store, session_id, system_instructions)
         }
         #[cfg(feature = "provider-openrouter")]
-        ProviderKind::OpenRouter => openrouter::build_openrouter_provider(
-            spec,
-            epochs,
-            store,
-            session_id,
-            data_dir,
-            exposed_workspace,
-            system_instructions,
-            thinking_hook,
-        ),
+        ProviderKind::OpenRouter => {
+            openrouter::build_openrouter_provider(
+                spec,
+                epochs,
+                store,
+                session_id,
+                data_dir,
+                exposed_workspace,
+                system_instructions,
+                thinking_hook,
+            )
+            .await
+        }
         #[cfg(feature = "provider-xai")]
-        ProviderKind::Xai => xai::build_xai_provider(
-            spec,
-            epochs,
-            store,
-            session_id,
-            data_dir,
-            exposed_workspace,
-            system_instructions,
-            thinking_hook,
-        ),
+        ProviderKind::Xai => {
+            xai::build_xai_provider(
+                spec,
+                epochs,
+                store,
+                session_id,
+                data_dir,
+                exposed_workspace,
+                system_instructions,
+                thinking_hook,
+            )
+            .await
+        }
         #[cfg(feature = "provider-copilot")]
         ProviderKind::Copilot => copilot::build_copilot_provider(
             spec,

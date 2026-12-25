@@ -20,7 +20,7 @@ use super::{
         provider_capabilities, require_first_env, wrap_redacted_thinking_hook,
     },
     endpoints::hide_url_secrets,
-    replay::session_replay_store,
+    replay::{session_image_resolver, session_replay_store},
 };
 use crate::config::OmsResult;
 
@@ -37,11 +37,18 @@ fn xai_region_for_base_url(base_url: &str) -> XaiRegion {
     }
 }
 
+#[cfg_attr(
+    not(feature = "auth"),
+    expect(
+        clippy::unused_async,
+        reason = "only awaits OAuth token refresh when the auth feature is enabled"
+    )
+)]
 #[expect(
     clippy::too_many_arguments,
     reason = "provider constructor binds spec, epochs, store, session, paths, instructions, and hook once"
 )]
-pub(super) fn build_xai_provider(
+pub(super) async fn build_xai_provider(
     spec: &ResolvedProviderSpec,
     epochs: LiveEpochFence,
     store: SqliteSessionStore,
@@ -115,7 +122,7 @@ pub(super) fn build_xai_provider(
         {
             let redactor = build_redactor_for_secrets(&[])?;
             let scoped = build_http_broker(epochs.clone(), &redactor, None)?;
-            let Some(handle) = crate::auth::select_and_register_provider_credential(
+            let Some(registered) = crate::auth::select_and_register_provider_credential(
                 crate::auth::BrokeredAuthRequest {
                     data_dir,
                     workspace: exposed_workspace,
@@ -130,20 +137,21 @@ pub(super) fn build_xai_provider(
                     oauth_credential_header: Some("authorization"),
                     oauth_credential_prefix: Some("Bearer "),
                 },
-                &scoped,
-            )?
+                scoped,
+            )
+            .await?
             else {
                 return Err(
-                    "missing credentials for `xai` provider: set XAI_API_KEY (or store a credential in `oms-auth`)"
+                    "missing credentials for `xai` provider: set XAI_API_KEY (or authenticate with `oms-next auth login xai` / `oms-next auth add xai`)"
                         .to_owned(),
                 );
             };
-            let broker: Arc<dyn HttpCredentialBroker> = scoped as _;
+            let handle = registered.handle;
             (
                 redactor,
                 handle.secret_handle,
                 handle.account_affinity,
-                broker,
+                registered.broker,
             )
         }
         #[cfg(not(feature = "auth"))]
@@ -179,6 +187,7 @@ pub(super) fn build_xai_provider(
         .map_err(|error| format!("invalid xAI endpoint configuration: {error}"))?;
     let capabilities = provider_capabilities(&resolved_url, Some(&secret_handle))?;
 
+    let image_resolver = session_image_resolver(&store, session_id);
     let mut provider = XaiProvider::new(cfg, broker)
         .map_err(|error| format!("failed to construct XaiProvider: {error}"))?
         .with_epoch_provider(Arc::new(epochs))
@@ -187,7 +196,8 @@ pub(super) fn build_xai_provider(
             store,
             session_id,
             Some(redactor.clone()),
-        )));
+        )))
+        .with_image_resolver(image_resolver);
 
     if let Some(cb) = wrap_redacted_thinking_hook(thinking_hook, redactor.clone()) {
         provider = provider.with_thinking_callback(cb);
@@ -291,17 +301,22 @@ mod tests {
                 source: "oms-auth:agent.db".to_owned(),
                 from_oms_catalog: false,
             };
-            let built = build_xai_provider(
-                &spec,
-                LiveEpochFence::initial(),
-                store,
-                SessionId::new(1),
-                &data,
-                Some(&ws),
-                None,
-                None,
-            )
-            .unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let built = rt
+                .block_on(build_xai_provider(
+                    &spec,
+                    LiveEpochFence::initial(),
+                    store,
+                    SessionId::new(1),
+                    &data,
+                    Some(&ws),
+                    None,
+                    None,
+                ))
+                .unwrap();
             assert_eq!(
                 built
                     .redactor

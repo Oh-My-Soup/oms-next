@@ -15,15 +15,22 @@ use super::{
         HttpSecret, build_http_broker, build_key_affinity, build_redactor_for_secrets,
         provider_capabilities, require_first_env, wrap_redacted_thinking_hook,
     },
-    replay::session_replay_store,
+    replay::{session_image_resolver, session_replay_store},
 };
 use crate::config::OmsResult;
 
+#[cfg_attr(
+    not(feature = "auth"),
+    expect(
+        clippy::unused_async,
+        reason = "only awaits OAuth token refresh when the auth feature is enabled"
+    )
+)]
 #[expect(
     clippy::too_many_arguments,
     reason = "provider constructor binds spec, epochs, store, session, paths, instructions, and hook once"
 )]
-pub(super) fn build_openrouter_provider(
+pub(super) async fn build_openrouter_provider(
     spec: &ResolvedProviderSpec,
     epochs: LiveEpochFence,
     store: SqliteSessionStore,
@@ -61,7 +68,7 @@ pub(super) fn build_openrouter_provider(
         {
             let redactor = build_redactor_for_secrets(&[])?;
             let scoped = build_http_broker(epochs.clone(), &redactor, None)?;
-            let Some(handle) = crate::auth::select_and_register_provider_credential(
+            let Some(registered) = crate::auth::select_and_register_provider_credential(
                 crate::auth::BrokeredAuthRequest {
                     data_dir,
                     workspace: exposed_workspace,
@@ -76,20 +83,21 @@ pub(super) fn build_openrouter_provider(
                     oauth_credential_header: Some("authorization"),
                     oauth_credential_prefix: Some("Bearer "),
                 },
-                &scoped,
-            )?
+                scoped,
+            )
+            .await?
             else {
                 return Err(
-                    "missing credentials for `openrouter` provider: set OPENROUTER_API_KEY (or store a credential in `oms-auth`)"
+                    "missing credentials for `openrouter` provider: set OPENROUTER_API_KEY (or authenticate with `oms-next auth login openrouter` / `oms-next auth add openrouter`)"
                         .to_owned(),
                 );
             };
-            let broker: Arc<dyn HttpCredentialBroker> = scoped as _;
+            let handle = registered.handle;
             (
                 redactor,
                 handle.secret_handle,
                 handle.account_affinity,
-                broker,
+                registered.broker,
             )
         }
         #[cfg(not(feature = "auth"))]
@@ -121,6 +129,7 @@ pub(super) fn build_openrouter_provider(
 
     let capabilities = provider_capabilities(&cfg.endpoint_url, Some(&secret_handle))?;
 
+    let image_resolver = session_image_resolver(&store, session_id);
     let mut provider = OpenRouterProvider::new(cfg, broker)
         .map_err(|error| format!("failed to construct OpenRouterProvider: {error}"))?
         .with_epoch_provider(Arc::new(epochs))
@@ -129,7 +138,8 @@ pub(super) fn build_openrouter_provider(
             store,
             session_id,
             Some(redactor.clone()),
-        )));
+        )))
+        .with_image_resolver(image_resolver);
 
     if let Some(cb) = wrap_redacted_thinking_hook(thinking_hook, redactor.clone()) {
         provider = provider.with_thinking_callback(cb);
@@ -188,17 +198,22 @@ mod tests {
                 source: "oms-auth:agent.db".to_owned(),
                 from_oms_catalog: false,
             };
-            let built = build_openrouter_provider(
-                &spec,
-                LiveEpochFence::initial(),
-                store,
-                SessionId::new(1),
-                &data,
-                Some(&ws),
-                None,
-                None,
-            )
-            .unwrap();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let built = rt
+                .block_on(build_openrouter_provider(
+                    &spec,
+                    LiveEpochFence::initial(),
+                    store,
+                    SessionId::new(1),
+                    &data,
+                    Some(&ws),
+                    None,
+                    None,
+                ))
+                .unwrap();
             assert_eq!(
                 built
                     .redactor

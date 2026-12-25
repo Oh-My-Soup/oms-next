@@ -1,10 +1,11 @@
 //! GitHub Copilot provider behind a scoped HTTP credential broker (`oms-provider-copilot`).
 //!
 //! Supports two brokered authentication paths (`R19`, zero raw tokens in provider structs):
-//! 1. Static environment token (`GITHUB_COPILOT_TOKEN` or `GITHUB_TOKEN`) registered inside
+//! 1. Static environment token (`GITHUB_COPILOT_TOKEN`) registered inside
 //!    [`oms_security_runtime::ScopedHttpCredentialBroker`] under an opaque [`SecretHandleId`].
 //! 2. Encrypted `oms-auth` (`agent.db`) `github-copilot` OAuth credential driving an expiry-aware
-//!    [`CopilotSessionManager`] (`copilot_internal/v2/token` exchange).
+//!    [`CopilotSessionManager`] (`copilot_internal/v2/token` exchange) with proactive OAuth token
+//!    refresh.
 
 use std::{path::Path, sync::Arc};
 
@@ -28,9 +29,12 @@ use super::{
     },
     discovery::non_empty_env,
     endpoints::{hide_url_secrets, normalize_copilot_endpoint},
-    replay::session_replay_store,
+    replay::{session_image_resolver, session_replay_store},
 };
-use crate::{auth::open_existing_credential_store, config::OmsResult};
+use crate::{
+    auth::{build_oauth_refresh_coordinator, open_existing_credential_store},
+    config::OmsResult,
+};
 
 /// Derive the Copilot API dialect and validated base URL override from `endpoint_url`.
 fn split_copilot_endpoint(endpoint_url: &str) -> (CopilotApiDialect, String) {
@@ -83,11 +87,10 @@ pub(super) fn build_copilot_provider(
     let resolved_endpoint = normalize_copilot_endpoint(&spec.endpoint_url);
     let epoch_provider: Arc<dyn EpochProvider> = Arc::new(epochs.clone());
 
-    if let Some(token) =
-        non_empty_env("GITHUB_COPILOT_TOKEN").or_else(|| non_empty_env("GITHUB_TOKEN"))
-    {
+    if let Some(token) = non_empty_env("GITHUB_COPILOT_TOKEN") {
         let redactor = build_redactor_for_secrets(&[("github_copilot_token", &token)])?;
         let replay_store = session_replay_store(&store, session_id, &redactor);
+        let image_resolver = session_image_resolver(&store, session_id);
         let contributions = Arc::new(SqliteContributionResolver::new(
             store,
             session_id,
@@ -138,7 +141,8 @@ pub(super) fn build_copilot_provider(
             .map_err(|error| format!("failed to construct CopilotProvider: {error}"))?
             .with_epoch_provider(epoch_provider)
             .with_replay_store(replay_store)
-            .with_contribution_resolver(contributions);
+            .with_contribution_resolver(contributions)
+            .with_image_resolver(image_resolver);
         if let Some(cb) = wrap_redacted_thinking_hook(thinking_hook, redactor.clone()) {
             provider = provider.with_thinking_callback(cb);
         }
@@ -154,7 +158,7 @@ pub(super) fn build_copilot_provider(
     // Encrypted `oms-auth` (`agent.db`) fallback driving expiry-aware `CopilotSessionManager`.
     let auth_store = open_existing_credential_store(data_dir, exposed_workspace)?
         .ok_or_else(|| {
-            "missing credentials for `copilot` provider: set GITHUB_COPILOT_TOKEN / GITHUB_TOKEN or authenticate with `oms-auth` (`agent.db`)".to_owned()
+            "missing credentials for `copilot` provider: set GITHUB_COPILOT_TOKEN or authenticate with `oms-next auth login github-copilot`".to_owned()
         })?;
     let auth_store = Arc::new(auth_store);
     let pool = AccountPoolManager::new(Arc::clone(&auth_store));
@@ -171,12 +175,17 @@ pub(super) fn build_copilot_provider(
     let scoped_broker = Arc::new(
         ScopedHttpCredentialBroker::new(epochs)
             .map_err(|error| format!("failed to construct HTTP credential broker: {error}"))?
-            .with_redactor(redactor.clone()),
+            .with_redactor(redactor.clone())
+            .map_err(|error| {
+                format!("failed attaching redactor to HTTP credential broker: {error}")
+            })?,
     );
     let endpoints = CopilotEndpoints::for_host(host.clone());
+    let oauth_refresher = build_oauth_refresh_coordinator(Arc::clone(&auth_store))?;
     let session_manager = Arc::new(
         CopilotSessionManager::new(auth_store, selected.meta.id, scoped_broker, endpoints)
-            .map_err(|error| format!("failed constructing CopilotSessionManager: {error}"))?,
+            .map_err(|error| format!("failed constructing CopilotSessionManager: {error}"))?
+            .with_oauth_refresher(oauth_refresher),
     );
 
     let mut cfg = CopilotConfig::for_session_manager(
@@ -198,6 +207,7 @@ pub(super) fn build_copilot_provider(
 
     let capabilities = provider_capabilities(&resolved_endpoint, None)?;
     let replay_store = session_replay_store(&store, session_id, &redactor);
+    let image_resolver = session_image_resolver(&store, session_id);
     let contributions = Arc::new(SqliteContributionResolver::new(
         store,
         session_id,
@@ -207,7 +217,8 @@ pub(super) fn build_copilot_provider(
     let mut provider = CopilotProvider::with_session_manager(cfg, session_manager)
         .map_err(|error| format!("failed to construct CopilotProvider: {error}"))?
         .with_replay_store(replay_store)
-        .with_contribution_resolver(contributions);
+        .with_contribution_resolver(contributions)
+        .with_image_resolver(image_resolver);
     if let Some(cb) = wrap_redacted_thinking_hook(thinking_hook, redactor.clone()) {
         provider = provider.with_thinking_callback(cb);
     }
@@ -387,7 +398,8 @@ mod tests {
                 let scoped_broker = Arc::new(
                     ScopedHttpCredentialBroker::new(LiveEpochFence::initial())
                         .unwrap()
-                        .with_redactor(redactor.clone()),
+                        .with_redactor(redactor.clone())
+                        .unwrap(),
                 );
                 let base = format!("http://{addr}");
                 let endpoints =

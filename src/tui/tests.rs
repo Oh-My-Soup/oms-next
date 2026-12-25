@@ -835,3 +835,56 @@ async fn a_session_is_exported_for_people_and_for_an_import() {
     assert_eq!(fs::read_dir(&workspace).unwrap().count(), 2);
     worker.close().await;
 }
+
+#[tokio::test]
+async fn select_model_action_only_persists_when_switch_succeeds() {
+    use oms_frontend_tui::TuiAction;
+
+    let mut worker = TestWorker::new("select-model-persist");
+    let config_path = worker.dir.join("config.toml");
+    worker.state.cfg.save_to_path(&config_path).unwrap();
+    worker.state.config_path = Some(config_path.clone());
+    worker.start().await;
+
+    let before = fs::read_to_string(&config_path).unwrap();
+    // Request a persistent switch to a provider without credentials (or not compiled in this
+    // feature set) -> switch fails and must not write unapplied provider/model to config.toml.
+    let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let outcome = super::actions::handle_tui_action(
+        &mut worker.state,
+        TuiAction::SelectModel {
+            model_id: "gpt-5".to_owned(),
+            provider: "azure".to_owned(),
+            persistent: true,
+        },
+        &mut shutdown_rx,
+    )
+    .await;
+    assert!(matches!(outcome, super::actions::ActionOutcome::Continue));
+    let after_failure = fs::read_to_string(&config_path).unwrap();
+    assert_eq!(
+        before, after_failure,
+        "failed SelectModel must not persist unapplied provider/model to config.toml"
+    );
+
+    // Request a persistent switch to a valid local Ollama model -> persists resolved provider/model.
+    let outcome_ok = super::actions::handle_tui_action(
+        &mut worker.state,
+        TuiAction::SelectModel {
+            model_id: "qwen2.5-coder:7b".to_owned(),
+            provider: "ollama".to_owned(),
+            persistent: true,
+        },
+        &mut shutdown_rx,
+    )
+    .await;
+    assert!(matches!(
+        outcome_ok,
+        super::actions::ActionOutcome::Continue
+    ));
+    let reloaded = OmsNextConfig::load_from_path(&config_path).unwrap();
+    assert_eq!(reloaded.default_provider.as_deref(), Some("ollama"));
+    assert_eq!(reloaded.default_model.as_deref(), Some("qwen2.5-coder:7b"));
+
+    worker.close().await;
+}

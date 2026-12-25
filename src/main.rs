@@ -19,7 +19,10 @@ use oms_contracts::{ExecutionContextScope, SessionId};
 #[cfg(feature = "frontend-tui")]
 use oms_next::tui::{FirstSession, TuiLaunch};
 use oms_next::{
-    auth::{run_auth_list_cmd, run_auth_status_cmd},
+    auth::{
+        run_auth_add_cmd, run_auth_list_cmd, run_auth_login_cmd, run_auth_remove_cmd,
+        run_auth_status_cmd,
+    },
     beads_command::{BeadsAction, run_beads_cmd},
     config::{
         ApprovalModeChoice, ExecutionModeChoice, MemoryBackendChoice, ObserverChoice,
@@ -61,14 +64,9 @@ fn default_workspace() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-fn data_dir_or_default(explicit: Option<PathBuf>) -> OmsResult<PathBuf> {
-    explicit.map_or_else(default_data_dir, Ok)
-}
-
 /// Resolve the host data directory while ignoring `cfg.data_dir` if the config file resides inside
 /// `workspace` (`R13`/`R19`), without mutating `cfg` so downstream `sanitize_workspace_config`
 /// calls still emit every security warning.
-#[cfg(any(feature = "frontend-tui", feature = "frontend-acp"))]
 fn safe_data_dir_for_workspace(
     explicit: Option<PathBuf>,
     cfg: &OmsNextConfig,
@@ -481,6 +479,33 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 let dir = data_dir_for_config(data_dir, &cfg)?;
                 run_auth_list_cmd(&dir, provider.as_deref(), json_out)
             }
+            AuthCommands::Login {
+                provider,
+                data_dir,
+                callback_port,
+            } => {
+                let dir = data_dir_for_config(data_dir, &cfg)?;
+                run_auth_login_cmd(&dir, &provider, callback_port, json_out).await
+            }
+            AuthCommands::Add {
+                provider,
+                data_dir,
+                api_key_env,
+                label,
+            } => {
+                let dir = data_dir_for_config(data_dir, &cfg)?;
+                run_auth_add_cmd(
+                    &dir,
+                    &provider,
+                    api_key_env.as_deref(),
+                    label.as_deref(),
+                    json_out,
+                )
+            }
+            AuthCommands::Remove { id, data_dir } => {
+                let dir = data_dir_for_config(data_dir, &cfg)?;
+                run_auth_remove_cmd(&dir, id, json_out)
+            }
         },
         Some(Commands::Bedrock { command }) => match command {
             BedrockCommands::Models { region, profile } => {
@@ -496,10 +521,12 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 scope,
             } => {
                 let explicit_data_dir = data_dir.is_some();
-                let dir = data_dir_or_default(data_dir)?;
+                let ws = workspace.unwrap_or_else(default_workspace);
+                let dir =
+                    safe_data_dir_for_workspace(data_dir, &cfg, config_override.as_deref(), &ws)?;
                 let choice = parse_optional_memory(backend.as_deref())?.unwrap_or(cfg.memory);
                 let resolved_scope =
-                    resolve_memory_scope(workspace, &dir, explicit_data_dir, scope.as_deref())?;
+                    resolve_memory_scope(Some(ws), &dir, explicit_data_dir, scope.as_deref())?;
                 run_memory_cmd(&dir, choice, &resolved_scope, None, 10, json_out)
             }
             MemoryCommands::Recall {
@@ -511,10 +538,12 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 scope,
             } => {
                 let explicit_data_dir = data_dir.is_some();
-                let dir = data_dir_or_default(data_dir)?;
+                let ws = workspace.unwrap_or_else(default_workspace);
+                let dir =
+                    safe_data_dir_for_workspace(data_dir, &cfg, config_override.as_deref(), &ws)?;
                 let choice = parse_optional_memory(backend.as_deref())?.unwrap_or(cfg.memory);
                 let resolved_scope =
-                    resolve_memory_scope(workspace, &dir, explicit_data_dir, scope.as_deref())?;
+                    resolve_memory_scope(Some(ws), &dir, explicit_data_dir, scope.as_deref())?;
                 run_memory_cmd(&dir, choice, &resolved_scope, Some(&query), limit, json_out)
             }
             MemoryCommands::Forget {
@@ -524,9 +553,11 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 yes,
             } => {
                 let explicit_data_dir = data_dir.is_some();
-                let dir = data_dir_or_default(data_dir)?;
+                let ws = workspace.unwrap_or_else(default_workspace);
+                let dir =
+                    safe_data_dir_for_workspace(data_dir, &cfg, config_override.as_deref(), &ws)?;
                 let resolved_scope =
-                    resolve_memory_scope(workspace, &dir, explicit_data_dir, scope.as_deref())?;
+                    resolve_memory_scope(Some(ws), &dir, explicit_data_dir, scope.as_deref())?;
                 run_memory_forget(&dir, &resolved_scope, yes, json_out).await
             }
         },
@@ -589,7 +620,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 version,
                 context,
             } => {
-                let dir = data_dir_or_default(data_dir)?;
+                let dir = data_dir_for_config(data_dir, &cfg)?;
                 run_store_grant(
                     &dir,
                     store_root.as_deref(),
@@ -610,7 +641,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 module,
                 context,
             } => {
-                let dir = data_dir_or_default(data_dir)?;
+                let dir = data_dir_for_config(data_dir, &cfg)?;
                 run_store_revoke(&dir, &module, &context, json_out)
             }
             StoreCommands::Install {
@@ -623,7 +654,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 context,
                 allow_ungranted,
             } => {
-                let dir = data_dir_or_default(data_dir)?;
+                let dir = data_dir_for_config(data_dir, &cfg)?;
                 run_store_install(
                     &module_id,
                     &dir,
@@ -642,11 +673,11 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 data_dir,
                 context,
             } => {
-                let dir = data_dir_or_default(data_dir)?;
+                let dir = data_dir_for_config(data_dir, &cfg)?;
                 run_store_verify(&module_id, &dir, &context, json_out)
             }
             StoreCommands::Profile { data_dir, context } => {
-                let dir = data_dir_or_default(data_dir)?;
+                let dir = data_dir_for_config(data_dir, &cfg)?;
                 run_profile_show(&dir, &context, json_out)
             }
         },
@@ -656,7 +687,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 limit,
                 offset,
             } => {
-                let dir = data_dir_or_default(data_dir)?;
+                let dir = data_dir_for_config(data_dir, &cfg)?;
                 run_session_list(&dir, limit, offset, json_out).await
             }
             SessionCommands::ImportV3 {
@@ -664,7 +695,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 jsonl,
                 session_id,
             } => {
-                let dir = data_dir_or_default(data_dir)?;
+                let dir = data_dir_for_config(data_dir, &cfg)?;
                 run_session_import_v3(&dir, &jsonl, session_id, json_out)
             }
             SessionCommands::ExportV4 {
@@ -672,11 +703,11 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 session_id,
                 out,
             } => {
-                let dir = data_dir_or_default(data_dir)?;
+                let dir = data_dir_for_config(data_dir, &cfg)?;
                 run_session_export_v4(&dir, session_id, out.as_deref(), json_out)
             }
             SessionCommands::ImportV4 { data_dir, jsonl } => {
-                let dir = data_dir_or_default(data_dir)?;
+                let dir = data_dir_for_config(data_dir, &cfg)?;
                 run_session_import_v4(&dir, &jsonl, json_out)
             }
             SessionCommands::Move {

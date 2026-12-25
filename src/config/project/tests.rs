@@ -269,7 +269,8 @@ fn symlinked_project_config_file_and_directory_fail_closed() {
 }
 
 #[test]
-fn project_config_blocks_provider_switch_and_enabling_memory_or_observer_and_reports_applied_fields() {
+fn project_config_blocks_provider_switch_and_enabling_memory_or_observer_and_reports_applied_fields()
+ {
     let ws = temp_workspace("provider-memory-observer");
     fs::write(
         ws.join(".oms/config.toml"),
@@ -304,11 +305,16 @@ thinking_effort = "low"
         .map(|item| item.field)
         .collect();
     for field in ["default_provider", "default_model", "memory", "observer"] {
-        assert!(rejected.contains(field), "expected `{field}` rejected: {rejected:?}");
+        assert!(
+            rejected.contains(field),
+            "expected `{field}` rejected: {rejected:?}"
+        );
     }
     let notices = report.notices();
     assert!(
-        notices.iter().any(|line| line.contains("Applied settings from `.oms/config.toml`: thinking_effort")),
+        notices
+            .iter()
+            .any(|line| line.contains("Applied settings from `.oms/config.toml`: thinking_effort")),
         "applied fields must be surfaced in notices: {notices:?}"
     );
 

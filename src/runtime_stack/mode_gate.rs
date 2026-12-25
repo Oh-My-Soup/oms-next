@@ -14,12 +14,14 @@ use oms_store::current_target_triple;
 
 use crate::config::{ExecutionModeChoice, OmsResult};
 
-/// Add the mode gate for `mode` to `builder`. It judges the tools in `active_descriptors`.
+/// Add the mode gate for `mode` to `builder`. It judges the tools in `active_descriptors` and
+/// returns the shared gate handle so [`super::memory::CompositeContributionBlobLoader`] can serve
+/// mode and approved-plan contribution blobs via [`ModeGateMiddleware::load_contribution_bytes`].
 pub(super) fn connect_mode_gate(
     builder: SessionCoordinatorBuilder,
     mode: ExecutionModeChoice,
     active_descriptors: &[ToolDescriptor],
-) -> OmsResult<SessionCoordinatorBuilder> {
+) -> OmsResult<(SessionCoordinatorBuilder, Arc<ModeGateMiddleware>)> {
     let agent_mode = match mode {
         ExecutionModeChoice::Normal => AgentMode::Normal,
         ExecutionModeChoice::Plan => AgentMode::Plan,
@@ -39,14 +41,15 @@ pub(super) fn connect_mode_gate(
         artifact_digest: ArtifactDigest::sha256_of(b"oms/middleware-core:0.1.0"),
     };
 
-    let gate = ModeGateMiddleware::new(agent_mode, mw_identity);
+    let gate = Arc::new(ModeGateMiddleware::new(agent_mode, mw_identity));
     for desc in active_descriptors {
         gate.register_tool_descriptor(desc);
     }
 
     let mut planner_cfg = PromptPlannerConfig::default();
     planner_cfg.trusted_system_modules.insert(mw_module_id);
-    Ok(builder
+    let builder = builder
         .with_planner(PromptPlanner::new(planner_cfg))
-        .with_middleware(Arc::new(gate) as Arc<dyn Middleware>))
+        .with_middleware(Arc::clone(&gate) as Arc<dyn Middleware>);
+    Ok((builder, gate))
 }

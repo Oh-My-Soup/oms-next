@@ -19,7 +19,7 @@ use super::{
         build_redactor_for_secrets, provider_capabilities, require_first_env,
     },
     discovery::non_empty_env,
-    replay::session_replay_store,
+    replay::{session_image_resolver, session_replay_store},
 };
 use crate::config::OmsResult;
 
@@ -125,6 +125,7 @@ pub(super) fn build_azure_provider(
         }),
     )? as _;
 
+    let image_resolver = session_image_resolver(&store, session_id);
     let provider = AzureOpenAiResponsesProvider::new(cfg, broker)
         .map_err(|error| format!("failed to construct AzureOpenAiResponsesProvider: {error}"))?
         .with_epoch_provider(Arc::new(epochs))
@@ -133,7 +134,8 @@ pub(super) fn build_azure_provider(
             store,
             session_id,
             Some(redactor.clone()),
-        )));
+        )))
+        .with_image_resolver(image_resolver);
 
     Ok(BuiltProvider {
         spec: spec.clone(),

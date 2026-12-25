@@ -107,7 +107,7 @@ tool-web = ["dep:oms-tool-web"]
 mesh = ["dep:oms-mesh"]
 
 # Opt-in Auth, Context Discovery, Memory, Observer, Middleware & Frontends
-auth = ["dep:oms-auth", "oms-provider-openai?/oms-auth"]
+auth = ["dep:oms-auth"]
 context-discovery = ["dep:oms-context-discovery"]
 memory-mnemopi = ["dep:oms-memory-mnemopi"]
 observer-observational = ["dep:oms-observer-observational"]
@@ -118,6 +118,7 @@ frontend-acp = ["dep:oms-frontend-acp"]
 [dependencies]
 # Minimal verified core engine, contracts, confinement, SQLite WAL, local memory, store & runtime
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
+oms-provider-support = { path = "../oms-contracts/crates/oms-provider-support" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
 oms-confinement = { path = "../oms-platform/crates/oms-confinement" }
 oms-platform-fs-safe = { path = "../oms-platform/crates/oms-platform-fs-safe" }
@@ -182,6 +183,7 @@ tokio = { version = "1", features = [
     "process",
     "rt",
     "rt-multi-thread",
+    "signal",
     "sync",
     "time",
 ] }

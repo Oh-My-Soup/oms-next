@@ -1,4 +1,4 @@
-//! Wave 1B trust-boundary (R13/R16/R19) and sibling-module integration tests for `oms-next`.
+//! Trust-boundary (R13/R16/R19) and sibling-module integration tests for `oms-next`.
 
 #![forbid(unsafe_code)]
 #![allow(
@@ -38,7 +38,7 @@ fn temp_dir(label: &str) -> PathBuf {
         .as_nanos();
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "oms-next-wave1b-{label}-{}-{seq}-{nanos}",
+        "oms-next-tb-{label}-{}-{seq}-{nanos}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).expect("create temp dir");
@@ -174,7 +174,7 @@ fn allow_home_still_fails_closed_when_data_dir_resides_inside_workspace() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-// Verifies Wave 1A sibling module registration (auth, context-discovery, provider-copilot, tool-web).
+// Verifies sibling module registration (auth, context-discovery, provider-copilot, tool-web).
 #[test]
 fn optional_sibling_modules_are_registered_in_module_provider_and_tool_catalogs() {
     let modules = all_module_entries();
@@ -339,6 +339,8 @@ fn context_discovery_respects_vcs_root_boundary_and_does_not_leak_parent_agents_
         "claude-sonnet-4-6",
         &["read_file".to_owned()],
         "workspace handle: workspace",
+        oms_next::context_discovery::PromptRole::Main,
+        &[],
         false,
     )
     .unwrap();
@@ -500,4 +502,148 @@ async fn host_ui_broker_dismisses_cleanly_on_timeout_and_shutdown() {
             request_id: "notify-shutdown-1".to_owned(),
         }
     );
+}
+
+#[test]
+fn configured_data_dir_is_honored_uniformly_by_session_store_and_auth_commands() {
+    let dir = temp_dir("uniform-data-dir");
+    let home = dir.join("home");
+    let custom_data = dir.join("custom-data");
+    fs::create_dir_all(&custom_data).unwrap();
+    let cfg_path = dir.join("user-config.toml");
+    let escaped = custom_data.to_str().unwrap().replace('\\', "\\\\");
+    fs::write(&cfg_path, format!("data_dir = \"{escaped}\"\n")).unwrap();
+
+    // Seed a session in the configured `data_dir` so `session list` proves it reads from
+    // `custom_data` rather than the default `$HOME` data directory.
+    let seeded_store =
+        oms_storage_sqlite::SqliteSessionStore::open(custom_data.join("sessions.sqlite")).unwrap();
+    let seeded_header = oms_contracts::SessionHeader {
+        session_id: oms_contracts::SessionId::new(77),
+        active_branch_id: oms_contracts::BranchId::initial(),
+        revision: 0,
+        lease_holder: oms_contracts::EngineId::new(1),
+        lease_epoch: oms_contracts::LeaseEpoch::initial(),
+        context_scope: oms_contracts::ExecutionContextScope::UserGlobal,
+        schema_version: semver::Version::new(0, 1, 0),
+        created_at_unix_ms: 1_700_000_000_000,
+        updated_at_unix_ms: 1_700_000_000_000,
+    };
+    seeded_store
+        .create_session(
+            seeded_header,
+            oms_contracts::EngineId::new(1),
+            oms_contracts::LeaseEpoch::initial(),
+        )
+        .unwrap();
+    drop(seeded_store);
+
+    let auth_out = oms_next_cmd(&home)
+        .args([
+            "--json",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "auth",
+            "status",
+        ])
+        .output()
+        .expect("run auth status");
+    assert!(
+        auth_out.status.success(),
+        "auth status failed: {}",
+        String::from_utf8_lossy(&auth_out.stderr)
+    );
+    let auth_json: Value = serde_json::from_slice(&auth_out.stdout).unwrap();
+    assert_eq!(
+        PathBuf::from(auth_json["db_path"].as_str().unwrap()),
+        custom_data.join("agent.db")
+    );
+
+    let session_out = oms_next_cmd(&home)
+        .args([
+            "--json",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "session",
+            "list",
+        ])
+        .output()
+        .expect("run session list");
+    assert!(
+        session_out.status.success(),
+        "session list failed: {}",
+        String::from_utf8_lossy(&session_out.stderr)
+    );
+    let sessions_json: Value = serde_json::from_slice(&session_out.stdout).unwrap();
+    let listed = sessions_json
+        .as_array()
+        .expect("session list --json should return an array");
+    assert!(
+        listed
+            .iter()
+            .any(|row| row["session_id"].as_u64() == Some(77)),
+        "session list should read seeded session #77 from configured data_dir: {sessions_json}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "auth")]
+#[test]
+fn auth_add_list_and_remove_cli_commands_round_trip_without_leaking_secret() {
+    let dir = temp_dir("auth-cli-roundtrip");
+    let home = dir.join("home");
+    let data = dir.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let raw_key = "sk-ant-cli-add-secret-roundtrip-998877";
+
+    let add_out = oms_next_cmd(&home)
+        .env("OMS_TEST_ADD_KEY", raw_key)
+        .args([
+            "--json",
+            "auth",
+            "add",
+            "anthropic",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--api-key-env",
+            "OMS_TEST_ADD_KEY",
+            "--label",
+            "ci-key",
+        ])
+        .output()
+        .expect("run auth add");
+    assert!(
+        add_out.status.success(),
+        "auth add failed: {}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    let add_stdout = String::from_utf8_lossy(&add_out.stdout);
+    assert!(!add_stdout.contains(raw_key), "secret leaked in stdout");
+    let added: Value = serde_json::from_str(&add_stdout).unwrap();
+    let cred_id = added["id"].as_u64().unwrap();
+    assert_eq!(added["provider"], "anthropic");
+    assert_eq!(added["label"], "ci-key");
+
+    let remove_out = oms_next_cmd(&home)
+        .args([
+            "--json",
+            "auth",
+            "remove",
+            &cred_id.to_string(),
+            "--data-dir",
+            data.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run auth remove");
+    assert!(
+        remove_out.status.success(),
+        "auth remove failed: {}",
+        String::from_utf8_lossy(&remove_out.stderr)
+    );
+    let removed: Value = serde_json::from_slice(&remove_out.stdout).unwrap();
+    assert_eq!(removed["removed"], true);
+    assert_eq!(removed["id"], cred_id);
+
+    let _ = fs::remove_dir_all(&dir);
 }

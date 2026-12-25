@@ -746,8 +746,7 @@ fn merge_sanitized_overlay(
                         .as_deref()
                         .and_then(|raw| raw.split_once('/'))
                         .map(|(prov, _)| prov.trim());
-                    user_catalog_prefix
-                        .is_none_or(|allowed| !allowed.eq_ignore_ascii_case(prefix))
+                    user_catalog_prefix.is_none_or(|allowed| !allowed.eq_ignore_ascii_case(prefix))
                 } else {
                     !prefix.eq_ignore_ascii_case(current_provider)
                 }

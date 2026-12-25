@@ -777,7 +777,7 @@ fn is_in_workspace_with_allow_home(path: &Path, workspace: &Path, allow_home: bo
 
 /// Crate-internal helper enforcing that host-private stores (such as `agent.db` or vault keys)
 /// never reside inside an exposed workspace, including `$HOME` (`R13`, `R19`).
-#[cfg(feature = "auth")]
+#[cfg(any(feature = "auth", feature = "tool-mcp-bridge"))]
 pub(crate) fn path_inside_workspace(path: &Path, workspace: &Path) -> bool {
     is_in_workspace_with_allow_home(path, workspace, true)
 }

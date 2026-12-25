@@ -15,6 +15,8 @@ mod assembly;
 mod authority;
 #[cfg(feature = "tool-board")]
 mod board_identity;
+#[cfg(feature = "tool-mcp-bridge")]
+mod mcp;
 #[cfg(feature = "tool-board")]
 mod signed_board;
 #[cfg(feature = "tool-web")]
@@ -25,7 +27,11 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-#[cfg(any(feature = "mesh", feature = "tool-board"))]
+#[cfg(any(
+    feature = "context-discovery",
+    feature = "mesh",
+    feature = "tool-board"
+))]
 pub(crate) use self::assembly::has_tool_pack;
 #[cfg(feature = "context-discovery")]
 pub(crate) use self::assembly::planned_tool_ids;

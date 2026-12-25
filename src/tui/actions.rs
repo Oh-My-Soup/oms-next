@@ -16,17 +16,14 @@ use tokio::sync::watch;
 use super::{
     TuiWorkerState,
     commands::NO_RUNTIME,
-    model_commands::{handle_effort_command, handle_model_command},
+    model_commands::{ModelCommandOutcome, handle_effort_command, handle_model_command},
     session_commands::send_session_list,
-    settings::config_path,
+    settings::{SettingValue, persist_setting_values},
     stack_switch::SessionTarget,
     startup::{Opening, open_session},
     ui::excerpt,
 };
-use crate::{
-    config::{ExecutionModeChoice, OmsNextConfig},
-    providers::discover_provider_statuses_in,
-};
+use crate::{config::ExecutionModeChoice, providers::discover_provider_statuses_in};
 
 /// Result of handling a [`TuiAction`] in the worker loop.
 pub(super) enum ActionOutcome {
@@ -58,20 +55,12 @@ pub(super) fn describe_session_bound_action(action: &TuiAction) -> Option<String
             Some(format!("(tree label #{entry_id}: {label})"))
         }
         TuiAction::RewindTo { entry_id, .. } => Some(format!("(rewind to #{entry_id})")),
-        TuiAction::PtyInput { pty_id, .. } | TuiAction::PtyResize { pty_id, .. } => {
-            Some(format!("(pty `{pty_id}`)"))
-        }
         TuiAction::OpenExternalEditor { .. }
         | TuiAction::Suspend
         | TuiAction::TriggerRewind
         | TuiAction::OpenAgentHub
         | TuiAction::OpenModelPicker { .. }
-        | TuiAction::OpenThinkingSelector
-        | TuiAction::OpenTranscriptSearch
         | TuiAction::RedrawScreen
-        | TuiAction::ToggleLinkHints { .. }
-        | TuiAction::ToggleThinking { .. }
-        | TuiAction::CycleToolVisibility { .. }
         | TuiAction::HostUiResponded(_)
         | TuiAction::SelectModel { .. }
         | TuiAction::SelectThinkingEffort { .. }
@@ -138,7 +127,6 @@ pub(super) async fn handle_tui_action(
             model_id,
             provider,
             persistent,
-            ..
         } => handle_select_model(state, &provider, &model_id, persistent, shutdown_rx).await,
         TuiAction::SelectThinkingEffort { effort } => {
             if Box::pin(handle_effort_command(state, effort.as_str(), shutdown_rx)).await {
@@ -254,16 +242,6 @@ pub(super) async fn handle_tui_action(
             let _ = send_session_list(state).await;
             ActionOutcome::Continue
         }
-        TuiAction::PtyInput { pty_id, .. } | TuiAction::PtyResize { pty_id, .. } => {
-            state
-                .ui
-                .warning(
-                    "PTY",
-                    format!("No interactive PTY console `{pty_id}` is attached in this worker."),
-                )
-                .await;
-            ActionOutcome::Continue
-        }
         TuiAction::PastedSecretDecision {
             detected_kind,
             allow_paste,
@@ -304,13 +282,7 @@ pub(super) async fn handle_tui_action(
                 .await;
             ActionOutcome::Continue
         }
-        TuiAction::Suspend
-        | TuiAction::OpenThinkingSelector
-        | TuiAction::OpenTranscriptSearch
-        | TuiAction::RedrawScreen
-        | TuiAction::ToggleLinkHints { .. }
-        | TuiAction::ToggleThinking { .. }
-        | TuiAction::CycleToolVisibility { .. } => ActionOutcome::Continue,
+        TuiAction::Suspend | TuiAction::RedrawScreen => ActionOutcome::Continue,
     }
 }
 
@@ -439,49 +411,28 @@ async fn handle_select_model(
     if target.is_empty() {
         return ActionOutcome::Continue;
     }
-    let is_ending = Box::pin(handle_model_command(state, &target, shutdown_rx)).await;
-    if is_ending {
-        return ActionOutcome::Ending;
+    match Box::pin(handle_model_command(state, &target, shutdown_rx)).await {
+        ModelCommandOutcome::Ending => return ActionOutcome::Ending,
+        ModelCommandOutcome::Failed => return ActionOutcome::Continue,
+        ModelCommandOutcome::Switched => {}
     }
     if persistent {
-        if let Some(path) = config_path(state) {
-            match OmsNextConfig::load_from_path(&path) {
-                Ok(mut saved) => {
-                    if !provider.trim().is_empty() {
-                        saved.default_provider = Some(provider.trim().to_owned());
-                    }
-                    saved.default_model = Some(model_id.trim().to_owned());
-                    match saved.save_to_path(&path) {
-                        Ok(()) => {
-                            state
-                                .cfg
-                                .default_provider
-                                .clone_from(&saved.default_provider);
-                            state.cfg.default_model.clone_from(&saved.default_model);
-                        }
-                        Err(error) => {
-                            state
-                                .ui
-                                .warning(
-                                    "MODEL",
-                                    format!("Switched model for this run, but failed saving config: {error}"),
-                                )
-                                .await;
-                        }
-                    }
-                }
-                Err(error) => {
-                    state
-                        .ui
-                        .warning(
-                            "MODEL",
-                            format!(
-                                "Switched model for this run, but failed reading config: {error}"
-                            ),
-                        )
-                        .await;
-                }
-            }
+        if let Some(live) = &state.active {
+            let spec = &live.stack.provider_spec;
+            let saved_provider = spec.provider_name().to_owned();
+            let saved_model = if spec.from_oms_catalog {
+                format!("{}/{}", spec.provider_id, spec.model_id)
+            } else {
+                spec.model_id.clone()
+            };
+            persist_setting_values(
+                state,
+                &[
+                    SettingValue::DefaultProvider(saved_provider),
+                    SettingValue::DefaultModel(saved_model),
+                ],
+            )
+            .await;
         }
     }
     ActionOutcome::Continue
@@ -516,7 +467,6 @@ pub(super) async fn send_model_picker_entries(state: &TuiWorkerState) {
                 output_cost_per_million: None,
                 supports_thinking: true,
                 supports_vision: true,
-                assigned_roles: Vec::new(),
                 is_active,
             }
         })
@@ -538,7 +488,6 @@ pub(super) async fn send_model_picker_entries(state: &TuiWorkerState) {
                     output_cost_per_million: None,
                     supports_thinking: true,
                     supports_vision: true,
-                    assigned_roles: Vec::new(),
                     is_active: true,
                 },
             );

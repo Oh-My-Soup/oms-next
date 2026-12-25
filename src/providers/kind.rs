@@ -202,7 +202,6 @@ impl ProviderKind {
             Self::Xai => &["XAI_API_KEY", "XAI_BASE_URL", "XAI_REGION"],
             Self::Copilot => &[
                 "GITHUB_COPILOT_TOKEN",
-                "GITHUB_TOKEN",
                 "COPILOT_API_BASE_URL",
                 "COPILOT_ENTERPRISE_HOST",
             ],

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use oms_contracts::{
-    BlobRef, CredentialScope, ProviderAccountAffinity, RedirectPolicy, SecretHandleId, SessionId,
+    CredentialScope, ProviderAccountAffinity, RedirectPolicy, SecretHandleId, SessionId,
 };
 use oms_provider_bedrock::{
     AwsCredentialChain, AwsCredentialChainOptions, BedrockAuthMode, BedrockConfig,
@@ -14,7 +14,7 @@ use oms_provider_bedrock::{
 use oms_runtime::SqliteContributionResolver;
 use oms_sdk::{EpochProvider, HttpCredentialBroker};
 use oms_security_runtime::{LiveEpochFence, account_tag, canonical_origin};
-use oms_storage_sqlite::{SqliteSessionStore, session_blob_scope};
+use oms_storage_sqlite::SqliteSessionStore;
 use url::Url;
 
 use super::{
@@ -25,21 +25,9 @@ use super::{
     },
     discovery::{aws_credential_process_allowed, non_empty_env},
     endpoints::hide_url_secrets,
-    replay::session_replay_store,
+    replay::{SessionImageBlobAdapter, session_replay_store},
 };
 use crate::config::OmsResult;
-
-struct BedrockImageBlobAdapter {
-    store: SqliteSessionStore,
-    session_id: SessionId,
-}
-
-impl ImageBlobResolver for BedrockImageBlobAdapter {
-    fn resolve_image(&self, blob_ref: &BlobRef, _media_type: &str) -> Option<Vec<u8>> {
-        let scope = session_blob_scope(self.session_id);
-        self.store.load_blob_scoped(blob_ref, &scope).ok()
-    }
-}
 
 /// Name of the AWS account, so that signed reasoning of one account is not sent to another.
 ///
@@ -136,7 +124,7 @@ pub(super) fn build_bedrock_provider(
     let epoch_provider: Arc<dyn EpochProvider> = Arc::new(epochs.clone());
     let contrib_store = store.clone();
     let image_adapter: Arc<dyn ImageBlobResolver> =
-        Arc::new(BedrockImageBlobAdapter { store, session_id });
+        Arc::new(SessionImageBlobAdapter::new(store, session_id));
 
     let configure_common = |mut cfg: BedrockConfig| -> BedrockConfig {
         cfg = cfg

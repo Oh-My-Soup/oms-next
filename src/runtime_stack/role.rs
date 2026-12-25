@@ -65,13 +65,18 @@ impl StackRole<'_> {
         }
     }
 
-    /// Whether this runtime serves a subagent rather than the primary interactive agent.
+    /// Role determining whether workspace context discovery runs and whether user skills/rules
+    /// may be exposed (`R13`).
     #[cfg(feature = "context-discovery")]
-    pub(super) const fn is_subagent(self) -> bool {
+    pub(super) const fn prompt_role(self) -> crate::context_discovery::PromptRole {
         match self {
-            Self::Main(..) => false,
+            Self::Main(..) => crate::context_discovery::PromptRole::Main,
             #[cfg(feature = "mesh")]
-            Self::Subagent(_) => true,
+            Self::Subagent(session) if session.is_guest => {
+                crate::context_discovery::PromptRole::Guest
+            }
+            #[cfg(feature = "mesh")]
+            Self::Subagent(_) => crate::context_discovery::PromptRole::Subagent,
         }
     }
 }

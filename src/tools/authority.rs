@@ -8,7 +8,7 @@ use crate::config::ToolPackPreset;
 
 /// Least-privilege read-only filesystem [`AuthorityLayers`] for confined workspace access.
 ///
-/// Wave 1A `oms-tool-files` (`read_file`, `list_dir`, `grep`, `glob`) declares concrete per-call
+/// `oms-tool-files` (`read_file`, `list_dir`, `grep`, `glob`) declares concrete per-call
 /// `CapabilitySpec::FsRead { root_handle, subpath: Some(rel) }`, which `oms-runtime` hashes via
 /// `canonical_resource_id(root_handle, subpath)` into distinct resource IDs. Because `oms-kernel`
 /// `ResourceScope` has no prefix tree (`Empty | Single(u64) | Any`), `ResourceScope::Any` is
@@ -173,11 +173,22 @@ pub(crate) fn build_authority_layers(
                         needs_any_resource = true;
                         needs_secret_scope = true;
                     }
-                    Some("browser" | "mcp") => {
+                    Some("browser") => {
                         only_files = false;
                         only_workspace_fs = false;
                         flags.process_spawn = true;
                         flags.network_connect = true;
+                        needs_any_resource = true;
+                    }
+                    Some("mcp") => {
+                        only_files = false;
+                        only_workspace_fs = false;
+                        if expose_workspace_root {
+                            flags.fs_read = true;
+                        }
+                        flags.process_spawn = true;
+                        flags.network_connect = true;
+                        flags.delegate = true;
                         needs_any_resource = true;
                     }
                     Some("web") => {

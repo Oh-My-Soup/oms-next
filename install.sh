@@ -416,10 +416,10 @@ kept_tool_rules() {
     }
     depth == 0 && /^[ \t]*\[/ {
       in_table = 1
-      kept = /^[ \t]*\[\[[ \t]*(language_servers|debug_adapters)[ \t]*\]\]/
+      kept = /^[ \t]*(\[\[[ \t]*(language_servers|debug_adapters)[ \t]*\]\]|\[[ \t]*mcp[ \t]*\])/
     }
     {
-      if (depth == 0 && !in_table) kept = /^[ \t]*(approval_mode|denied_tools|restricted_paths|shell_sandbox|shell_program|ssh_hosts|browser_origins|browser_public_subresources|mesh_listen|mesh_control_plane|mesh_node_name)[ \t]*=/
+      if (depth == 0 && !in_table) kept = /^[ \t]*(data_dir|allow_home|approval_mode|denied_tools|restricted_paths|shell_sandbox|shell_program|ssh_hosts|browser_origins|browser_public_subresources|mesh_listen|mesh_control_plane|mesh_node_name)[ \t]*=/
       if (kept) print
       depth = depth_after($0, depth)
     }
@@ -430,8 +430,7 @@ kept_tool_rules() {
 check_unique_keys() {
   local repeated
   repeated="$(sed -n \
-    -e '/^[[:space:]]*\[\[[[:space:]]*language_servers/q' \
-    -e '/^[[:space:]]*\[\[[[:space:]]*debug_adapters/q' \
+    -e '/^[[:space:]]*\[/q' \
     -e 's/^[[:space:]]*\([A-Za-z0-9_-]\{1,\}\)[[:space:]]*=.*/\1/p' "$1" | sort | uniq -d)"
   if [ -n "$repeated" ]; then
     printf 'error: the new config would have a key twice: %s\n' "$repeated" >&2

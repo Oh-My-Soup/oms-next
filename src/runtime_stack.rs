@@ -643,29 +643,47 @@ async fn try_build_runtime_stack(
     #[cfg(feature = "mesh")]
     let system_instructions = connection.instructions(system_instructions);
 
-    // 6b. When `context-discovery` is compiled and workspace access is enabled, enrich the
-    //     system instructions BEFORE building the provider so discovered `AGENTS.md`, skills,
-    //     and rules reach every provider's wire-level system instructions override.
+    // 6b. When `context-discovery` is compiled, workspace access is enabled, and this session is
+    //     NOT a remote mesh guest, enrich the system instructions BEFORE building the provider so
+    //     discovered `AGENTS.md`, skills, and rules reach every provider's wire-level system
+    //     instructions override. `skill://` and `rule://` sections are included only when
+    //     `read_file` is active with the matching internal URI resolver attached.
     #[cfg(feature = "context-discovery")]
     let mut context_notices = Vec::new();
+    #[cfg(all(feature = "context-discovery", feature = "tool-files"))]
+    let mut context_uri_resolver: Option<Arc<dyn oms_tool_files::InternalUriResolver>> = None;
     #[cfg(feature = "context-discovery")]
-    let system_instructions = if expose_workspace_root {
+    let system_instructions = if expose_workspace_root
+        && role.prompt_role() != crate::context_discovery::PromptRole::Guest
+    {
         let planned_tools = tools::planned_tool_ids(
             &preset,
             expose_workspace_root,
             #[cfg(feature = "mesh")]
             &connection.tools(),
         );
+        let include_uri_resources =
+            cfg!(feature = "tool-files") && tools::has_tool_pack(&preset, "files");
         match crate::context_discovery::build_workspace_system_prompt(
             &opts.workspace,
             opts.agent_dir(cfg),
             resolved.target.model_id(),
             &planned_tools,
             &system_instructions,
-            role.is_subagent(),
+            role.prompt_role(),
+            &cfg.restricted_paths,
+            include_uri_resources,
         ) {
             Ok(discovered) => {
                 context_notices.extend(discovered.warnings);
+                #[cfg(feature = "tool-files")]
+                if include_uri_resources {
+                    context_uri_resolver =
+                        Some(crate::context_discovery::build_context_uri_resolver(
+                            discovered.skills,
+                            discovered.rules,
+                        ));
+                }
                 discovered.combined_instructions
             }
             Err(error) => {
@@ -686,7 +704,8 @@ async fn try_build_runtime_stack(
         expose_workspace_root.then_some(opts.workspace.as_path()),
         Some(system_instructions.clone()),
         thinking_hook,
-    )?;
+    )
+    .await?;
 
     // 7. Assemble Slot 3 static + dynamic store tools.
     #[cfg(feature = "mesh")]
@@ -718,13 +737,18 @@ async fn try_build_runtime_stack(
         &opts.workspace,
         expose_workspace_root,
         &opts.data_dir,
+        &session_store,
+        session_id,
         &store_mgr,
         &context_scope,
         policy_epoch,
         &auth_domain,
+        authority_layers.effective(),
         Arc::clone(&fs_broker),
         &epochs,
         &built_provider.redactor,
+        #[cfg(all(feature = "context-discovery", feature = "tool-files"))]
+        context_uri_resolver,
         &opts.explicit_store_modules,
         role.allow_store_modules(),
         #[cfg(feature = "mesh")]
@@ -786,20 +810,36 @@ async fn try_build_runtime_stack(
         builder = builder.with_event_sender(tx);
     }
 
-    // 9. Wire Slot 2 Memory backend (`mnemopi`, `local`, or `off`) + composite blob loader.
+    // 9. Wire Slot 2 Memory backend (`mnemopi`, `local`, or `off`) + Slot 5 ModeGateMiddleware
+    //    + composite contribution blob loader.
     let memory = connect_memory(
         builder,
         opts.memory_override.unwrap_or(cfg.memory),
         &opts.data_dir,
     )?;
     assembled.skipped_notices.extend(memory.notice);
+    let builder = memory.builder;
+
+    #[cfg(feature = "middleware-core")]
+    let (builder, mode_gate) = connect_mode_gate(builder, mode, &active_descriptors)?;
+    #[cfg(not(feature = "middleware-core"))]
+    if mode != ExecutionModeChoice::Normal {
+        assembled.skipped_notices.push(format!(
+            "Mode `{}` enforced via read-only authority layers (enable `middleware-core` for full ModeGateMiddleware).\n{}",
+            mode.as_str(),
+            crate::modules::format_enable_hint("middleware-core", None)
+        ));
+    }
+
     let composite_loader: Arc<dyn ContributionBlobLoader> =
         Arc::new(CompositeContributionBlobLoader {
+            #[cfg(feature = "middleware-core")]
+            mode_gate: Some(mode_gate),
             inner: memory.blob_loader,
             session_store,
             session_id,
         });
-    let builder = memory.builder.with_contribution_loader(composite_loader);
+    let builder = builder.with_contribution_loader(composite_loader);
 
     // 10. Wire Slot 2 Companion Trajectory Observer (`observational` or `off`).
     let observer = connect_observer(
@@ -810,18 +850,6 @@ async fn try_build_runtime_stack(
     );
     assembled.skipped_notices.extend(observer.notice);
     let builder = observer.builder;
-
-    // 11. Wire Slot 5 ModeGateMiddleware when `middleware-core` is compiled.
-    #[cfg(feature = "middleware-core")]
-    let builder = connect_mode_gate(builder, mode, &active_descriptors)?;
-    #[cfg(not(feature = "middleware-core"))]
-    if mode != ExecutionModeChoice::Normal {
-        assembled.skipped_notices.push(format!(
-            "Mode `{}` enforced via read-only authority layers (enable `middleware-core` for full ModeGateMiddleware).\n{}",
-            mode.as_str(),
-            crate::modules::format_enable_hint("middleware-core", None)
-        ));
-    }
 
     #[cfg(feature = "mesh")]
     let builder = match connection.code_filter() {

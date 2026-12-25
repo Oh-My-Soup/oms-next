@@ -80,7 +80,7 @@ use crate::{
         FROM_ELSEWHERE, NOTHING_SAVED, SessionOrigin, SessionRequest, choose_session,
         open_session_store,
     },
-    termination::{CANCELLED_TURN_LIMIT, interrupted},
+    termination::{CANCELLED_TURN_LIMIT, interrupted_unless_editor_active},
 };
 
 const LEAN_CORE_MODEL_LABEL: &str = "lean core (run /provider or oms-next init)";
@@ -417,11 +417,12 @@ pub async fn run_interactive_tui(
         tui_session = tui_session.with_session_picker();
     }
 
+    let editor_active = tui_session.external_editor_active_flag();
     // Dropping `run_terminal` restores the terminal. Ctrl-C is a key press here, so SIGINT only
-    // comes from another process.
+    // comes from another process (or the foreground external editor, while `editor_active` is true).
     let run_res = tokio::select! {
         biased;
-        message = interrupted() => Err(message),
+        message = interrupted_unless_editor_active(editor_active) => Err(message),
         res = tui_session.run_terminal() => {
             res.map_err(|error| format!("interactive TUI session error: {error}"))
         }

@@ -209,7 +209,7 @@ impl WorkerHost for SubagentHost {
         };
         crew.berths.insert(record.member_id.clone(), berth);
         crew.tasks.spawn(async move {
-            subagent::run(&swarm, worker, &agent, &record, &inbox).await;
+            Box::pin(subagent::run(&swarm, worker, &agent, &record, &inbox)).await;
             if let Some(swarm) = swarm.upgrade() {
                 swarm.host().leave(&bus, &member, number).await;
             }
