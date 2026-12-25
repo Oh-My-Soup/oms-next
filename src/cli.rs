@@ -234,9 +234,24 @@ pub(crate) struct TuiArgs {
     /// Trajectory observer override (`observational`, `off`).
     #[arg(long)]
     pub(crate) observer: Option<String>,
-    /// Execution mode override (`normal`, `plan`, `explore`).
+    /// Execution mode override (`normal`, `plan`, `explore`, `goal`, `prewalk`).
     #[arg(long)]
     pub(crate) mode: Option<String>,
+    /// Start in autonomous Goal Mode with this objective.
+    #[arg(long)]
+    pub(crate) goal: Option<String>,
+    /// Start in one-shot Prewalk mode (read-only planning pass before approved execution).
+    #[arg(long)]
+    pub(crate) prewalk: bool,
+    /// Optional Goal Mode wall-clock budget (e.g. `15m`, `1h`).
+    #[arg(long)]
+    pub(crate) max_time: Option<String>,
+    /// Optional Goal Mode USD cost warning threshold (e.g. `1.50`).
+    #[arg(long)]
+    pub(crate) warn_cost: Option<String>,
+    /// Optional Goal Mode hard USD cost limit (e.g. `5.00`).
+    #[arg(long)]
+    pub(crate) max_cost: Option<String>,
     /// Installed verified confined store module ID(s) to load (repeatable).
     #[arg(long = "module")]
     pub(crate) modules: Vec<String>,
@@ -344,6 +359,10 @@ pub(crate) struct DoctorArgs {
 }
 
 #[derive(Debug, Args)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each boolean flag is an independent CLI option"
+)]
 pub(crate) struct RunArgs {
     /// User prompt text to execute.
     pub(crate) prompt: String,
@@ -386,9 +405,24 @@ pub(crate) struct RunArgs {
     /// Trajectory observer override (`observational`, `off`).
     #[arg(long)]
     pub(crate) observer: Option<String>,
-    /// Execution mode override (`normal`, `plan`, `explore`).
+    /// Execution mode override (`normal`, `plan`, `explore`, `goal`, `prewalk`).
     #[arg(long)]
     pub(crate) mode: Option<String>,
+    /// Start in autonomous Goal Mode with this objective.
+    #[arg(long)]
+    pub(crate) goal: Option<String>,
+    /// Start in one-shot Prewalk mode (read-only planning pass before approved execution).
+    #[arg(long)]
+    pub(crate) prewalk: bool,
+    /// Optional Goal Mode wall-clock budget (e.g. `15m`, `1h`).
+    #[arg(long)]
+    pub(crate) max_time: Option<String>,
+    /// Optional Goal Mode USD cost warning threshold (e.g. `1.50`).
+    #[arg(long)]
+    pub(crate) warn_cost: Option<String>,
+    /// Optional Goal Mode hard USD cost limit (e.g. `5.00`).
+    #[arg(long)]
+    pub(crate) max_cost: Option<String>,
     /// Installed verified confined store module ID(s) to load (repeatable).
     #[arg(long = "module")]
     pub(crate) modules: Vec<String>,

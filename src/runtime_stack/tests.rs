@@ -45,6 +45,7 @@ fn observed_session(
         observer_override: Some(ObserverChoice::Observational),
         mode_override: None,
         goal_override: None,
+        goal_budget: Default::default(),
         auto_approve: false,
         approval_mode_override: None,
         explicit_store_modules: Vec::new(),

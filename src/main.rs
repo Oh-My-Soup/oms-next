@@ -47,7 +47,9 @@ use oms_next::{
     },
     provider_listing::{run_bedrock_models_cmd, run_providers_cmd},
     providers::Routing,
-    runtime_stack::RuntimeLaunchOptions,
+    runtime_stack::{
+        GoalLaunchBudget, RuntimeLaunchOptions, parse_duration_ms_flag, parse_usd_micros_flag,
+    },
     session_resume::{SessionRequest, choose_session},
     tool_listing::run_tools_cmd,
     usage_cli::run_usage_cmd,
@@ -236,6 +238,38 @@ fn approval_mode_override(yolo: bool) -> Option<ApprovalModeChoice> {
     yolo.then_some(ApprovalModeChoice::Yolo)
 }
 
+fn build_goal_budget(
+    max_time: Option<&str>,
+    warn_cost: Option<&str>,
+    max_cost: Option<&str>,
+) -> OmsResult<GoalLaunchBudget> {
+    let max_wall_clock_ms = max_time.map(parse_duration_ms_flag).transpose()?;
+    let warn_cost_micros_usd = warn_cost.map(parse_usd_micros_flag).transpose()?;
+    let max_cost_micros_usd = max_cost.map(parse_usd_micros_flag).transpose()?;
+    Ok(GoalLaunchBudget {
+        max_wall_clock_ms,
+        warn_cost_micros_usd,
+        max_cost_micros_usd,
+    })
+}
+
+fn resolve_mode_override(
+    mode: Option<&str>,
+    goal: Option<&str>,
+    prewalk: bool,
+) -> OmsResult<Option<ExecutionModeChoice>> {
+    if let Some(explicit) = parse_optional_mode(mode)? {
+        return Ok(Some(explicit));
+    }
+    if prewalk {
+        return Ok(Some(ExecutionModeChoice::Prewalk));
+    }
+    if goal.is_some_and(|text| !text.trim().is_empty()) {
+        return Ok(Some(ExecutionModeChoice::Goal));
+    }
+    Ok(None)
+}
+
 #[cfg(feature = "frontend-tui")]
 fn build_launch_options_from_tui(
     args: &TuiArgs,
@@ -276,9 +310,18 @@ fn build_launch_options_from_tui(
         tools_override: args.tools.as_deref().map(ToolPackPreset::parse),
         memory_override: parse_optional_memory(args.memory.as_deref())?,
         observer_override: parse_optional_observer(args.observer.as_deref())?,
-        mode_override: parse_optional_mode(args.mode.as_deref())?,
+        mode_override: resolve_mode_override(
+            args.mode.as_deref(),
+            args.goal.as_deref(),
+            args.prewalk,
+        )?,
         routing: Routing::default(),
-        goal_override: None,
+        goal_override: args.goal.clone(),
+        goal_budget: build_goal_budget(
+            args.max_time.as_deref(),
+            args.warn_cost.as_deref(),
+            args.max_cost.as_deref(),
+        )?,
         explicit_store_modules: args.modules.clone(),
         auto_approve: args.auto_approve,
         approval_mode_override: approval_mode_override(args.yolo),
@@ -345,9 +388,18 @@ fn build_launch_options_from_run(
         tools_override: args.tools.as_deref().map(ToolPackPreset::parse),
         memory_override: parse_optional_memory(args.memory.as_deref())?,
         observer_override: parse_optional_observer(args.observer.as_deref())?,
-        mode_override: parse_optional_mode(args.mode.as_deref())?,
+        mode_override: resolve_mode_override(
+            args.mode.as_deref(),
+            args.goal.as_deref(),
+            args.prewalk,
+        )?,
         routing: Routing::default(),
-        goal_override: None,
+        goal_override: args.goal.clone(),
+        goal_budget: build_goal_budget(
+            args.max_time.as_deref(),
+            args.warn_cost.as_deref(),
+            args.max_cost.as_deref(),
+        )?,
         explicit_store_modules: args.modules.clone(),
         auto_approve: args.auto_approve,
         approval_mode_override: approval_mode_override(args.yolo),
@@ -388,6 +440,7 @@ fn build_launch_options_from_acp(
         observer_override: None,
         mode_override: None,
         goal_override: None,
+        goal_budget: GoalLaunchBudget::default(),
         explicit_store_modules: Vec::new(),
         auto_approve: args.auto_approve,
         approval_mode_override: None,

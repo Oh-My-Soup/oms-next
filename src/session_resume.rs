@@ -272,6 +272,7 @@ mod tests {
                 observer_override: None,
                 mode_override: None,
                 goal_override: None,
+                goal_budget: Default::default(),
                 auto_approve: false,
                 approval_mode_override: None,
                 explicit_store_modules: Vec::new(),

@@ -113,13 +113,25 @@ fn module_catalog_covers_all_opt_in_repos_and_resolves_aliases() {
     assert_eq!(resolve_module_features("all-tools").unwrap().len(), 20);
     assert_eq!(resolve_module_features("wt").unwrap(), vec!["worktree"]);
     assert_eq!(resolve_module_features("commit").unwrap(), vec!["tool-git"]);
-    assert_eq!(resolve_module_features("github").unwrap(), vec!["tool-forge"]);
-    assert_eq!(resolve_module_features("ast-grep").unwrap(), vec!["tool-ast"]);
+    assert_eq!(
+        resolve_module_features("github").unwrap(),
+        vec!["tool-forge"]
+    );
+    assert_eq!(
+        resolve_module_features("ast-grep").unwrap(),
+        vec!["tool-ast"]
+    );
     assert_eq!(resolve_module_features("docs").unwrap(), vec!["tool-docs"]);
     assert_eq!(resolve_module_features("eval").unwrap(), vec!["tool-eval"]);
-    assert_eq!(resolve_module_features("ask").unwrap(), vec!["tool-interact"]);
+    assert_eq!(
+        resolve_module_features("ask").unwrap(),
+        vec!["tool-interact"]
+    );
     assert_eq!(resolve_module_features("jobs").unwrap(), vec!["async-jobs"]);
-    assert_eq!(resolve_module_features("rpc").unwrap(), vec!["frontend-rpc"]);
+    assert_eq!(
+        resolve_module_features("rpc").unwrap(),
+        vec!["frontend-rpc"]
+    );
     assert_eq!(resolve_module_features("secrets").unwrap(), vec!["secrets"]);
     assert_eq!(resolve_module_features("toks").unwrap(), vec!["stats"]);
     assert_eq!(

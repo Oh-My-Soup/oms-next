@@ -6,13 +6,21 @@ mod tests;
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 #[cfg(any(
+    feature = "async-jobs",
     feature = "mesh",
+    feature = "middleware-advanced",
+    feature = "tool-ast",
     feature = "tool-board",
     feature = "tool-browser",
     feature = "tool-dap",
     feature = "tool-desktop",
+    feature = "tool-docs",
     feature = "tool-edit",
+    feature = "tool-eval",
     feature = "tool-files",
+    feature = "tool-forge",
+    feature = "tool-git",
+    feature = "tool-interact",
     feature = "tool-lsp",
     feature = "tool-re-disasm",
     feature = "tool-shell",
@@ -22,13 +30,21 @@ use std::{collections::BTreeSet, path::Path, sync::Arc};
 use async_trait::async_trait;
 use oms_contracts::{AuthorizationDomain, ExecutionContextScope, PolicyEpoch};
 #[cfg(any(
+    feature = "async-jobs",
     feature = "mesh",
+    feature = "middleware-advanced",
+    feature = "tool-ast",
     feature = "tool-board",
     feature = "tool-browser",
     feature = "tool-dap",
     feature = "tool-desktop",
+    feature = "tool-docs",
     feature = "tool-edit",
+    feature = "tool-eval",
     feature = "tool-files",
+    feature = "tool-forge",
+    feature = "tool-git",
+    feature = "tool-interact",
     feature = "tool-lsp",
     feature = "tool-re-disasm",
     feature = "tool-shell",
@@ -41,13 +57,21 @@ use oms_contracts::{
 use oms_runtime::{ToolHost, ToolRegistry, WasmComponentConfig};
 use oms_sdk::Tool;
 #[cfg(any(
+    feature = "async-jobs",
     feature = "mesh",
+    feature = "middleware-advanced",
+    feature = "tool-ast",
     feature = "tool-board",
     feature = "tool-browser",
     feature = "tool-dap",
     feature = "tool-desktop",
+    feature = "tool-docs",
     feature = "tool-edit",
+    feature = "tool-eval",
     feature = "tool-files",
+    feature = "tool-forge",
+    feature = "tool-git",
+    feature = "tool-interact",
     feature = "tool-lsp",
     feature = "tool-re-disasm",
     feature = "tool-shell",
@@ -58,13 +82,21 @@ use oms_sdk::{SdkError, ToolExecutionContext};
 use oms_security_runtime::{ConfinedFsCapBroker, LiveEpochFence, StreamingLiteralRedactor};
 use oms_store::StoreManager;
 #[cfg(any(
+    feature = "async-jobs",
     feature = "mesh",
+    feature = "middleware-advanced",
+    feature = "tool-ast",
     feature = "tool-board",
     feature = "tool-browser",
     feature = "tool-dap",
     feature = "tool-desktop",
+    feature = "tool-docs",
     feature = "tool-edit",
+    feature = "tool-eval",
     feature = "tool-files",
+    feature = "tool-forge",
+    feature = "tool-git",
+    feature = "tool-interact",
     feature = "tool-lsp",
     feature = "tool-re-disasm",
     feature = "tool-shell",
@@ -73,13 +105,21 @@ use oms_store::StoreManager;
 ))]
 use oms_store::with_workspace_handle;
 #[cfg(any(
+    feature = "async-jobs",
     feature = "mesh",
+    feature = "middleware-advanced",
+    feature = "tool-ast",
     feature = "tool-board",
     feature = "tool-browser",
     feature = "tool-dap",
     feature = "tool-desktop",
+    feature = "tool-docs",
     feature = "tool-edit",
+    feature = "tool-eval",
     feature = "tool-files",
+    feature = "tool-forge",
+    feature = "tool-git",
+    feature = "tool-interact",
     feature = "tool-lsp",
     feature = "tool-re-disasm",
     feature = "tool-shell",
@@ -88,19 +128,31 @@ use oms_store::with_workspace_handle;
 ))]
 use serde_json::Value;
 
+#[cfg(feature = "context-discovery")]
+use super::assembly_ext::append_planned_ext_tool_ids;
+#[cfg(feature = "tool-files")]
+use super::assembly_ext::register_files_pack;
 #[cfg(feature = "tool-board")]
 use super::board_database;
 #[cfg(feature = "tool-web")]
 use super::web;
-use super::{all_tool_infos, normalize_tool_pack_name};
+use super::{all_tool_infos, assembly_ext::register_extension_pack, normalize_tool_pack_name};
 #[cfg(any(
+    feature = "async-jobs",
     feature = "mesh",
+    feature = "middleware-advanced",
+    feature = "tool-ast",
     feature = "tool-board",
     feature = "tool-browser",
     feature = "tool-dap",
     feature = "tool-desktop",
+    feature = "tool-docs",
     feature = "tool-edit",
+    feature = "tool-eval",
     feature = "tool-files",
+    feature = "tool-forge",
+    feature = "tool-git",
+    feature = "tool-interact",
     feature = "tool-lsp",
     feature = "tool-re-disasm",
     feature = "tool-shell",
@@ -117,7 +169,7 @@ use crate::runtime_stack::workspace_handle;
 ))]
 use crate::tool_config;
 use crate::{
-    config::{OmsNextConfig, OmsResult, ToolPackPreset},
+    config::{ExecutionModeChoice, OmsNextConfig, OmsResult, ToolPackPreset},
     modules::format_enable_hint,
     tool_processes::ToolProcesses,
 };
@@ -131,6 +183,8 @@ pub(crate) struct AssembledTools {
     pub host: ToolHost,
     /// Must be ended together with the session.
     pub processes: ToolProcesses,
+    #[cfg(all(feature = "middleware-core", feature = "tool-board"))]
+    pub board_store: Option<oms_tool_board::BoardStore>,
     pub active_tool_ids: Vec<String>,
     pub skipped_notices: Vec<String>,
 }
@@ -146,18 +200,26 @@ pub(crate) fn has_tool_pack(preset: &ToolPackPreset, pack: &str) -> bool {
 #[cfg(feature = "context-discovery")]
 #[cfg_attr(
     not(any(
-        feature = "tool-files",
-        feature = "tool-edit",
-        feature = "tool-shell",
-        feature = "tool-lsp",
-        feature = "tool-dap",
-        feature = "tool-re-disasm",
+        feature = "async-jobs",
+        feature = "mesh",
+        feature = "middleware-advanced",
+        feature = "tool-ast",
         feature = "tool-board",
-        feature = "tool-ssh",
         feature = "tool-browser",
+        feature = "tool-dap",
         feature = "tool-desktop",
-        feature = "tool-web",
-        feature = "mesh"
+        feature = "tool-docs",
+        feature = "tool-edit",
+        feature = "tool-eval",
+        feature = "tool-files",
+        feature = "tool-forge",
+        feature = "tool-git",
+        feature = "tool-interact",
+        feature = "tool-lsp",
+        feature = "tool-re-disasm",
+        feature = "tool-shell",
+        feature = "tool-ssh",
+        feature = "tool-web"
     )),
     expect(unused_mut, reason = "no static tool packs are compiled in this build")
 )]
@@ -184,6 +246,10 @@ pub(crate) fn planned_tool_ids(
             "files" => {
                 ids.insert("read_file".to_owned());
                 ids.insert("list_dir".to_owned());
+                ids.insert("write_file".to_owned());
+                ids.insert("grep".to_owned());
+                ids.insert("glob".to_owned());
+                ids.insert("tree".to_owned());
             }
             #[cfg(feature = "tool-edit")]
             "edit" => {
@@ -217,6 +283,7 @@ pub(crate) fn planned_tool_ids(
             #[cfg(feature = "tool-browser")]
             "browser" => {
                 ids.insert("browser".to_owned());
+                ids.insert("browser_evaluate".to_owned());
             }
             #[cfg(feature = "tool-desktop")]
             "desktop" => {
@@ -234,7 +301,7 @@ pub(crate) fn planned_tool_ids(
                     ids.insert(tool.descriptor().tool_id);
                 }
             }
-            _ => {}
+            other => append_planned_ext_tool_ids(other, &mut ids),
         }
     }
     ids.into_iter().collect()
@@ -262,6 +329,13 @@ fn requested_tool_packs(
             "web",
             "mcp",
             "mesh",
+            "git",
+            "forge",
+            "ast",
+            "docs",
+            "eval",
+            "interact",
+            "async-jobs",
         ],
         ToolPackPreset::Custom(items) => {
             let mut seen = BTreeSet::new();
@@ -310,25 +384,37 @@ fn home_directory_notice(pack: &str) -> Option<&'static str> {
         "lsp" => Some("Skipped `lsp`: disabled while launched from `$HOME`."),
         "dap" => Some("Skipped `dap`: disabled while launched from `$HOME`."),
         "re-disasm" => Some("Skipped `re-disasm`: disabled while launched from `$HOME`."),
+        "git" => Some("Skipped `git`: disabled while launched from `$HOME`."),
+        "ast" => Some("Skipped `ast`: disabled while launched from `$HOME`."),
+        "docs" => Some("Skipped `docs`: disabled while launched from `$HOME`."),
+        "eval" => Some("Skipped `eval`: disabled while launched from `$HOME`."),
         _ => None,
     }
 }
 
 /// Changes a tool before a session gets it.
-type Adapt<'a> = &'a (dyn Fn(Arc<dyn Tool>) -> Arc<dyn Tool> + Sync);
+pub(super) type Adapt<'a> = &'a (dyn Fn(Arc<dyn Tool>) -> Arc<dyn Tool> + Sync);
 
 /// Binds static tool capabilities that declare the published `workspace-root` placeholder handle
 /// to the host's registered workspace handle (`workspace`), matching what `oms-store` does when
 /// loading store modules and keeping `root_handle` validation strict (no untrusted argument
 /// rewriting).
 #[cfg(any(
+    feature = "async-jobs",
     feature = "mesh",
+    feature = "middleware-advanced",
+    feature = "tool-ast",
     feature = "tool-board",
     feature = "tool-browser",
     feature = "tool-dap",
     feature = "tool-desktop",
+    feature = "tool-docs",
     feature = "tool-edit",
+    feature = "tool-eval",
     feature = "tool-files",
+    feature = "tool-forge",
+    feature = "tool-git",
+    feature = "tool-interact",
     feature = "tool-lsp",
     feature = "tool-re-disasm",
     feature = "tool-shell",
@@ -341,13 +427,21 @@ struct WorkspaceHandleTool {
 }
 
 #[cfg(any(
+    feature = "async-jobs",
     feature = "mesh",
+    feature = "middleware-advanced",
+    feature = "tool-ast",
     feature = "tool-board",
     feature = "tool-browser",
     feature = "tool-dap",
     feature = "tool-desktop",
+    feature = "tool-docs",
     feature = "tool-edit",
+    feature = "tool-eval",
     feature = "tool-files",
+    feature = "tool-forge",
+    feature = "tool-git",
+    feature = "tool-interact",
     feature = "tool-lsp",
     feature = "tool-re-disasm",
     feature = "tool-shell",
@@ -370,13 +464,21 @@ impl WorkspaceHandleTool {
 }
 
 #[cfg(any(
+    feature = "async-jobs",
     feature = "mesh",
+    feature = "middleware-advanced",
+    feature = "tool-ast",
     feature = "tool-board",
     feature = "tool-browser",
     feature = "tool-dap",
     feature = "tool-desktop",
+    feature = "tool-docs",
     feature = "tool-edit",
+    feature = "tool-eval",
     feature = "tool-files",
+    feature = "tool-forge",
+    feature = "tool-git",
+    feature = "tool-interact",
     feature = "tool-lsp",
     feature = "tool-re-disasm",
     feature = "tool-shell",
@@ -416,20 +518,28 @@ impl Tool for WorkspaceHandleTool {
 }
 
 #[cfg(any(
+    feature = "async-jobs",
     feature = "mesh",
+    feature = "middleware-advanced",
+    feature = "tool-ast",
     feature = "tool-board",
     feature = "tool-browser",
     feature = "tool-dap",
     feature = "tool-desktop",
+    feature = "tool-docs",
     feature = "tool-edit",
+    feature = "tool-eval",
     feature = "tool-files",
+    feature = "tool-forge",
+    feature = "tool-git",
+    feature = "tool-interact",
     feature = "tool-lsp",
     feature = "tool-re-disasm",
     feature = "tool-shell",
     feature = "tool-ssh",
     feature = "tool-web"
 ))]
-fn register(
+pub(super) fn register(
     registry: &mut ToolRegistry,
     adapt: Adapt<'_>,
     name: &str,
@@ -458,6 +568,7 @@ fn register(
 #[cfg_attr(
     not(all(
         feature = "tool-board",
+        feature = "tool-files",
         feature = "tool-web",
         any(
             feature = "tool-browser",
@@ -469,13 +580,14 @@ fn register(
     )),
     expect(
         unused_variables,
-        reason = "only specific tool packs use data_dir, epochs, redactor, config, or automatic_approval"
+        reason = "only specific tool packs use data_dir, epochs, redactor, config, read_only_mode, or automatic_approval"
     )
 )]
 pub(crate) async fn assemble_tools(
     preset: &ToolPackPreset,
     workspace: &Path,
     expose_workspace_root: bool,
+    mode: ExecutionModeChoice,
     data_dir: &Path,
     store_mgr: &StoreManager,
     context_scope: &ExecutionContextScope,
@@ -496,10 +608,12 @@ pub(crate) async fn assemble_tools(
     registry.set_build_identity(BUILD_IDENTITY);
     let mut host = ToolHost::new();
     #[cfg_attr(
-        not(any(feature = "tool-dap", feature = "tool-lsp")),
+        not(any(feature = "tool-browser", feature = "tool-dap", feature = "tool-lsp")),
         expect(unused_mut, reason = "only these tools keep processes running")
     )]
     let mut processes = ToolProcesses::default();
+    #[cfg(all(feature = "middleware-core", feature = "tool-board"))]
+    let mut active_board_store = None;
     let mut skipped_notices = Vec::new();
 
     let requested = requested_tool_packs(preset, &mut skipped_notices);
@@ -507,6 +621,15 @@ pub(crate) async fn assemble_tools(
     let edit_requested = requested.contains(&"edit");
     #[cfg(feature = "tool-edit")]
     let edit_store = oms_tool_edit::EditStore::new();
+    #[cfg(feature = "tool-ssh")]
+    let shared_ssh_tool = requested.contains(&"ssh").then(|| {
+        Arc::new(oms_tool_ssh::SshTool::new(tool_config::ssh_config(
+            cfg,
+            workspace,
+            automatic_approval,
+            &mut skipped_notices,
+        )))
+    });
 
     let catalog = all_tool_infos();
     for pack in requested {
@@ -526,25 +649,17 @@ pub(crate) async fn assemble_tools(
         match pack {
             #[cfg(feature = "tool-files")]
             "files" => {
-                #[cfg(feature = "tool-edit")]
-                let read_tool: Arc<dyn Tool> = if edit_requested {
-                    // An edit must name lines that the model has read.
-                    let reads = edit_store.clone();
-                    Arc::new(
-                        oms_tool_files::ObservableReadFileTool::new()
-                            .with_default_hashline(true)
-                            .with_observer(Arc::new(move |path, lf_text, displayed| {
-                                reads.record_read(path, lf_text, displayed);
-                            })),
-                    )
-                } else {
-                    Arc::new(oms_tool_files::ReadFileTool)
-                };
-                #[cfg(not(feature = "tool-edit"))]
-                let read_tool: Arc<dyn Tool> = Arc::new(oms_tool_files::ReadFileTool);
-                register(&mut registry, adapt, "read_file", read_tool)?;
-                let list_tool = Arc::new(oms_tool_files::ListDirTool);
-                register(&mut registry, adapt, "list_dir", list_tool)?;
+                register_files_pack(
+                    &mut registry,
+                    adapt,
+                    mode.is_read_only(),
+                    #[cfg(feature = "tool-edit")]
+                    edit_requested,
+                    #[cfg(feature = "tool-edit")]
+                    &edit_store,
+                    #[cfg(feature = "tool-ssh")]
+                    shared_ssh_tool.as_ref(),
+                )?;
             }
             #[cfg(feature = "tool-edit")]
             "edit" => {
@@ -567,6 +682,10 @@ pub(crate) async fn assemble_tools(
                         board_path.display()
                     )
                 })?;
+                #[cfg(feature = "middleware-core")]
+                {
+                    active_board_store = Some(board_store.clone());
+                }
                 let board_tool = oms_tool_board::BoardToolExecutor::new(board_store);
                 register(&mut registry, adapt, "board", Arc::new(board_tool))?;
             }
@@ -612,13 +731,10 @@ pub(crate) async fn assemble_tools(
             }
             #[cfg(feature = "tool-ssh")]
             "ssh" => {
-                let ssh_tool = oms_tool_ssh::SshTool::new(tool_config::ssh_config(
-                    cfg,
-                    workspace,
-                    automatic_approval,
-                    &mut skipped_notices,
-                ));
-                register(&mut registry, adapt, "ssh", Arc::new(ssh_tool))?;
+                if let Some(ssh_tool) = shared_ssh_tool.as_ref() {
+                    let cloned = Arc::clone(ssh_tool);
+                    register(&mut registry, adapt, "ssh", cloned)?;
+                }
             }
             #[cfg(feature = "tool-browser")]
             "browser" => {
@@ -626,20 +742,22 @@ pub(crate) async fn assemble_tools(
                     .ok()
                     .map(|value| value.trim().to_owned())
                     .filter(|value| !value.is_empty());
-                if let Some(url) = cdp_url {
-                    let browser_tool = tool_config::browser_tool(
-                        cfg,
-                        url,
-                        automatic_approval,
-                        &mut skipped_notices,
-                    );
-                    register(&mut registry, adapt, "browser", Arc::new(browser_tool))?;
-                } else {
-                    skipped_notices.push(
-                        "Skipped `browser` tool: set `OMS_BROWSER_CDP_URL` (e.g. `ws://127.0.0.1:9222/devtools/browser`) to attach a CDP browser."
-                            .to_owned(),
-                    );
-                }
+                let (browser_tool, eval_tool, supervisor) = tool_config::browser_tools(
+                    cfg,
+                    cdp_url,
+                    expose_workspace_root.then_some(workspace),
+                    data_dir,
+                    automatic_approval,
+                    &mut skipped_notices,
+                );
+                processes.watch_browser(supervisor);
+                register(&mut registry, adapt, "browser", Arc::new(browser_tool))?;
+                register(
+                    &mut registry,
+                    adapt,
+                    oms_tool_browser::BROWSER_EVALUATE_TOOL_ID,
+                    Arc::new(eval_tool),
+                )?;
             }
             #[cfg(feature = "tool-desktop")]
             "desktop" => {
@@ -707,7 +825,17 @@ pub(crate) async fn assemble_tools(
                     register(&mut registry, adapt, &name, Arc::clone(tool))?;
                 }
             }
-            _ => {}
+            other => register_extension_pack(
+                other,
+                &mut registry,
+                adapt,
+                workspace,
+                data_dir,
+                auth_domain,
+                epochs,
+                redactor,
+                &mut skipped_notices,
+            )?,
         }
     }
 
@@ -789,6 +917,8 @@ pub(crate) async fn assemble_tools(
         registry,
         host,
         processes,
+        #[cfg(all(feature = "middleware-core", feature = "tool-board"))]
+        board_store: active_board_store,
         active_tool_ids,
         skipped_notices,
     })

@@ -64,6 +64,7 @@ async fn the_swarm_tools_are_there_before_the_store_modules() {
             &ToolPackPreset::parse("mesh"),
             &dir,
             false,
+            ExecutionModeChoice::Normal,
             &dir,
             &store,
             &ExecutionContextScope::UserGlobal,
@@ -107,6 +108,7 @@ async fn store_modules_are_not_left_out_without_a_notice() {
             &ToolPackPreset::None,
             &dir,
             false,
+            ExecutionModeChoice::Normal,
             &dir,
             &store,
             &scope,
@@ -162,6 +164,7 @@ async fn disabled_store_loading_skips_explicit_and_active_store_modules() {
             &ToolPackPreset::None,
             &dir,
             false,
+            ExecutionModeChoice::Normal,
             &dir,
             &store,
             &scope,
@@ -188,6 +191,7 @@ async fn disabled_store_loading_skips_explicit_and_active_store_modules() {
         &ToolPackPreset::None,
         &dir,
         false,
+        ExecutionModeChoice::Normal,
         &dir,
         &store,
         &scope,
@@ -235,6 +239,7 @@ async fn static_file_tools_bind_workspace_root_capabilities_to_host_workspace_ha
         &ToolPackPreset::parse("files"),
         &dir,
         true,
+        ExecutionModeChoice::Normal,
         &dir,
         &store,
         &ExecutionContextScope::UserGlobal,
@@ -256,7 +261,17 @@ async fn static_file_tools_bind_workspace_root_capabilities_to_host_workspace_ha
 
     let expected = workspace_handle().unwrap();
     let tools = registered.into_inner().unwrap();
-    assert_eq!(assembled.active_tool_ids, ["list_dir", "read_file"]);
+    assert_eq!(
+        assembled.active_tool_ids,
+        [
+            "glob",
+            "grep",
+            "list_dir",
+            "read_file",
+            "tree",
+            "write_file"
+        ]
+    );
     for tool in tools {
         let descriptor = tool.descriptor();
         let tool_id = descriptor.tool_id;
@@ -264,17 +279,33 @@ async fn static_file_tools_bind_workspace_root_capabilities_to_host_workspace_ha
         assert!(
             caps.iter().any(|cap| matches!(
                 cap,
-                CapabilitySpec::FsRead { root_handle, .. } if root_handle == &expected
+                CapabilitySpec::FsRead { root_handle, .. }
+                | CapabilitySpec::FsWrite { root_handle, .. }
+                if root_handle == &expected
             )),
             "{tool_id} must declare host workspace handle `{}`: {caps:?}",
             expected.as_str()
         );
-        let inv_caps = tool
-            .invocation_capabilities(&serde_json::json!({
+        let sample_args = match tool_id.as_str() {
+            "grep" => serde_json::json!({
+                "root_handle": expected.as_str(),
+                "pattern": "hello"
+            }),
+            "glob" => serde_json::json!({
+                "root_handle": expected.as_str(),
+                "pattern": "*.rs"
+            }),
+            "write_file" => serde_json::json!({
+                "root_handle": expected.as_str(),
+                "path": "notes.txt",
+                "content": "hi\n"
+            }),
+            _ => serde_json::json!({
                 "root_handle": expected.as_str(),
                 "path": "notes.txt"
-            }))
-            .unwrap();
+            }),
+        };
+        let inv_caps = tool.invocation_capabilities(&sample_args).unwrap();
         assert!(
             inv_caps.iter().all(|cap| match cap {
                 CapabilitySpec::FsRead { root_handle, .. }
@@ -348,6 +379,7 @@ fn mcp_assembly_enforces_empty_only_mcp_allowlist_and_skips_unconsented_project_
                 &ToolPackPreset::parse("mcp"),
                 &ws,
                 true,
+                ExecutionModeChoice::Normal,
                 &data,
                 &store,
                 &ExecutionContextScope::UserGlobal,

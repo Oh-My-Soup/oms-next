@@ -164,12 +164,12 @@ fn load_stats_summary(
     match store.query_overall(&filter) {
         Ok(rollup) => Some(StatsUsageSummary {
             turns: rollup.turn_count,
-            input_tokens: rollup.input_tokens,
-            output_tokens: rollup.output_tokens,
-            cached_input_tokens: rollup.cached_input_tokens,
-            reasoning_tokens: rollup.reasoning_tokens,
-            total_cost_usd: oms_stats::format_micro_usd(rollup.total_cost_micro_usd),
-            total_aiu: oms_stats::format_nano_aiu(rollup.total_nano_aiu),
+            input_tokens: u64::try_from(rollup.input_tokens).unwrap_or(u64::MAX),
+            output_tokens: u64::try_from(rollup.output_tokens).unwrap_or(u64::MAX),
+            cached_input_tokens: u64::try_from(rollup.cached_input_tokens).unwrap_or(u64::MAX),
+            reasoning_tokens: u64::try_from(rollup.reasoning_tokens).unwrap_or(u64::MAX),
+            total_cost_usd: oms_stats::format_micro_usd(rollup.cost.total_micro_usd, 4),
+            total_aiu: oms_stats::format_nano_aiu(rollup.aiu.normalized_nano_aiu, 2),
         }),
         Err(error) => {
             notes.push(format!("Could not query stats rollup: {error}"));
@@ -199,15 +199,27 @@ fn load_auth_account_summaries(
 ) -> Vec<AuthQuotaAccountSummary> {
     use std::collections::BTreeMap;
 
+    if !data_dir.join("agent.db").is_file() {
+        return Vec::new();
+    }
     let store = match crate::auth::open_credential_store(data_dir, None) {
-        Ok(Some(store)) => store,
-        Ok(None) => return Vec::new(),
+        Ok(store) => store,
         Err(error) => {
             notes.push(format!("Could not inspect auth credential store: {error}"));
             return Vec::new();
         }
     };
-    let records = match store.list_metadata(provider_filter) {
+    let provider_id = match provider_filter {
+        Some(raw) => match oms_auth::ProviderId::new(raw) {
+            Ok(id) => Some(id),
+            Err(error) => {
+                notes.push(format!("Ignored invalid provider filter `{raw}`: {error}"));
+                return Vec::new();
+            }
+        },
+        None => None,
+    };
+    let records = match store.list_metadata(provider_id.as_ref()) {
         Ok(records) => records,
         Err(error) => {
             notes.push(format!("Could not list auth accounts: {error}"));
@@ -216,11 +228,11 @@ fn load_auth_account_summaries(
     };
     let mut by_provider: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     for rec in records {
-        let entry = by_provider.entry(rec.provider).or_insert((0, 0));
+        let entry = by_provider
+            .entry(rec.provider.as_str().to_owned())
+            .or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
         entry.1 = entry.1.saturating_add(1);
-        if !rec.disabled {
-            entry.0 = entry.0.saturating_add(1);
-        }
     }
     by_provider
         .into_iter()

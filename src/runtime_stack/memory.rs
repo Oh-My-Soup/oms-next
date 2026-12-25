@@ -8,6 +8,8 @@ use oms_runtime::{ContributionBlobLoader, SessionCoordinatorBuilder};
 use oms_sdk::{MemorySystem, SdkError};
 use oms_storage_sqlite::{SqliteSessionStore, session_blob_scope};
 
+#[cfg(feature = "middleware-core")]
+use super::middleware::MiddlewareBlobResolvers;
 use crate::config::{MemoryBackendChoice, OmsResult};
 
 /// A runtime builder with the chosen memory backend connected.
@@ -38,12 +40,18 @@ impl ContributionBlobLoader for MnemopiContributionBlobLoader {
 /// and session-scoped SQLite blobs cleanly across all memory/middleware feature combos.
 pub(super) struct CompositeContributionBlobLoader {
     pub(super) inner: Option<Arc<dyn ContributionBlobLoader>>,
+    #[cfg(feature = "middleware-core")]
+    pub(super) middleware_blobs: MiddlewareBlobResolvers,
     pub(super) session_store: SqliteSessionStore,
     pub(super) session_id: SessionId,
 }
 
 impl ContributionBlobLoader for CompositeContributionBlobLoader {
     fn load_bytes(&self, blob_ref: &BlobRef) -> Result<Vec<u8>, SdkError> {
+        #[cfg(feature = "middleware-core")]
+        if let Some(bytes) = self.middleware_blobs.resolve(blob_ref) {
+            return Ok(bytes);
+        }
         let raw = blob_ref.as_str();
         if raw.starts_with("blob:mode:plan:") {
             return Ok(

@@ -12,11 +12,14 @@
 #![forbid(unsafe_code)]
 
 mod assembly;
+mod assembly_ext;
 mod authority;
 #[cfg(feature = "tool-board")]
 mod board_identity;
 #[cfg(feature = "tool-board")]
 mod signed_board;
+#[cfg(all(feature = "tool-files", feature = "tool-ssh"))]
+mod ssh_uri;
 #[cfg(feature = "tool-web")]
 mod web;
 
@@ -37,7 +40,7 @@ pub(crate) use self::{
 pub(crate) use self::{board_identity::BoardIdentity, signed_board::sign_board};
 
 /// Names of the tools that the packs below can register.
-pub(crate) const BUILT_IN_TOOL_IDS: [&str; 43] = [
+pub(crate) const BUILT_IN_TOOL_IDS: [&str; 44] = [
     "advise",
     "ask",
     "ast_edit",
@@ -57,6 +60,7 @@ pub(crate) const BUILT_IN_TOOL_IDS: [&str; 43] = [
     "github",
     "gitlab",
     "glob",
+    "goal",
     "grep",
     "learn",
     "list_dir",

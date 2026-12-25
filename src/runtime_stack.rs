@@ -12,12 +12,17 @@
 #![forbid(unsafe_code)]
 
 mod approval_rules;
+#[cfg(all(feature = "middleware-core", feature = "tool-board"))]
+mod board_hook;
 mod launch_options;
+#[cfg(all(feature = "middleware-core", feature = "tool-lsp"))]
+mod lsp_hook;
 mod memory;
 #[cfg(feature = "middleware-core")]
-mod mode_gate;
+mod middleware;
 mod observer;
 mod role;
+mod setup;
 #[cfg(feature = "mesh")]
 mod swarm_connection;
 #[cfg(all(
@@ -30,42 +35,47 @@ mod tests;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use oms_contracts::{
-    AuthorizationDomain, BranchId, EngineEvent, LeaseEpoch, PolicyEpoch, ResourceHandleId,
-    SessionId,
-};
+use oms_contracts::{AuthorizationDomain, BranchId, EngineEvent, SessionId};
 use oms_platform_user::private::create_dir_all;
 use oms_runtime::{
     AutoApproveTrustedChannel, ContributionBlobLoader, RuntimeError, SessionCoordinator,
-    SessionCoordinatorBuilder, SessionCoordinatorConfig, ToolHost, TurnSummary,
+    SessionCoordinatorConfig, ToolHost, TurnSummary,
 };
-use oms_sdk::{CancelSignal, SessionStore, Tool, TrustedApprovalChannel};
+use oms_sdk::{CancelSignal, Tool, TrustedApprovalChannel};
 use oms_security_runtime::{
-    BrokeredRoot, ConfinedFsCapBroker, DEFAULT_MAX_WRITE_BYTES, LiveEpochFence, LiveEpochs,
-    StreamingLiteralRedactor,
+    BrokeredRoot, ConfinedFsCapBroker, DEFAULT_MAX_WRITE_BYTES, StreamingLiteralRedactor,
 };
-use oms_storage_sqlite::SqliteSessionStore;
-use oms_store::{HostGrantStore, StoreManager};
+use oms_store::StoreManager;
 use tokio::sync::broadcast;
 
-pub use self::launch_options::RuntimeLaunchOptions;
+pub use self::launch_options::{
+    GoalLaunchBudget, RuntimeLaunchOptions, parse_duration_ms_flag, parse_usd_micros_flag,
+};
 #[cfg(feature = "middleware-core")]
-use self::mode_gate::connect_mode_gate;
+use self::middleware::{
+    MiddlewareBlobResolvers, build_goal_tool, connect_core_middlewares, core_middleware_identity,
+};
+#[cfg(any(feature = "frontend-acp", feature = "frontend-tui"))]
+pub(crate) use self::setup::allocate_next_session_id;
+#[cfg(any(feature = "frontend-acp", feature = "frontend-tui", feature = "mesh"))]
+use self::setup::wait_for_background_storage;
 #[cfg(feature = "mesh")]
 pub(crate) use self::{approval_rules::is_denied_tool, swarm_connection::SubagentSession};
 use self::{
     approval_rules::{approval_policy, unknown_denied_tools},
     memory::{CompositeContributionBlobLoader, connect_memory},
     observer::{ObserverConnection, connect_observer},
+    setup::{OpenStores, choose_session, open_stores, render_system_instructions, start_session},
 };
 pub(crate) use self::{
     observer::{ObserverLossReport, is_wss_url, last_observer_losses, resolve_observer_ws_url},
     role::{Client, MeshKeeper, StackRole},
+    setup::{scrub_with_redactor, workspace_handle},
 };
 #[cfg(feature = "mesh")]
 use crate::mesh_host::{Agent, MainMember};
 use crate::{
-    config::{self, ExecutionModeChoice, OmsNextConfig, OmsResult},
+    config::{self, ExecutionModeChoice, OmsNextConfig},
     daemon_client::DaemonSessionLease,
     mesh_options::MeshSettings,
     providers::{self, ResolvedProviderSpec, Routing, ThinkingDeltaHook},
@@ -177,6 +187,18 @@ pub(crate) struct ActiveRuntimeStack {
     pub session_id: SessionId,
     pub branch_id: BranchId,
     pub data_dir: PathBuf,
+    #[cfg(feature = "middleware-core")]
+    #[cfg_attr(
+        not(feature = "frontend-tui"),
+        expect(dead_code, reason = "read by interactive frontend commands")
+    )]
+    pub ttsr_engine: Arc<oms_middleware_core::TtsrRuleEngine>,
+    #[cfg(feature = "middleware-core")]
+    #[cfg_attr(
+        not(feature = "frontend-tui"),
+        expect(dead_code, reason = "read by interactive frontend commands")
+    )]
+    pub goal_controller: Option<oms_middleware_core::GoalController>,
     /// The place of the main agent in its swarm.
     #[cfg(feature = "mesh")]
     pub swarm: Option<MainMember>,
@@ -287,217 +309,6 @@ impl ActiveRuntimeStack {
             lease.release().await;
         }
     }
-}
-
-/// Wait up to `limit` for every remaining clone of the coordinator's event sender to drop.
-///
-/// Background storage tasks spawned by `SessionCoordinator` (resumed-session blob collection and
-/// the retention worker) hold a clone of `event_tx` alongside their cloned `SqliteSessionStore`
-/// and `MemorySystem` handles, dropping those handles as they exit. Waiting for channel closure
-/// deterministically releases open SQLite file handles before teardown returns (critical on
-/// Windows/NTFS).
-#[cfg(any(feature = "frontend-acp", feature = "frontend-tui", feature = "mesh"))]
-async fn wait_for_background_storage(
-    mut events: broadcast::Receiver<EngineEvent>,
-    limit: Duration,
-) {
-    let drain = async {
-        while let Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) = events.recv().await {}
-    };
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "teardown wait is bounded; if a task stalls past the limit teardown still completes"
-    )]
-    let _ = tokio::time::timeout(limit, drain).await;
-}
-
-/// Allocate a fresh unused numeric [`SessionId`] strictly greater than all existing sessions
-/// in `store`.
-pub(crate) fn allocate_next_session_id(store: &SqliteSessionStore) -> OmsResult<SessionId> {
-    const PAGE_SIZE: usize = 10_000;
-    let mut offset = 0usize;
-    let mut max_id = 0u64;
-    loop {
-        let page = store
-            .list_sessions(PAGE_SIZE, offset)
-            .map_err(|error| format!("failed listing sessions to allocate ID: {error}"))?;
-        let page_len = page.len();
-        if let Some(last) = page.last() {
-            max_id = max_id.max(last.session_id.as_u64());
-        }
-        if page_len < PAGE_SIZE {
-            break;
-        }
-        offset = offset.saturating_add(page_len);
-    }
-    let next = max_id
-        .checked_add(1)
-        .ok_or_else(|| "exhausted numeric session IDs".to_owned())?;
-    Ok(SessionId::new(next))
-}
-
-/// Scrub `text` through `redactor`, replacing any registered secret literals with `[REDACTED]`.
-pub(crate) fn scrub_with_redactor(redactor: &StreamingLiteralRedactor, text: &str) -> String {
-    String::from_utf8_lossy(&redactor.redact_bytes(text.as_bytes())).into_owned()
-}
-
-/// The name under which file tools know the workspace.
-pub(crate) fn workspace_handle() -> OmsResult<ResourceHandleId> {
-    ResourceHandleId::new("workspace").map_err(|error| format!("invalid workspace handle: {error}"))
-}
-
-/// The durable stores of a data directory and the epochs they start with.
-struct OpenStores {
-    sessions: SqliteSessionStore,
-    grants: HostGrantStore,
-    policy_epoch: PolicyEpoch,
-    epochs: LiveEpochFence,
-}
-
-/// Open the `SQLite` WAL session store and the context-bound host grant store.
-fn open_stores(opts: &RuntimeLaunchOptions, expose_workspace_root: bool) -> OmsResult<OpenStores> {
-    let session_store = SqliteSessionStore::open(opts.data_dir.join("sessions.sqlite"))
-        .map_err(|error| format!("failed to open sessions.sqlite: {error}"))?;
-    let grant_store = HostGrantStore::open_for_data_dir(&opts.data_dir)
-        .map_err(|error| format!("failed to open grants.sqlite: {error}"))?;
-    if expose_workspace_root {
-        grant_store
-            .assert_outside_project(&opts.workspace)
-            .map_err(|error| format!("unsafe grant store inside workspace: {error}"))?;
-    }
-
-    let policy_epoch = grant_store
-        .current_policy_epoch()
-        .map_err(|error| format!("failed reading current policy_epoch: {error}"))?;
-    let capability_epoch = grant_store
-        .current_capability_epoch()
-        .map_err(|error| format!("failed reading current capability_epoch: {error}"))?;
-    let epochs = LiveEpochFence::new(LiveEpochs::new(
-        LeaseEpoch::initial(),
-        policy_epoch,
-        capability_epoch,
-    ));
-    Ok(OpenStores {
-        sessions: session_store,
-        grants: grant_store,
-        policy_epoch,
-        epochs,
-    })
-}
-
-/// Choose the durable `(session_id, branch_id)`, and whether that session already exists.
-async fn choose_session(
-    session_store: &SqliteSessionStore,
-    opts: &RuntimeLaunchOptions,
-) -> Result<(SessionId, BranchId, bool), StackError> {
-    if let Some(explicit_id) = opts.session_id {
-        let sid = SessionId::new(explicit_id);
-        let existing_header = session_store
-            .load_header(sid)
-            .await
-            .map_err(|error| format!("failed checking session {explicit_id}: {error}"))?;
-        if let Some(header) = existing_header {
-            let bid = opts
-                .branch_id
-                .map_or(header.active_branch_id, BranchId::new);
-            // The store returns an empty transcript for a branch that does not exist, and the
-            // session would go on without its history.
-            if opts.require_existing_session && bid != header.active_branch_id {
-                let transcript = session_store
-                    .load_transcript(sid, bid)
-                    .await
-                    .map_err(|error| format!("failed checking branch {bid}: {error}"))?;
-                if transcript.is_empty() {
-                    return Err(StackError::BranchNotFound(format!(
-                        "session {explicit_id} has no branch {bid}"
-                    )));
-                }
-            }
-            Ok((sid, bid, true))
-        } else {
-            if opts.require_existing_session {
-                return Err(StackError::SessionNotFound(format!(
-                    "session not found: {explicit_id}"
-                )));
-            }
-            let bid = opts.branch_id.map_or_else(BranchId::initial, BranchId::new);
-            Ok((sid, bid, false))
-        }
-    } else {
-        let sid = allocate_next_session_id(session_store)?;
-        let bid = opts.branch_id.map_or_else(BranchId::initial, BranchId::new);
-        Ok((sid, bid, false))
-    }
-}
-
-fn render_system_instructions(
-    mode: ExecutionModeChoice,
-    goal: Option<&str>,
-    ws_handle: &ResourceHandleId,
-    expose_workspace_root: bool,
-) -> String {
-    let mode_clause = match mode {
-        ExecutionModeChoice::Normal => "",
-        ExecutionModeChoice::Plan => {
-            " Execution mode is PLAN (read-only analysis; do not attempt mutating writes or shell execution)."
-        }
-        ExecutionModeChoice::Explore => {
-            " Execution mode is EXPLORE (read-only reconnaissance; inspect before mutating)."
-        }
-        ExecutionModeChoice::Goal => {
-            " Execution mode is GOAL (autonomous goal-driven execution within configured budgets)."
-        }
-        ExecutionModeChoice::Prewalk => {
-            " Execution mode is PREWALK (read-only planning pass before approved execution handoff)."
-        }
-    };
-    let goal_clause = goal
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map_or_default(|goal| format!("\nActive session goal: {goal}"));
-    if expose_workspace_root {
-        format!(
-            "You are OMS v2 (oms-next), a formally verified modular Rust coding assistant. Authorized workspace filesystem root_handle is \"{}\"; pass root_handle: \"{}\" when invoking filesystem tools such as read_file, list_dir, or edit.{mode_clause}{goal_clause}",
-            ws_handle.as_str(),
-            ws_handle.as_str()
-        )
-    } else {
-        format!(
-            "You are OMS v2 (oms-next), a formally verified modular Rust coding assistant. Direct filesystem tool roots are disabled while launched from $HOME to protect local OMS credentials and grant stores; launch `oms-next` inside a project directory to enable workspace file tools.{mode_clause}{goal_clause}"
-        )
-    }
-}
-
-/// Create or recover the durable session. The error text contains no secrets.
-async fn start_session(
-    builder: SessionCoordinatorBuilder,
-    session_id: SessionId,
-    should_recover: bool,
-    redactor: &StreamingLiteralRedactor,
-) -> Result<SessionCoordinator, StackError> {
-    let (action, started) = if should_recover {
-        let recovered = builder.recover_session(true).await;
-        (
-            "recover",
-            recovered.map(|(coordinator, _report)| coordinator),
-        )
-    } else {
-        ("create", builder.create_session().await)
-    };
-    started.map_err(|error| {
-        let message = format!(
-            "failed to {action} session {}: {}",
-            session_id.as_u64(),
-            scrub_with_redactor(redactor, &error.to_string())
-        );
-        match error {
-            RuntimeError::SessionNotFound(_) => StackError::SessionNotFound(message),
-            RuntimeError::FenceConflict(_) if !should_recover => {
-                StackError::SessionIdTaken(message)
-            }
-            _ => StackError::Other(message),
-        }
-    })
 }
 
 /// Assemble and initialize a complete durable [`ActiveRuntimeStack`] from persistent config
@@ -718,12 +529,21 @@ async fn try_build_runtime_stack(
     #[cfg(feature = "tool-board")]
     let board_identity =
         role.board_identity(&opts.data_dir, &opts.workspace, session_id, &preset)?;
+    #[cfg(all(feature = "middleware-core", feature = "tool-lsp"))]
+    let lsp_writethrough_slot: Arc<
+        std::sync::OnceLock<Arc<oms_middleware_core::LspWritethroughMiddleware>>,
+    > = Arc::new(std::sync::OnceLock::new());
     let adapt = |tool: Arc<dyn Tool>| {
         #[cfg(feature = "tool-board")]
         let tool = match &board_identity {
             Some(identity) => tools::sign_board(tool, identity),
             None => tool,
         };
+        #[cfg(all(feature = "middleware-core", feature = "tool-lsp"))]
+        let tool = lsp_hook::PostEditWritethroughTool::wrap_if_edit_tool(
+            tool,
+            Arc::clone(&lsp_writethrough_slot),
+        );
         #[cfg(feature = "mesh")]
         let tool = connection.adapt(tool);
         tool
@@ -741,6 +561,7 @@ async fn try_build_runtime_stack(
         &preset,
         &opts.workspace,
         expose_workspace_root,
+        mode,
         &opts.data_dir,
         &store_mgr,
         &context_scope,
@@ -758,6 +579,28 @@ async fn try_build_runtime_stack(
         &adapt,
     )
     .await?;
+    #[cfg(feature = "middleware-core")]
+    let goal_controller = {
+        let budget = oms_middleware_core::GoalBudgetConfig {
+            max_wall_clock_ms: opts.goal_budget.max_wall_clock_ms,
+            warn_cost_micros_usd: opts.goal_budget.warn_cost_micros_usd,
+            max_cost_micros_usd: opts.goal_budget.max_cost_micros_usd,
+            ..oms_middleware_core::GoalBudgetConfig::default()
+        };
+        match build_goal_tool(mode, opts.goal_override.as_deref(), budget)? {
+            Some((controller, goal_tool)) => {
+                if let Err(error) = assembled.registry.register_static(goal_tool) {
+                    assembled
+                        .skipped_notices
+                        .push(format!("Skipped `goal` tool registration: {error}"));
+                } else {
+                    assembled.active_tool_ids.push("goal".to_owned());
+                }
+                Some(controller)
+            }
+            None => None,
+        }
+    };
     #[cfg(feature = "context-discovery")]
     assembled.skipped_notices.extend(context_notices);
     assembled.skipped_notices.extend(mesh_notices);
@@ -793,6 +636,34 @@ async fn try_build_runtime_stack(
     #[cfg(feature = "middleware-core")]
     let active_descriptors = assembled.registry.descriptors();
 
+    #[cfg(all(feature = "middleware-core", feature = "tool-lsp"))]
+    let lsp_writethrough = match assembled.processes.language_servers() {
+        Some(lsp_tool) => {
+            let (_, mw_identity) = core_middleware_identity()?;
+            let mw = lsp_hook::build_lsp_writethrough_middleware(
+                mw_identity,
+                lsp_tool,
+                Arc::clone(&fs_broker) as Arc<dyn oms_sdk::HostCapProxy>,
+            );
+            drop(lsp_writethrough_slot.set(Arc::clone(&mw)));
+            Some(mw)
+        }
+        None => None,
+    };
+    #[cfg(all(feature = "middleware-core", feature = "tool-board"))]
+    let board_guard = match assembled.board_store.clone() {
+        Some(store) => {
+            let (_, mw_identity) = core_middleware_identity()?;
+            let handle = board_identity.as_ref().map(|id| id.name().to_owned());
+            Some(board_hook::build_board_write_guard_middleware(
+                mw_identity,
+                store,
+                handle,
+            ))
+        }
+        None => None,
+    };
+
     let mut builder =
         SessionCoordinator::builder(coord_cfg, session_store.clone(), built_provider.provider)
             .with_provider_capabilities(built_provider.capabilities)
@@ -817,6 +688,13 @@ async fn try_build_runtime_stack(
     let composite_loader: Arc<dyn ContributionBlobLoader> =
         Arc::new(CompositeContributionBlobLoader {
             inner: memory.blob_loader,
+            #[cfg(feature = "middleware-core")]
+            middleware_blobs: MiddlewareBlobResolvers {
+                #[cfg(feature = "tool-lsp")]
+                lsp_writethrough: lsp_writethrough.clone(),
+                #[cfg(feature = "tool-board")]
+                board_guard: board_guard.clone(),
+            },
             session_store,
             session_id,
         });
@@ -832,9 +710,21 @@ async fn try_build_runtime_stack(
     assembled.skipped_notices.extend(observer.notice);
     let builder = observer.builder;
 
-    // 11. Wire Slot 5 ModeGateMiddleware when `middleware-core` is compiled.
+    // 11. Wire Slot 5 core middlewares (`ModeGateMiddleware`, `TtsrRuleEngine`, `PrewalkController`,
+    //     `LspWritethroughMiddleware`, `BoardWriteGuardMiddleware`).
     #[cfg(feature = "middleware-core")]
-    let builder = connect_mode_gate(builder, mode, &active_descriptors)?;
+    let (builder, ttsr_engine) = connect_core_middlewares(
+        builder,
+        mode,
+        &active_descriptors,
+        &opts.data_dir,
+        expose_workspace_root.then_some(opts.workspace.as_path()),
+        #[cfg(feature = "tool-lsp")]
+        lsp_writethrough,
+        #[cfg(feature = "tool-board")]
+        board_guard,
+        &mut assembled.skipped_notices,
+    )?;
     #[cfg(not(feature = "middleware-core"))]
     if mode != ExecutionModeChoice::Normal {
         assembled.skipped_notices.push(format!(
@@ -915,6 +805,10 @@ async fn try_build_runtime_stack(
         session_id,
         branch_id,
         data_dir: opts.data_dir.clone(),
+        #[cfg(feature = "middleware-core")]
+        ttsr_engine,
+        #[cfg(feature = "middleware-core")]
+        goal_controller,
         #[cfg(feature = "mesh")]
         swarm,
     })
