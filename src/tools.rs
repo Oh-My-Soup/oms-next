@@ -21,6 +21,22 @@ mod mcp;
 mod signed_board;
 #[cfg(feature = "tool-web")]
 mod web;
+#[cfg(any(
+    feature = "mesh",
+    feature = "tool-board",
+    feature = "tool-browser",
+    feature = "tool-dap",
+    feature = "tool-desktop",
+    feature = "tool-edit",
+    feature = "tool-files",
+    feature = "tool-lsp",
+    feature = "tool-mcp-bridge",
+    feature = "tool-re-disasm",
+    feature = "tool-shell",
+    feature = "tool-ssh",
+    feature = "tool-web"
+))]
+mod workspace_handle;
 
 #[cfg(feature = "tool-board")]
 use std::path::{Path, PathBuf};

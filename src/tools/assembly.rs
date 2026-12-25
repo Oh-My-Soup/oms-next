@@ -5,99 +5,19 @@ mod tests;
 
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
-#[cfg(any(
-    feature = "mesh",
-    feature = "tool-board",
-    feature = "tool-browser",
-    feature = "tool-dap",
-    feature = "tool-desktop",
-    feature = "tool-edit",
-    feature = "tool-files",
-    feature = "tool-lsp",
-    feature = "tool-mcp-bridge",
-    feature = "tool-re-disasm",
-    feature = "tool-shell",
-    feature = "tool-ssh",
-    feature = "tool-web"
-))]
-use async_trait::async_trait;
 #[cfg(feature = "tool-files")]
 use oms_contracts::ContentDigest;
 use oms_contracts::{AuthorizationDomain, ExecutionContextScope, PolicyEpoch, SessionId};
-#[cfg(any(
-    feature = "mesh",
-    feature = "tool-board",
-    feature = "tool-browser",
-    feature = "tool-dap",
-    feature = "tool-desktop",
-    feature = "tool-edit",
-    feature = "tool-files",
-    feature = "tool-lsp",
-    feature = "tool-mcp-bridge",
-    feature = "tool-re-disasm",
-    feature = "tool-shell",
-    feature = "tool-ssh",
-    feature = "tool-web"
-))]
-use oms_contracts::{
-    CapabilitySpec, ConflictFootprint, ResourceHandleId, ToolDescriptor, ToolInvocation, ToolOutput,
-};
 use oms_kernel::CapabilitySet;
-use oms_runtime::{ToolHost, ToolRegistry, WasmComponentConfig};
+use oms_runtime::{RuntimeError, ToolHost, ToolRegistry, WasmComponentConfig};
+#[cfg(feature = "tool-files")]
+use oms_sdk::SdkError;
 use oms_sdk::Tool;
-#[cfg(any(
-    feature = "mesh",
-    feature = "tool-board",
-    feature = "tool-browser",
-    feature = "tool-dap",
-    feature = "tool-desktop",
-    feature = "tool-edit",
-    feature = "tool-files",
-    feature = "tool-lsp",
-    feature = "tool-mcp-bridge",
-    feature = "tool-re-disasm",
-    feature = "tool-shell",
-    feature = "tool-ssh",
-    feature = "tool-web"
-))]
-use oms_sdk::{SdkError, ToolExecutionContext};
 use oms_security_runtime::{ConfinedFsCapBroker, LiveEpochFence, StreamingLiteralRedactor};
 use oms_storage_sqlite::SqliteSessionStore;
 #[cfg(feature = "tool-files")]
 use oms_storage_sqlite::session_blob_scope;
 use oms_store::StoreManager;
-#[cfg(any(
-    feature = "mesh",
-    feature = "tool-board",
-    feature = "tool-browser",
-    feature = "tool-dap",
-    feature = "tool-desktop",
-    feature = "tool-edit",
-    feature = "tool-files",
-    feature = "tool-lsp",
-    feature = "tool-mcp-bridge",
-    feature = "tool-re-disasm",
-    feature = "tool-shell",
-    feature = "tool-ssh",
-    feature = "tool-web"
-))]
-use oms_store::with_workspace_handle;
-#[cfg(any(
-    feature = "mesh",
-    feature = "tool-board",
-    feature = "tool-browser",
-    feature = "tool-dap",
-    feature = "tool-desktop",
-    feature = "tool-edit",
-    feature = "tool-files",
-    feature = "tool-lsp",
-    feature = "tool-mcp-bridge",
-    feature = "tool-re-disasm",
-    feature = "tool-shell",
-    feature = "tool-ssh",
-    feature = "tool-web"
-))]
-use serde_json::Value;
 
 #[cfg(feature = "tool-board")]
 use super::board_database;
@@ -105,6 +25,22 @@ use super::board_database;
 use super::mcp;
 #[cfg(feature = "tool-web")]
 use super::web;
+#[cfg(any(
+    feature = "mesh",
+    feature = "tool-board",
+    feature = "tool-browser",
+    feature = "tool-dap",
+    feature = "tool-desktop",
+    feature = "tool-edit",
+    feature = "tool-files",
+    feature = "tool-lsp",
+    feature = "tool-mcp-bridge",
+    feature = "tool-re-disasm",
+    feature = "tool-shell",
+    feature = "tool-ssh",
+    feature = "tool-web"
+))]
+use super::workspace_handle::bind_workspace_handle;
 use super::{all_tool_infos, normalize_tool_pack_name};
 #[cfg(any(
     feature = "mesh",
@@ -335,107 +271,6 @@ fn home_directory_notice(pack: &str) -> Option<&'static str> {
 /// Changes a tool before a session gets it.
 type Adapt<'a> = &'a (dyn Fn(Arc<dyn Tool>) -> Arc<dyn Tool> + Sync);
 
-/// Binds static tool capabilities that declare the published `workspace-root` placeholder handle
-/// to the host's registered workspace handle (`workspace`), matching what `oms-store` does when
-/// loading store modules and keeping `root_handle` validation strict (no untrusted argument
-/// rewriting).
-#[cfg(any(
-    feature = "mesh",
-    feature = "tool-board",
-    feature = "tool-browser",
-    feature = "tool-dap",
-    feature = "tool-desktop",
-    feature = "tool-edit",
-    feature = "tool-files",
-    feature = "tool-lsp",
-    feature = "tool-mcp-bridge",
-    feature = "tool-re-disasm",
-    feature = "tool-shell",
-    feature = "tool-ssh",
-    feature = "tool-web"
-))]
-struct WorkspaceHandleTool {
-    inner: Arc<dyn Tool>,
-    host_handle: ResourceHandleId,
-}
-
-#[cfg(any(
-    feature = "mesh",
-    feature = "tool-board",
-    feature = "tool-browser",
-    feature = "tool-dap",
-    feature = "tool-desktop",
-    feature = "tool-edit",
-    feature = "tool-files",
-    feature = "tool-lsp",
-    feature = "tool-mcp-bridge",
-    feature = "tool-re-disasm",
-    feature = "tool-shell",
-    feature = "tool-ssh",
-    feature = "tool-web"
-))]
-impl WorkspaceHandleTool {
-    fn rewrite_footprint(&self, mut footprint: ConflictFootprint) -> ConflictFootprint {
-        for resource in footprint
-            .read_resources
-            .iter_mut()
-            .chain(footprint.write_resources.iter_mut())
-        {
-            if resource.as_str() == "workspace-root" {
-                resource.clone_from(&self.host_handle);
-            }
-        }
-        footprint
-    }
-}
-
-#[cfg(any(
-    feature = "mesh",
-    feature = "tool-board",
-    feature = "tool-browser",
-    feature = "tool-dap",
-    feature = "tool-desktop",
-    feature = "tool-edit",
-    feature = "tool-files",
-    feature = "tool-lsp",
-    feature = "tool-mcp-bridge",
-    feature = "tool-re-disasm",
-    feature = "tool-shell",
-    feature = "tool-ssh",
-    feature = "tool-web"
-))]
-#[async_trait]
-impl Tool for WorkspaceHandleTool {
-    fn descriptor(&self) -> ToolDescriptor {
-        let mut descriptor = self.inner.descriptor();
-        descriptor.required_capabilities =
-            with_workspace_handle(&descriptor.required_capabilities, &self.host_handle);
-        descriptor.conflict_footprint = descriptor
-            .conflict_footprint
-            .map(|footprint| self.rewrite_footprint(footprint));
-        descriptor
-    }
-
-    fn invocation_capabilities(&self, arguments: &Value) -> Result<Vec<CapabilitySpec>, SdkError> {
-        let capabilities = self.inner.invocation_capabilities(arguments)?;
-        Ok(with_workspace_handle(&capabilities, &self.host_handle))
-    }
-
-    fn invocation_footprint(&self, arguments: &Value) -> Option<ConflictFootprint> {
-        self.inner
-            .invocation_footprint(arguments)
-            .map(|footprint| self.rewrite_footprint(footprint))
-    }
-
-    async fn execute(
-        &self,
-        invocation: ToolInvocation,
-        ctx: ToolExecutionContext,
-    ) -> Result<ToolOutput, SdkError> {
-        self.inner.execute(invocation, ctx).await
-    }
-}
-
 #[cfg(any(
     feature = "mesh",
     feature = "tool-board",
@@ -458,10 +293,7 @@ fn register(
     tool: Arc<dyn Tool>,
 ) -> OmsResult<()> {
     let host_handle = workspace_handle()?;
-    let bound: Arc<dyn Tool> = Arc::new(WorkspaceHandleTool {
-        inner: tool,
-        host_handle,
-    });
+    let bound = bind_workspace_handle(tool, host_handle);
     registry
         .register_static(adapt(bound))
         .map_err(|error| format!("failed registering {name} tool: {error}"))
@@ -754,71 +586,19 @@ pub(crate) async fn assemble_tools(
     }
 
     if allow_store_modules {
-        // Load explicit dynamic confined store modules (supports both ConfinedNative RPC and
-        // ConfinedComponent Wasm modules; works even with ZERO static tools compiled).
-        let mut loaded_store_ids = BTreeSet::new();
-        for module_id in explicit_store_modules {
-            let trimmed = module_id.trim();
-            if trimmed.is_empty() || !loaded_store_ids.insert(trimmed.to_owned()) {
-                continue;
-            }
-            if let Err(err) = host
-                .load_active_from_store_any(
-                    store_mgr,
-                    trimmed,
-                    context_scope,
-                    policy_epoch,
-                    auth_domain,
-                    Arc::clone(&fs_broker),
-                    WasmComponentConfig::default(),
-                    &mut registry,
-                )
-                .await
-            {
-                let shutdown_err = host.shutdown_all().await.err();
-                let mut msg =
-                    format!("failed to load verified confined store module `{trimmed}`: {err}");
-                if let Some(se) = shutdown_err {
-                    msg.push_str(" (cleanup error: ");
-                    msg.push_str(&se.to_string());
-                    msg.push(')');
-                }
-                return Err(msg);
-            }
-        }
-
-        // Auto-load any authorized active modules installed in the local store for `context_scope`.
-        let active_modules = match store_mgr.show_profile(context_scope) {
-            Ok(profile) => profile.active_modules,
-            Err(error) => {
-                skipped_notices.push(format!(
-                    "Skipped every active store module: the installed profile cannot be read: {error}"
-                ));
-                Vec::new()
-            }
+        let modules = SessionStoreModules {
+            store_mgr,
+            context_scope,
+            policy_epoch,
+            auth_domain,
+            fs_broker,
         };
-        for active in active_modules {
-            let mid = active.identity.module_id.as_str().to_owned();
-            if active.grant_check.is_authorized() && loaded_store_ids.insert(mid.clone()) {
-                if let Err(err) = host
-                    .load_active_from_store_any(
-                        store_mgr,
-                        &mid,
-                        context_scope,
-                        policy_epoch,
-                        auth_domain,
-                        Arc::clone(&fs_broker),
-                        WasmComponentConfig::default(),
-                        &mut registry,
-                    )
-                    .await
-                {
-                    skipped_notices.push(format!(
-                        "Skipped auto-loading active store module `{mid}`: {err}"
-                    ));
-                }
-            }
-        }
+        let loaded = modules
+            .load_explicit(explicit_store_modules, &mut host, &mut registry)
+            .await?;
+        modules
+            .load_active(loaded, &mut host, &mut registry, &mut skipped_notices)
+            .await;
     }
 
     let active_tool_ids: Vec<String> = registry
@@ -834,4 +614,96 @@ pub(crate) async fn assemble_tools(
         active_tool_ids,
         skipped_notices,
     })
+}
+
+/// The local store of a session, and the grants that its modules are checked against.
+struct SessionStoreModules<'a> {
+    store_mgr: &'a StoreManager,
+    context_scope: &'a ExecutionContextScope,
+    policy_epoch: PolicyEpoch,
+    auth_domain: &'a AuthorizationDomain,
+    fs_broker: Arc<ConfinedFsCapBroker>,
+}
+
+impl SessionStoreModules<'_> {
+    async fn load(
+        &self,
+        module_id: &str,
+        host: &mut ToolHost,
+        registry: &mut ToolRegistry,
+    ) -> Result<(), RuntimeError> {
+        host.load_active_from_store_any(
+            self.store_mgr,
+            module_id,
+            self.context_scope,
+            self.policy_epoch,
+            self.auth_domain,
+            Arc::clone(&self.fs_broker),
+            WasmComponentConfig::default(),
+            registry,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Load the modules that the user named (`ConfinedNative` RPC and `ConfinedComponent` Wasm),
+    /// and return their IDs. The first one that fails ends all modules of `host`.
+    async fn load_explicit(
+        &self,
+        module_ids: &[String],
+        host: &mut ToolHost,
+        registry: &mut ToolRegistry,
+    ) -> OmsResult<BTreeSet<String>> {
+        let mut loaded = BTreeSet::new();
+        for module_id in module_ids {
+            let module_id = module_id.trim();
+            if module_id.is_empty() || !loaded.insert(module_id.to_owned()) {
+                continue;
+            }
+            let Err(error) = self.load(module_id, host, registry).await else {
+                continue;
+            };
+
+            let cleanup = match host.shutdown_all().await {
+                Ok(()) => String::new(),
+                Err(cleanup_error) => format!(" (cleanup error: {cleanup_error})"),
+            };
+            return Err(format!(
+                "failed to load verified confined store module `{module_id}`: {error}{cleanup}"
+            ));
+        }
+        Ok(loaded)
+    }
+
+    /// Load every authorized active module of the store that is not in `loaded` yet. One that
+    /// fails is left out with a notice.
+    async fn load_active(
+        &self,
+        mut loaded: BTreeSet<String>,
+        host: &mut ToolHost,
+        registry: &mut ToolRegistry,
+        skipped_notices: &mut Vec<String>,
+    ) {
+        let profile = match self.store_mgr.show_profile(self.context_scope) {
+            Ok(profile) => profile,
+            Err(error) => {
+                skipped_notices.push(format!(
+                    "Skipped every active store module: the installed profile cannot be read: {error}"
+                ));
+                return;
+            }
+        };
+
+        for active in profile.active_modules {
+            let module_id = active.identity.module_id.as_str();
+            if !active.grant_check.is_authorized() || !loaded.insert(module_id.to_owned()) {
+                continue;
+            }
+            if let Err(error) = self.load(module_id, host, registry).await {
+                skipped_notices.push(format!(
+                    "Skipped auto-loading active store module `{module_id}`: {error}"
+                ));
+            }
+        }
+    }
 }

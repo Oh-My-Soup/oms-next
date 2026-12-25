@@ -3,11 +3,21 @@
 
 use std::fs;
 
+#[cfg(feature = "mesh")]
+use async_trait::async_trait;
+#[cfg(feature = "tool-files")]
+use oms_contracts::CapabilitySpec;
 use oms_contracts::SessionId;
+#[cfg(feature = "mesh")]
+use oms_contracts::{ToolDescriptor, ToolInvocation, ToolOutput};
 use oms_kernel::CapabilitySet;
+#[cfg(feature = "mesh")]
+use oms_sdk::{SdkError, ToolExecutionContext};
 use oms_security_runtime::{DEFAULT_MAX_PATTERN_BYTES, LiveEpochFence};
 use oms_storage_sqlite::SqliteSessionStore;
 use oms_store::HostGrantStore;
+#[cfg(feature = "tool-mcp-bridge")]
+use serde_json::Value;
 
 use super::*;
 
@@ -309,12 +319,34 @@ async fn static_file_tools_bind_workspace_root_capabilities_to_host_workspace_ha
             "{tool_id} must declare host workspace handle `{}`: {caps:?}",
             expected.as_str()
         );
-        let inv_caps = tool
-            .invocation_capabilities(&serde_json::json!({
-                "root_handle": expected.as_str(),
-                "path": "notes.txt"
-            }))
-            .unwrap();
+        // Conflict footprints must pass through unchanged (matching store modules loaded by
+        // `limit_tools` in `oms-runtime`) so built-in tools and store modules conflict on the same
+        // resource name.
+        let footprint = descriptor
+            .conflict_footprint
+            .as_ref()
+            .expect("built-in file tools must declare a conflict footprint");
+        assert!(
+            footprint
+                .read_resources
+                .iter()
+                .any(|resource| resource.as_str() == "workspace-root"),
+            "{tool_id} descriptor conflict footprint must preserve `workspace-root`: {footprint:?}",
+        );
+        assert!(
+            footprint
+                .read_resources
+                .iter()
+                .chain(footprint.write_resources.iter())
+                .all(|resource| resource != &expected),
+            "{tool_id} descriptor conflict footprint must not be rewritten to `{}`: {footprint:?}",
+            expected.as_str()
+        );
+        let args = serde_json::json!({
+            "root_handle": expected.as_str(),
+            "path": "notes.txt"
+        });
+        let inv_caps = tool.invocation_capabilities(&args).unwrap();
         assert!(
             inv_caps.iter().all(|cap| match cap {
                 CapabilitySpec::FsRead { root_handle, .. }
@@ -324,6 +356,17 @@ async fn static_file_tools_bind_workspace_root_capabilities_to_host_workspace_ha
             "{tool_id} invocation capabilities must use `{}`: {inv_caps:?}",
             expected.as_str()
         );
+        if let Some(footprint) = tool.invocation_footprint(&args) {
+            assert!(
+                footprint
+                    .read_resources
+                    .iter()
+                    .chain(footprint.write_resources.iter())
+                    .all(|resource| resource != &expected),
+                "{tool_id} invocation footprint must not be rewritten to `{}`: {footprint:?}",
+                expected.as_str()
+            );
+        }
     }
 
     drop(assembled);

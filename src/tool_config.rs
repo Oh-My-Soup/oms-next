@@ -396,6 +396,26 @@ impl GuardedBrowserTool {
         self.check_capabilities_at_depth(capabilities, 0)
     }
 
+    fn check_connection(
+        &self,
+        origin: &str,
+        protocol: NetworkProtocol,
+        redirect_policy: &RedirectPolicy,
+    ) -> Result<(), SdkError> {
+        match protocol {
+            NetworkProtocol::Http | NetworkProtocol::Https => {}
+            NetworkProtocol::Tcp | NetworkProtocol::Wss => return Ok(()),
+        }
+        self.check_url(origin)?;
+
+        match redirect_policy {
+            RedirectPolicy::DenyAll | RedirectPolicy::SameOriginOnly => Ok(()),
+            RedirectPolicy::AllowListedOrigins { origins } => {
+                origins.iter().try_for_each(|origin| self.check_url(origin))
+            }
+        }
+    }
+
     fn check_capabilities_at_depth(
         &self,
         capabilities: &[CapabilitySpec],
@@ -407,20 +427,7 @@ impl GuardedBrowserTool {
                     origin,
                     protocol,
                     redirect_policy,
-                } => match protocol {
-                    NetworkProtocol::Http | NetworkProtocol::Https => {
-                        self.check_url(origin)?;
-                        match redirect_policy {
-                            RedirectPolicy::DenyAll | RedirectPolicy::SameOriginOnly => {}
-                            RedirectPolicy::AllowListedOrigins { origins } => {
-                                for redirect_origin in origins {
-                                    self.check_url(redirect_origin)?;
-                                }
-                            }
-                        }
-                    }
-                    NetworkProtocol::Tcp | NetworkProtocol::Wss => {}
-                },
+                } => self.check_connection(origin, *protocol, redirect_policy)?,
                 CapabilitySpec::Delegate {
                     delegatable,
                     max_depth: _,
