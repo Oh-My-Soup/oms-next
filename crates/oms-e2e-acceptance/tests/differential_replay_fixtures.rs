@@ -1308,7 +1308,7 @@ async fn fixture_2_anthropic_cache_breakpoint_exhaustion_and_20_block_lookback()
         &AnthropicEncodeOptions::new(),
     )
     .unwrap();
-    let (bare_bp_count, _) = count_wire_cache_breakpoints(&bare_encoded.body);
+    let (bare_bp_count, _) = count_wire_cache_breakpoints(&bare_encoded.body().unwrap());
     assert_eq!(bare_bp_count, MAX_CACHE_BREAKPOINTS);
     assert!(bare_encoded.cache_plan.lookback_bridge_placed);
     let bare_positions: Vec<u32> = bare_encoded
@@ -3058,7 +3058,8 @@ async fn fixture_6_a_call_without_a_native_id_is_replayed_through_providers_that
         &AnthropicEncodeOptions::new(),
     )
     .unwrap()
-    .body;
+    .body()
+    .unwrap();
     assert_eq!(
         strings_under(&anthropic_body, "id"),
         [derived_id.as_str()],
