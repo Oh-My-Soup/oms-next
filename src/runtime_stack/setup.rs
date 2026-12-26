@@ -62,29 +62,11 @@ pub(super) async fn wait_for_background_storage(
     let _ = tokio::time::timeout(limit, drain).await;
 }
 
-/// Allocate a fresh unused numeric [`SessionId`] strictly greater than all existing sessions
-/// in `store`.
+/// Allocate a fresh [`SessionId`] from the store's durable monotonic counter.
 pub(crate) fn allocate_next_session_id(store: &SqliteSessionStore) -> OmsResult<SessionId> {
-    const PAGE_SIZE: usize = 10_000;
-    let mut offset = 0usize;
-    let mut max_id = 0u64;
-    loop {
-        let page = store
-            .list_sessions(PAGE_SIZE, offset)
-            .map_err(|error| format!("failed listing sessions to allocate ID: {error}"))?;
-        let page_len = page.len();
-        if let Some(last) = page.last() {
-            max_id = max_id.max(last.session_id.as_u64());
-        }
-        if page_len < PAGE_SIZE {
-            break;
-        }
-        offset = offset.saturating_add(page_len);
-    }
-    let next = max_id
-        .checked_add(1)
-        .ok_or_else(|| "exhausted numeric session IDs".to_owned())?;
-    Ok(SessionId::new(next))
+    store
+        .allocate_session_id()
+        .map_err(|error| format!("failed allocating session ID: {error}"))
 }
 
 /// Scrub `text` through `redactor`, replacing any registered secret literals with `[REDACTED]`.
@@ -246,4 +228,17 @@ pub(super) async fn start_session(
             _ => StackError::Other(message),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_ids_advance_without_created_session_rows() {
+        let store = SqliteSessionStore::open_in_memory().unwrap();
+
+        assert_eq!(allocate_next_session_id(&store).unwrap(), SessionId::new(1));
+        assert_eq!(allocate_next_session_id(&store).unwrap(), SessionId::new(2));
+    }
 }
