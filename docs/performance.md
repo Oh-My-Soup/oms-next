@@ -1,0 +1,62 @@
+# Performance measurement
+
+OMS performance claims must come from reproducible workloads and machine-readable results. The initial `oms-perf` suite establishes the result contract and representative local workloads; it does not claim that OMS is faster than another harness.
+
+## Principles
+
+- Benchmark real OMS operations, not empty loops or wiring.
+- Use deterministic fixtures and verify a checksum or semantic result for every measured sample.
+- Separate warmup iterations from recorded iterations.
+- Record every sample and derive summaries from those samples.
+- Use monotonic time and nanoseconds in the result format.
+- Represent unavailable resource metrics as unsupported or null, never as zero.
+- Never make ordinary benchmark runs fail because elapsed time is noisy.
+- Apply regression budgets only when comparing compatible workloads with explicit thresholds.
+- Keep JSON output free of progress messages so automation can parse stdout directly.
+
+## Result contract
+
+A versioned result records:
+
+- suite and schema versions;
+- case identity and workload parameters;
+- warmup and measured iteration counts;
+- raw timing samples and summary statistics;
+- a deterministic output checksum;
+- operating system, architecture, build profile, `oms-next` revision, and revision-lock digest when supplied by the build;
+- optional process-resource metrics with an explicit supported state.
+
+Results from different schema versions, case parameters, or fixture identities are incompatible rather than silently compared.
+
+## Initial workloads
+
+The first cases target hot paths available without model credentials or network access. They should cover distinct behavior such as canonical data processing, durable session/storage operations, and bounded security or stream processing. Each case stays small enough for CI smoke runs while accepting larger parameters for local profiling.
+
+## Running the suite
+
+```bash
+cargo run --release -p oms-perf -- --format human --iterations 20
+cargo run --release -p oms-perf -- --format json --iterations 20 > result.json
+cargo run --release -p oms-perf -- --case <name> --format json --iterations 20
+```
+
+Comparison uses two result files and explicit relative or absolute budgets. It reports regressions, improvements, unchanged metrics, missing metrics, and incompatible workloads separately.
+
+The CLI accepts at most 10,000 measured iterations and 10,000 warmup iterations. Comparison inputs are capped at 1 MiB and rejected before unbounded deserialization. Library callers receive typed `PerfError` variants for invalid limits, oversized or malformed result files, incompatible schemas, checksum changes, and non-finite comparison arithmetic.
+
+## CI policy
+
+The first CI stage is informational:
+
+1. Build `oms-perf` in release mode from the exact `oms-revisions.lock` source set.
+2. Run a short deterministic smoke configuration.
+3. Validate the JSON result.
+4. Upload the result and exact `oms-revisions.lock` as artifacts with the source revision and runner identity.
+
+Timing does not gate merges until a stable runner has enough history to establish variance. Schema validity, workload correctness, crashes, missing cases, and unsupported required functionality do gate merges.
+
+Once stable baselines exist, budgets are defined per runner class and case. A baseline update is an explicit reviewed change. Cross-project comparisons must publish the harness versions, fixture, machine, operating system, build profile, warmup, sample count, and raw output.
+
+## Planned expansion
+
+The suite should grow toward cold and warm startup, idle and active RSS, allocations, context compilation, session resume/fork/compaction, tool dispatch and cancellation, SQLite write amplification, binary size, module startup, and release-artifact smoke tests. Optimization work begins only after a workload identifies a material cost.

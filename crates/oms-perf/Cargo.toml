@@ -1,0 +1,23 @@
+[package]
+name = "oms-perf"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "MIT"
+description = "Deterministic performance harness for OMS hot paths"
+
+[dependencies]
+oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
+oms-redaction-kernel = { path = "../../../oms-engine/crates/oms-redaction-kernel" }
+oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk" }
+oms-storage-sqlite = { path = "../../../oms-engine/crates/oms-storage-sqlite" }
+
+clap = { version = "4", features = ["derive"] }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt"] }
+
+[lints]
+workspace = true
