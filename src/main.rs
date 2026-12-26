@@ -81,6 +81,10 @@ use self::{
 /// child processes in this time.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Stack size for the main CLI thread and Tokio worker threads (8 MiB, matching Linux/macOS
+/// defaults so Windows 1 MiB debug builds never overflow during CLI parsing or async dispatch).
+const CLI_STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
+
 pub(crate) fn default_workspace() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
@@ -313,9 +317,28 @@ pub(crate) fn print_note(note: Option<&str>) {
 }
 
 fn main() -> ExitCode {
+    let handle = match std::thread::Builder::new()
+        .name("oms-main".to_owned())
+        .stack_size(CLI_STACK_SIZE_BYTES)
+        .spawn(run_main)
+    {
+        Ok(handle) => handle,
+        Err(err) => {
+            eprintln!("error: failed to spawn main thread: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    handle.join().unwrap_or_else(|_| {
+        eprintln!("error: main thread panicked");
+        ExitCode::FAILURE
+    })
+}
+
+fn run_main() -> ExitCode {
     let cli = Cli::from_command_line();
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_stack_size(CLI_STACK_SIZE_BYTES)
         .build()
     {
         Ok(rt) => rt,
@@ -327,7 +350,7 @@ fn main() -> ExitCode {
 
     remove_replaced_programs();
     let json_out = cli.json;
-    let result = rt.block_on(dispatch(cli));
+    let result = rt.block_on(Box::pin(dispatch(cli)));
     // Dropping the runtime instead would wait without limit for a blocked call, such as a DNS
     // lookup or a read from stdin.
     rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
@@ -459,14 +482,33 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
 
     match cli.command {
         None => match cli.tui {
-            Some(args) => dispatch_tui(cfg, config_override, args, active_profile.as_deref()).await,
+            Some(args) => {
+                Box::pin(dispatch_tui(
+                    cfg,
+                    config_override,
+                    args,
+                    active_profile.as_deref(),
+                ))
+                .await
+            }
             None => {
-                dispatch_bare_default(cfg, config_override, active_profile.as_deref(), json_out)
-                    .await
+                Box::pin(dispatch_bare_default(
+                    cfg,
+                    config_override,
+                    active_profile.as_deref(),
+                    json_out,
+                ))
+                .await
             }
         },
         Some(Commands::Tui(args)) => {
-            dispatch_tui(cfg, config_override, args, active_profile.as_deref()).await
+            Box::pin(dispatch_tui(
+                cfg,
+                config_override,
+                *args,
+                active_profile.as_deref(),
+            ))
+            .await
         }
         Some(Commands::Init(args)) => run_init_wizard_with_path(
             &mut cfg,
@@ -565,7 +607,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                     config_override.as_deref(),
                     active_profile.as_deref(),
                 )?;
-                run_auth_login_cmd(&dir, &provider, callback_port, json_out).await
+                Box::pin(run_auth_login_cmd(&dir, &provider, callback_port, json_out)).await
             }
             AuthCommands::Add {
                 provider,
@@ -594,7 +636,12 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
         },
         Some(Commands::Bedrock { command }) => match command {
             BedrockCommands::Models { region, profile } => {
-                run_bedrock_models_cmd(region.as_deref(), profile.as_deref(), json_out).await
+                Box::pin(run_bedrock_models_cmd(
+                    region.as_deref(),
+                    profile.as_deref(),
+                    json_out,
+                ))
+                .await
             }
         },
         Some(Commands::Tools) => run_tools_cmd(json_out),
@@ -658,7 +705,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 )?;
                 let resolved_scope =
                     resolve_memory_scope(Some(ws), &dir, explicit_data_dir, scope.as_deref())?;
-                run_memory_forget(&dir, &resolved_scope, yes, json_out).await
+                Box::pin(run_memory_forget(&dir, &resolved_scope, yes, json_out)).await
             }
         },
         Some(Commands::Beads(args)) => {
@@ -685,41 +732,53 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             run_beads_cmd(&workspace, action, json_out)
         }
         Some(Commands::Acp(args)) => {
-            dispatch_acp(cfg, config_override, args, active_profile.as_deref()).await
+            Box::pin(dispatch_acp(
+                cfg,
+                config_override,
+                args,
+                active_profile.as_deref(),
+            ))
+            .await
         }
         Some(Commands::Rpc(args)) => {
-            dispatch_rpc(cfg, config_override, args, active_profile.as_deref()).await
+            Box::pin(dispatch_rpc(
+                cfg,
+                config_override,
+                args,
+                active_profile.as_deref(),
+            ))
+            .await
         }
         Some(Commands::Store { command }) => {
-            dispatch_store(
+            Box::pin(dispatch_store(
                 command,
                 &cfg,
                 config_override.as_deref(),
                 active_profile.as_deref(),
                 json_out,
-            )
+            ))
             .await
         }
         Some(Commands::Session { command }) => {
-            dispatch_session(
+            Box::pin(dispatch_session(
                 command,
                 &cfg,
                 config_override.as_deref(),
                 active_profile.as_deref(),
                 json_out,
-            )
+            ))
             .await
         }
-        Some(Commands::Daemon { command }) => dispatch_daemon(command, json_out).await,
-        Some(Commands::Ps(args)) => dispatch_ps(args, json_out).await,
+        Some(Commands::Daemon { command }) => Box::pin(dispatch_daemon(command, json_out)).await,
+        Some(Commands::Ps(args)) => Box::pin(dispatch_ps(args, json_out)).await,
         Some(Commands::Gc(args)) => {
-            dispatch_gc(
+            Box::pin(dispatch_gc(
                 args,
                 &cfg,
                 config_override.as_deref(),
                 active_profile.as_deref(),
                 json_out,
-            )
+            ))
             .await
         }
         Some(Commands::Mv(args)) => dispatch_mv(
@@ -763,16 +822,16 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             run_usage_cmd(&dir, provider.as_deref(), json_out)
         }
         Some(Commands::Worktree(args)) => {
-            dispatch_worktree(
+            Box::pin(dispatch_worktree(
                 args,
                 &cfg,
                 config_override.as_deref(),
                 active_profile.as_deref(),
                 json_out,
-            )
+            ))
             .await
         }
-        Some(Commands::Commit(args)) => dispatch_commit(args, json_out).await,
+        Some(Commands::Commit(args)) => Box::pin(dispatch_commit(args, json_out)).await,
         Some(Commands::Jobs(args)) => dispatch_jobs(
             args,
             &cfg,
@@ -826,7 +885,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             json_out,
         ),
         Some(Commands::Service(args)) => dispatch_service(args, json_out),
-        Some(Commands::Update(args)) => dispatch_update(args, json_out).await,
+        Some(Commands::Update(args)) => Box::pin(dispatch_update(args, json_out)).await,
         Some(Commands::Skills(args)) => dispatch_skills(
             args,
             &cfg,
@@ -834,7 +893,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             active_profile.as_deref(),
             json_out,
         ),
-        Some(Commands::A2a(args)) => dispatch_a2a(args).await,
+        Some(Commands::A2a(args)) => Box::pin(dispatch_a2a(args)).await,
     }
 }
 
@@ -850,5 +909,32 @@ mod tests {
         );
         let error = parse_optional_effort(Some("maximum")).unwrap_err();
         assert!(error.contains("`max`"), "{error}");
+    }
+
+    #[test]
+    fn cli_and_dispatch_future_stay_well_below_windows_stack_limit() {
+        const {
+            assert!(CLI_STACK_SIZE_BYTES >= 8 * 1024 * 1024);
+        }
+        assert!(
+            size_of::<Commands>() < 4096,
+            "Commands enum unexpectedly large: {} bytes",
+            size_of::<Commands>()
+        );
+        let cli = Cli {
+            json: false,
+            config: None,
+            profile: None,
+            alias: None,
+            alias_shell: None,
+            tui: None,
+            command: None,
+        };
+        let fut = dispatch(cli);
+        let fut_size = size_of_val(&fut);
+        assert!(
+            fut_size < 64 * 1024,
+            "dispatch future unexpectedly large: {fut_size} bytes"
+        );
     }
 }

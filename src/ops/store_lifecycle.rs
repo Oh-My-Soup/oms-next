@@ -453,6 +453,8 @@ mod tests {
         let store_mgr = StoreManager::new(data_dir.clone(), grant_store);
         let pointer_path =
             store_mgr.active_pointer_path("acme/demo-tool", &ExecutionContextScope::UserGlobal);
+        // Release the SQLite grant-store handle before running the upgrade and removing `dir` on Windows.
+        drop(store_mgr);
         fs::create_dir_all(pointer_path.parent().unwrap()).unwrap();
         let active_v2 = ActiveModulePointer {
             identity: ModuleIdentity {

@@ -78,7 +78,7 @@ impl Cli {
 #[derive(Debug, Subcommand)]
 pub(crate) enum Commands {
     /// Launch the interactive 1:1 `oh-my-soup` graphical TUI (also the default when running bare `oms-next`).
-    Tui(TuiArgs),
+    Tui(Box<TuiArgs>),
     /// Interactive or scripted zero-bloat setup wizard (`~/.config/oms-next/config.toml`).
     Init(InitArgs),
     /// Manage opt-in compile-time modules and rebuild your lean `oms-next` binary.
@@ -89,7 +89,7 @@ pub(crate) enum Commands {
     /// Inspect Verus kernels, OS confinement, compiled modules, providers, tools & config paths.
     Doctor(DoctorArgs),
     /// Execute a single durable turn against the selected provider & tools.
-    Run(RunArgs),
+    Run(Box<RunArgs>),
     /// List all 10 opt-in LLM providers and their compile/credential status.
     Providers,
     /// Inspect encrypted `oms-auth` (`agent.db`) credentials and multi-account status.
@@ -735,7 +735,8 @@ mod tests {
     fn tui_args(line: &str) -> TuiArgs {
         let cli = parse(line).unwrap_or_else(|error| panic!("{line}: {error}"));
         match (cli.tui, cli.command) {
-            (Some(args), None) | (None, Some(Commands::Tui(args))) => args,
+            (Some(args), None) => args,
+            (None, Some(Commands::Tui(args))) => *args,
             other => panic!("{line}: {other:?}"),
         }
     }

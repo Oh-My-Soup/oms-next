@@ -309,7 +309,13 @@ pub(crate) async fn dispatch_tui(
         .as_deref()
         .is_some_and(|mode| mode.eq_ignore_ascii_case("rpc"))
     {
-        return dispatch_rpc(cfg, config_path, rpc_args_from_tui(args), profile).await;
+        return Box::pin(dispatch_rpc(
+            cfg,
+            config_path,
+            rpc_args_from_tui(args),
+            profile,
+        ))
+        .await;
     }
 
     #[cfg(feature = "frontend-tui")]
@@ -340,7 +346,7 @@ pub(crate) async fn dispatch_acp(
     #[cfg(feature = "frontend-acp")]
     {
         let opts = build_launch_options_from_acp(&args, &cfg, config_path.as_deref(), profile)?;
-        oms_next::acp::run_acp_stdio_server(cfg, config_path, opts).await
+        Box::pin(oms_next::acp::run_acp_stdio_server(cfg, config_path, opts)).await
     }
 
     #[cfg(not(feature = "frontend-acp"))]
@@ -359,7 +365,7 @@ pub(crate) async fn dispatch_rpc(
     #[cfg(feature = "frontend-rpc")]
     {
         let opts = build_launch_options_from_rpc(&args, &cfg, config_path.as_deref(), profile)?;
-        oms_next::rpc::run_rpc_stdio_server(cfg, config_path, opts).await
+        Box::pin(oms_next::rpc::run_rpc_stdio_server(cfg, config_path, opts)).await
     }
 
     #[cfg(not(feature = "frontend-rpc"))]
