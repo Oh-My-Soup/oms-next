@@ -23,7 +23,7 @@
 mod tests;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -36,6 +36,7 @@ use super::{
     OmsResult, ShellSandboxChoice, ToolPackPreset, is_in_workspace_with_allow_home, resolve_path,
 };
 use crate::{
+    model_presets::{ModelPreset, validate_preset_name},
     runtime_stack::workspace_handle,
     tool_config::{DebugAdapterConfig, LanguageServerConfig},
     tools::{build_authority_layers, requested_tool_packs},
@@ -164,9 +165,21 @@ struct ProjectConfigOverlay {
     #[serde(default)]
     composer_shape: Option<String>,
     #[serde(default)]
+    symbol_preset: Option<String>,
+    #[serde(default)]
+    status_preset: Option<String>,
+    #[serde(default)]
+    viewport_mode: Option<String>,
+    #[serde(default)]
+    vim_mode: Option<bool>,
+    #[serde(default)]
+    read_group_collapse: Option<bool>,
+    #[serde(default)]
     oms_agent_dir: Option<String>,
     #[serde(default)]
     source_dir: Option<String>,
+    #[serde(default)]
+    model_presets: Option<BTreeMap<String, ModelPreset>>,
     #[serde(default)]
     mcp: Option<ProjectMcpOverlay>,
     #[serde(default)]
@@ -374,6 +387,76 @@ fn is_narrower_tool_pack(current: &ToolPackPreset, requested: &ToolPackPreset) -
     let rights =
         |preset: &ToolPackPreset| build_authority_layers(&workspace, preset, true).effective();
     rights(requested).subset_of(&rights(current))
+}
+
+/// Whether `model` can lead to another provider than `user_provider`, which the user chose.
+fn model_switches_provider(cfg: &OmsNextConfig, user_provider: &str, model: &str) -> bool {
+    let is_catalog = user_provider.eq_ignore_ascii_case("oms-catalog");
+    let Some((prefix, _)) = model.split_once('/') else {
+        // The catalog looks for such a name in all of its providers.
+        return is_catalog && cfg.default_model.as_deref() != Some(model);
+    };
+    let prefix = prefix.trim();
+    if !is_catalog {
+        return !prefix.eq_ignore_ascii_case(user_provider);
+    }
+
+    cfg.default_model
+        .as_deref()
+        .and_then(|raw| raw.split_once('/'))
+        .is_none_or(|(allowed, _)| !allowed.trim().eq_ignore_ascii_case(prefix))
+}
+
+fn preset_switches_provider(
+    cfg: &OmsNextConfig,
+    user_provider: Option<&str>,
+    preset: &ModelPreset,
+) -> bool {
+    let Some(user_provider) = user_provider else {
+        return true;
+    };
+    let names_another_provider = preset
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|name| !name.is_empty() && !name.eq_ignore_ascii_case(user_provider));
+    names_another_provider || model_switches_provider(cfg, user_provider, preset.model.trim())
+}
+
+/// Add the presets of the project that stay with the provider of the user. A preset of the user wins
+/// over one of the project with the same name.
+fn merge_model_presets(
+    cfg: &mut OmsNextConfig,
+    presets: BTreeMap<String, ModelPreset>,
+    user_provider: Option<&str>,
+    report: &mut ProjectConfigReport,
+) {
+    let mut has_added = false;
+    for (raw_name, preset) in presets {
+        let Ok(name) = validate_preset_name(&raw_name) else {
+            continue;
+        };
+        if preset.validate().is_err() || cfg.model_presets.contains_key(&name) {
+            continue;
+        }
+        if preset_switches_provider(cfg, user_provider, &preset) {
+            reject(
+                report,
+                "model_presets",
+                format!(
+                    "project config preset `{name}` can lead to another provider than the one the user chose (R13/R19)"
+                ),
+            );
+            continue;
+        }
+
+        cfg.model_presets.insert(name, preset);
+        has_added = true;
+    }
+
+    if has_added {
+        report.applied_fields.push("model_presets");
+    }
 }
 
 fn merge_sanitized_overlay(
@@ -718,24 +801,7 @@ fn merge_sanitized_overlay(
                 ),
             );
         } else if let Some(current_provider) = user_provider.as_deref() {
-            let model_switches_provider = if let Some((prefix, _)) = model.split_once('/') {
-                let prefix = prefix.trim();
-                if current_provider.eq_ignore_ascii_case("oms-catalog") {
-                    let user_catalog_prefix = cfg
-                        .default_model
-                        .as_deref()
-                        .and_then(|raw| raw.split_once('/'))
-                        .map(|(prov, _)| prov.trim());
-                    user_catalog_prefix.is_none_or(|allowed| !allowed.eq_ignore_ascii_case(prefix))
-                } else {
-                    !prefix.eq_ignore_ascii_case(current_provider)
-                }
-            } else {
-                // The catalog looks for such a name in all of its providers.
-                current_provider.eq_ignore_ascii_case("oms-catalog")
-                    && cfg.default_model.as_deref() != Some(model.as_str())
-            };
-            if model_switches_provider {
+            if model_switches_provider(cfg, current_provider, &model) {
                 reject(
                     report,
                     "default_model",
@@ -820,6 +886,41 @@ fn merge_sanitized_overlay(
     {
         cfg.composer_shape = shape;
         report.applied_fields.push("composer_shape");
+    }
+    if let Some(symbol) = overlay
+        .symbol_preset
+        .map(|val| val.trim().to_ascii_lowercase())
+        .filter(|val| matches!(val.as_str(), "unicode" | "ascii" | "nerd"))
+    {
+        cfg.symbol_preset = Some(symbol);
+        report.applied_fields.push("symbol_preset");
+    }
+    if let Some(status) = overlay
+        .status_preset
+        .map(|val| val.trim().to_ascii_lowercase())
+        .filter(|val| matches!(val.as_str(), "default" | "minimal" | "dense" | "powerline"))
+    {
+        cfg.status_preset = Some(status);
+        report.applied_fields.push("status_preset");
+    }
+    if let Some(viewport) = overlay
+        .viewport_mode
+        .map(|val| val.trim().to_ascii_lowercase())
+        .filter(|val| matches!(val.as_str(), "fullscreen" | "inline"))
+    {
+        cfg.viewport_mode = Some(viewport);
+        report.applied_fields.push("viewport_mode");
+    }
+    if let Some(vim) = overlay.vim_mode {
+        cfg.vim_mode = vim;
+        report.applied_fields.push("vim_mode");
+    }
+    if let Some(collapse) = overlay.read_group_collapse {
+        cfg.read_group_collapse = collapse;
+        report.applied_fields.push("read_group_collapse");
+    }
+    if let Some(presets) = overlay.model_presets {
+        merge_model_presets(cfg, presets, user_provider.as_deref(), report);
     }
     if let Some(name) = overlay
         .mesh_node_name

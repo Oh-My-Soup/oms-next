@@ -35,7 +35,7 @@ pub(crate) enum Client {
     TerminalUi,
     /// It ends after one turn.
     SingleTurn,
-    #[cfg(feature = "frontend-acp")]
+    #[cfg(any(feature = "frontend-acp", feature = "frontend-rpc"))]
     Ide,
 }
 

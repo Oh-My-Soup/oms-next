@@ -5,7 +5,7 @@ use std::fs;
 
 #[cfg(feature = "mesh")]
 use async_trait::async_trait;
-#[cfg(feature = "tool-files")]
+#[cfg(any(feature = "tool-files", feature = "a2a"))]
 use oms_contracts::CapabilitySpec;
 use oms_contracts::SessionId;
 #[cfg(feature = "mesh")]
@@ -306,7 +306,11 @@ async fn static_file_tools_bind_workspace_root_capabilities_to_host_workspace_ha
 
     let expected = workspace_handle().unwrap();
     let tools = registered.into_inner().unwrap();
-    assert_eq!(assembled.active_tool_ids, ["list_dir", "read_file"]);
+    // Read-only `files` preset exposes only read-only file inspection tools (never `write_file`).
+    assert_eq!(
+        assembled.active_tool_ids,
+        ["glob", "grep", "list_dir", "read_file", "tree"]
+    );
     for tool in tools {
         let descriptor = tool.descriptor();
         let tool_id = descriptor.tool_id;
@@ -314,7 +318,9 @@ async fn static_file_tools_bind_workspace_root_capabilities_to_host_workspace_ha
         assert!(
             caps.iter().any(|cap| matches!(
                 cap,
-                CapabilitySpec::FsRead { root_handle, .. } if root_handle == &expected
+                CapabilitySpec::FsRead { root_handle, .. }
+                | CapabilitySpec::FsWrite { root_handle, .. }
+                if root_handle == &expected
             )),
             "{tool_id} must declare host workspace handle `{}`: {caps:?}",
             expected.as_str()
@@ -342,10 +348,20 @@ async fn static_file_tools_bind_workspace_root_capabilities_to_host_workspace_ha
             "{tool_id} descriptor conflict footprint must not be rewritten to `{}`: {footprint:?}",
             expected.as_str()
         );
-        let args = serde_json::json!({
-            "root_handle": expected.as_str(),
-            "path": "notes.txt"
-        });
+        let args = match tool_id.as_str() {
+            "grep" => serde_json::json!({
+                "root_handle": expected.as_str(),
+                "pattern": "hello"
+            }),
+            "glob" => serde_json::json!({
+                "root_handle": expected.as_str(),
+                "pattern": "*.rs"
+            }),
+            _ => serde_json::json!({
+                "root_handle": expected.as_str(),
+                "path": "notes.txt"
+            }),
+        };
         let inv_caps = tool.invocation_capabilities(&args).unwrap();
         assert!(
             inv_caps.iter().all(|cap| match cap {
@@ -793,6 +809,97 @@ fn mcp_assembly_connects_discovered_http_server_and_registers_bridged_tools() {
     );
 }
 
+#[cfg(feature = "a2a")]
+#[tokio::test]
+async fn a2a_tool_registers_with_strict_network_connect_capabilities_and_authority() {
+    use oms_contracts::NetworkProtocol;
+
+    let ws_handle = workspace_handle().unwrap();
+    let layers =
+        crate::tools::build_authority_layers(&ws_handle, &ToolPackPreset::parse("a2a"), true);
+    let effective = layers.effective();
+    assert!(effective.flags.network_connect);
+    assert!(!effective.flags.fs_read);
+    assert!(!effective.flags.fs_write);
+    assert!(!effective.flags.process_spawn);
+    assert!(!effective.flags.secret_use);
+
+    let dir = std::env::temp_dir().join(format!("oms-next-a2a-tool-{}", std::process::id()));
+    fs::remove_dir_all(&dir).ok();
+    fs::create_dir_all(&dir).unwrap();
+    let session_store = open_test_session_store(&dir);
+    let store = StoreManager::new(
+        dir.clone(),
+        HostGrantStore::open_for_data_dir(&dir).unwrap(),
+    );
+    let registered = std::sync::Mutex::new(Vec::<Arc<dyn Tool>>::new());
+    let capture = |tool: Arc<dyn Tool>| {
+        registered.lock().unwrap().push(Arc::clone(&tool));
+        tool
+    };
+    let epochs = LiveEpochFence::initial();
+    let redactor = test_redactor();
+    let assembled = assemble_tools(
+        &ToolPackPreset::parse("a2a"),
+        &dir,
+        true,
+        &dir,
+        &session_store,
+        SessionId::new(1),
+        &store,
+        &ExecutionContextScope::UserGlobal,
+        PolicyEpoch::initial(),
+        &AuthorizationDomain::new("test").unwrap(),
+        CapabilitySet::unbounded(),
+        Arc::new(ConfinedFsCapBroker::new(epochs.clone())),
+        &epochs,
+        &redactor,
+        #[cfg(all(feature = "context-discovery", feature = "tool-files"))]
+        None,
+        &[],
+        false,
+        #[cfg(feature = "mesh")]
+        &[],
+        &OmsNextConfig::default(),
+        false,
+        &capture,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(assembled.active_tool_ids, [oms_a2a::tool::A2A_TOOL_NAME]);
+    let tools = registered.into_inner().unwrap();
+    let a2a_tool = &tools[0];
+    let caps = a2a_tool
+        .invocation_capabilities(&serde_json::json!({
+            "operation": "discover",
+            "url": "https://agent.example.com"
+        }))
+        .unwrap();
+    assert!(caps.iter().any(|cap| matches!(
+        cap,
+        CapabilitySpec::NetworkConnect {
+            origin,
+            protocol: NetworkProtocol::Https,
+            ..
+        } if origin == "https://agent.example.com:443"
+    )));
+    // Plaintext loopback / metadata endpoints must fail closed under strict SSRF defaults.
+    assert!(
+        a2a_tool
+            .invocation_capabilities(&serde_json::json!({
+                "operation": "discover",
+                "url": "http://127.0.0.1:8080"
+            }))
+            .is_err()
+    );
+
+    drop(assembled);
+    drop(store);
+    drop(session_store);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 #[cfg(feature = "tool-mcp-bridge")]
 #[test]
 fn mcp_user_config_inside_workspace_is_skipped_with_notice() {
@@ -1123,6 +1230,80 @@ async fn read_file_png_image_is_sent_on_next_provider_request() {
 
     drop(coordinator);
     drop(assembled.host);
+    drop(store);
+    drop(session_store);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Tools of these names have no engine behind them that would do what they say.
+#[tokio::test]
+async fn the_full_pack_has_no_tools_without_a_function_and_no_eval_that_nobody_checks() {
+    let dir = std::env::temp_dir().join(format!("oms-next-full-pack-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let session_store = open_test_session_store(&dir);
+    let store = StoreManager::new(
+        dir.clone(),
+        HostGrantStore::open_for_data_dir(&dir).unwrap(),
+    );
+    let epochs = LiveEpochFence::initial();
+    let redactor = test_redactor();
+    let mut cfg = OmsNextConfig::default();
+    // The servers of the user that runs the tests do not matter here.
+    cfg.mcp.only_mcp = Some(Vec::new());
+    cfg.restricted_paths = vec!["secrets/**".to_owned()];
+    let assemble = async |automatic_approval| {
+        assemble_tools(
+            &ToolPackPreset::Full,
+            &dir,
+            true,
+            &dir,
+            &session_store,
+            SessionId::new(1),
+            &store,
+            &ExecutionContextScope::UserGlobal,
+            PolicyEpoch::initial(),
+            &AuthorizationDomain::new("test").unwrap(),
+            CapabilitySet::unbounded(),
+            Arc::new(ConfinedFsCapBroker::new(epochs.clone())),
+            &epochs,
+            &redactor,
+            #[cfg(all(feature = "context-discovery", feature = "tool-files"))]
+            None,
+            &[],
+            false,
+            #[cfg(feature = "mesh")]
+            &[],
+            &cfg,
+            automatic_approval,
+            &std::convert::identity,
+        )
+        .await
+        .unwrap()
+        .active_tool_ids
+    };
+
+    let asked = assemble(false).await;
+    let unattended = assemble(true).await;
+    for stub in [
+        "advise",
+        "ask",
+        "desktop",
+        "desktop_observe",
+        "goal",
+        "learn",
+        "manage_skill",
+        "notes",
+        "vibe_assign",
+        "vibe_review",
+        "vibe_status",
+        "wait",
+    ] {
+        assert!(!asked.iter().any(|id| id == stub), "{stub}: {asked:?}");
+    }
+    let has_eval = |tools: &[String]| tools.iter().any(|id| id == "eval");
+    assert_eq!(has_eval(&asked), cfg!(feature = "tool-eval"));
+    assert!(!has_eval(&unattended), "{unattended:?}");
+
     drop(store);
     drop(session_store);
     fs::remove_dir_all(&dir).unwrap();

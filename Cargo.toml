@@ -38,16 +38,22 @@ preset-local = [
     "tool-files",
 ]
 full = [
+    "a2a",
     "all-providers",
     "all-tools",
     "auth",
     "context-discovery",
     "frontend-acp",
+    "frontend-rpc",
     "frontend-tui",
     "memory-mnemopi",
     "mesh",
     "middleware-core",
     "observer-observational",
+    "secrets",
+    "session-ops",
+    "stats",
+    "worktree",
 ]
 
 # Opt-in Providers (1 independent repo per provider)
@@ -76,13 +82,19 @@ provider-copilot = ["auth", "dep:oms-provider-copilot"]
 
 # Opt-in Static Tools (any tool but the MCP bridge and the mesh can also be loaded from a signed store without compiling it in)
 all-tools = [
+    "a2a",
     "mesh",
+    "tool-ast",
     "tool-board",
     "tool-browser",
     "tool-dap",
-    "tool-desktop",
+    "tool-docs",
     "tool-edit",
+    "tool-eval",
     "tool-files",
+    "tool-forge",
+    "tool-git",
+    "tool-interact",
     "tool-lsp",
     "tool-mcp-bridge",
     "tool-re-disasm",
@@ -100,20 +112,33 @@ tool-dap = ["dep:oms-tool-dap"]
 tool-re-disasm = ["dep:oms-tool-re-disasm"]
 tool-ssh = ["dep:oms-tool-ssh"]
 tool-browser = ["dep:oms-tool-browser"]
-tool-desktop = ["dep:oms-tool-desktop"]
 tool-web = ["dep:oms-tool-web"]
+tool-git = ["dep:oms-tool-git"]
+tool-forge = ["dep:oms-tool-forge"]
+tool-ast = ["dep:oms-tool-ast"]
+tool-docs = ["dep:oms-tool-docs"]
+tool-eval = ["dep:oms-tool-eval"]
+tool-interact = ["dep:oms-tool-interact"]
+
+# Opt-in Agent2Agent (A2A) v1.0.1 + v0.3.0 protocol client & tool
+a2a = ["dep:oms-a2a"]
 
 # Opt-in swarm: subagents and their channels in this process, and a zero-trust mesh with other machines
-mesh = ["dep:oms-mesh"]
+mesh = ["dep:oms-mesh", "oms-a2a?/mesh-bridge"]
 
-# Opt-in Auth, Context Discovery, Memory, Observer, Middleware & Frontends
+# Opt-in Auth, Secrets, Context Discovery, Worktrees, Memory, Observer, Stats, Middleware, Session Ops & Frontends
 auth = ["dep:oms-auth"]
+secrets = ["dep:oms-secrets"]
 context-discovery = ["dep:oms-context-discovery"]
+worktree = ["dep:oms-worktree"]
 memory-mnemopi = ["dep:oms-memory-mnemopi"]
 observer-observational = ["dep:oms-observer-observational"]
+stats = ["dep:oms-stats"]
 middleware-core = ["dep:oms-middleware-core"]
+session-ops = ["dep:oms-session-ops"]
 frontend-tui = ["dep:oms-frontend-tui"]
 frontend-acp = ["dep:oms-frontend-acp"]
+frontend-rpc = ["dep:oms-frontend-rpc"]
 
 [dependencies]
 # Minimal verified core engine, contracts, confinement, SQLite WAL, local memory, store & runtime
@@ -128,6 +153,7 @@ oms-storage-sqlite = { path = "../oms-engine/crates/oms-storage-sqlite" }
 oms-memory-local = { path = "../oms-engine/crates/oms-memory-local" }
 oms-security-runtime = { path = "../oms-engine/crates/oms-security-runtime" }
 oms-store = { path = "../oms-engine/crates/oms-store" }
+oms-daemon = { path = "../oms-engine/crates/oms-daemon" }
 oms-runtime = { path = "../oms-engine/crates/oms-runtime" }
 oms-admin = { path = "../oms-engine/crates/oms-admin" }
 
@@ -144,7 +170,7 @@ oms-provider-openrouter = { path = "../oms-provider-openrouter", optional = true
 oms-provider-xai = { path = "../oms-provider-xai", optional = true }
 oms-provider-copilot = { path = "../oms-provider-copilot", optional = true }
 
-# Optional Tools (12 independent tool repos)
+# Optional Tools (1 independent repo per tool)
 oms-tool-files = { path = "../oms-tool-files", optional = true }
 oms-tool-edit = { path = "../oms-tool-edit", optional = true }
 oms-tool-shell = { path = "../oms-tool-shell", optional = true }
@@ -155,20 +181,33 @@ oms-tool-dap = { path = "../oms-tool-dap", optional = true }
 oms-tool-re-disasm = { path = "../oms-tool-re-disasm", optional = true }
 oms-tool-ssh = { path = "../oms-tool-ssh", optional = true }
 oms-tool-browser = { path = "../oms-tool-browser", optional = true }
-oms-tool-desktop = { path = "../oms-tool-desktop", optional = true }
 oms-tool-web = { path = "../oms-tool-web", optional = true }
+oms-tool-git = { path = "../oms-tool-git", optional = true }
+oms-tool-forge = { path = "../oms-tool-forge", optional = true }
+oms-tool-ast = { path = "../oms-tool-ast", optional = true }
+oms-tool-docs = { path = "../oms-tool-docs", optional = true }
+oms-tool-eval = { path = "../oms-tool-eval", optional = true }
+oms-tool-interact = { path = "../oms-tool-interact", optional = true }
+
+# Optional Agent2Agent (A2A) protocol interoperability crate
+oms-a2a = { path = "../oms-a2a", optional = true, default-features = false }
 
 # Optional swarm of subagents
 oms-mesh = { path = "../oms-mesh/crates/oms-mesh", optional = true }
 
-# Optional Auth, Context Discovery, Memory, Observer, Middleware & Frontends
+# Optional Auth, Secrets, Context Discovery, Worktrees, Memory, Observer, Stats, Middleware, Session Ops & Frontends
 oms-auth = { path = "../oms-auth", optional = true }
+oms-secrets = { path = "../oms-secrets", optional = true }
 oms-context-discovery = { path = "../oms-context-discovery", optional = true }
+oms-worktree = { path = "../oms-worktree", optional = true }
 oms-memory-mnemopi = { path = "../oms-memory-mnemopi", optional = true }
 oms-observer-observational = { path = "../oms-observer-observational", optional = true }
+oms-stats = { path = "../oms-stats", optional = true }
 oms-middleware-core = { path = "../oms-middleware-core", optional = true }
+oms-session-ops = { path = "../oms-session-ops", optional = true }
 oms-frontend-tui = { path = "../oms-frontend-tui", optional = true }
 oms-frontend-acp = { path = "../oms-frontend-acp", optional = true }
+oms-frontend-rpc = { path = "../oms-frontend-rpc", optional = true }
 
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }

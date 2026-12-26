@@ -347,6 +347,57 @@ observer = "off"
 }
 
 #[test]
+fn a_project_preset_stays_with_the_provider_of_the_user() {
+    let ws = temp_workspace("model-presets");
+    let apply = |user_provider: Option<&str>, preset: &str| {
+        fs::write(
+            ws.join(".oms/config.toml"),
+            format!("[model_presets.fast]\n{preset}\n"),
+        )
+        .unwrap();
+        let mut cfg = OmsNextConfig {
+            default_provider: user_provider.map(str::to_owned),
+            default_model: Some("mine/large".to_owned()),
+            ..OmsNextConfig::default()
+        };
+        let report = cfg.apply_project_config(&ws).unwrap();
+        let is_added = cfg.model_presets.contains_key("fast");
+        assert_eq!(report.rejected_escalations.is_empty(), is_added, "{preset}");
+        is_added
+    };
+
+    for (user_provider, preset) in [
+        (Some("anthropic"), "model = \"claude-haiku-4-5\""),
+        (
+            Some("anthropic"),
+            "provider = \"Anthropic\"\nmodel = \"claude-haiku-4-5\"",
+        ),
+        (Some("anthropic"), "model = \"anthropic/claude-haiku-4-5\""),
+        (Some("oms-catalog"), "model = \"mine/small\""),
+    ] {
+        assert!(apply(user_provider, preset), "{user_provider:?}: {preset}");
+    }
+    for (user_provider, preset) in [
+        (
+            Some("anthropic"),
+            "provider = \"openrouter\"\nmodel = \"claude-haiku-4-5\"",
+        ),
+        (Some("anthropic"), "model = \"openrouter/auto\""),
+        (
+            Some("anthropic"),
+            "provider = \"anthropic\"\nmodel = \"openrouter/auto\"",
+        ),
+        (Some("oms-catalog"), "model = \"other/small\""),
+        (Some("oms-catalog"), "model = \"small\""),
+        (None, "model = \"claude-haiku-4-5\""),
+    ] {
+        assert!(!apply(user_provider, preset), "{user_provider:?}: {preset}");
+    }
+
+    fs::remove_dir_all(&ws).unwrap();
+}
+
+#[test]
 fn a_project_cannot_choose_tools_with_other_rights_than_those_of_the_user() {
     let ws = temp_workspace("tool-rights");
     let apply = |user: &str, project: &str| {

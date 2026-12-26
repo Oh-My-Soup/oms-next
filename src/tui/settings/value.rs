@@ -1,8 +1,11 @@
 //! A checked value of one setting, and where it is kept.
 
-use oms_frontend_tui::{ComposerShapeId, OmsTheme, SettingKey, ThinkingEffort};
+use oms_frontend_tui::{
+    ComposerShapeId, OmsTheme, SettingKey, StatusBarPreset, SymbolPreset, ThinkingEffort,
+    ViewportMode,
+};
 
-use super::bool_text;
+use super::{bool_text, on_off_text};
 use crate::{
     config::{
         ApprovalModeChoice, ExecutionModeChoice, MemoryBackendChoice, ObserverChoice,
@@ -26,10 +29,31 @@ pub(in crate::tui) enum SettingValue {
     /// The interface uses this and the next one before it sends them.
     Theme(String),
     ComposerShape(ComposerShapeId),
+    SymbolPreset(SymbolPreset),
+    StatusPreset(StatusBarPreset),
+    ViewportMode(ViewportMode),
+    VimMode(bool),
+    ReadGroupCollapse(bool),
     /// Persisted resolved default provider (`oms-catalog` or built-in `ProviderKind::as_str`).
     DefaultProvider(String),
     /// Persisted resolved default model (`provider/model` for catalog or `model_id` for built-in).
     DefaultModel(String),
+}
+
+fn parse_bool(text: &str) -> Option<bool> {
+    match text {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_on_off(text: &str) -> Option<bool> {
+    match text {
+        "on" | "true" => Some(true),
+        "off" | "false" => Some(false),
+        _ => None,
+    }
 }
 
 impl SettingValue {
@@ -37,11 +61,9 @@ impl SettingValue {
         let value = match key {
             SettingKey::ApprovalMode => ApprovalModeChoice::parse(text).map(Self::ApprovalMode),
             SettingKey::ShellSandbox => ShellSandboxChoice::parse(text).map(Self::ShellSandbox),
-            SettingKey::BrowserPublicSubresources => match text {
-                "true" => Some(Self::BrowserPublicSubresources(true)),
-                "false" => Some(Self::BrowserPublicSubresources(false)),
-                _ => None,
-            },
+            SettingKey::BrowserPublicSubresources => {
+                parse_bool(text).map(Self::BrowserPublicSubresources)
+            }
             SettingKey::ThinkingEffort => ThinkingEffort::parse(text).map(Self::ThinkingEffort),
             SettingKey::ExecutionMode => ExecutionModeChoice::parse(text).map(Self::ExecutionMode),
             SettingKey::ToolPack => Some(Self::ToolPack(parse_tool_pack(text)?)),
@@ -58,6 +80,11 @@ impl SettingValue {
                 .map(Self::Observer),
             SettingKey::Theme => OmsTheme::builtin(text).map(|theme| Self::Theme(theme.name)),
             SettingKey::ComposerShape => ComposerShapeId::parse(text).map(Self::ComposerShape),
+            SettingKey::SymbolPreset => SymbolPreset::parse(text).map(Self::SymbolPreset),
+            SettingKey::StatusPreset => StatusBarPreset::parse(text).map(Self::StatusPreset),
+            SettingKey::ViewportMode => ViewportMode::parse(text).map(Self::ViewportMode),
+            SettingKey::VimMode => parse_on_off(text).map(Self::VimMode),
+            SettingKey::ReadGroupCollapse => parse_on_off(text).map(Self::ReadGroupCollapse),
             SettingKey::ExpandedOutput
             | SettingKey::DefaultProvider
             | SettingKey::DefaultModel
@@ -74,7 +101,7 @@ impl SettingValue {
     }
 
     /// Set the value in a config.
-    pub(super) fn write_to(&self, cfg: &mut OmsNextConfig) {
+    pub(in crate::tui) fn write_to(&self, cfg: &mut OmsNextConfig) {
         match self {
             Self::ApprovalMode(mode) => cfg.approval_mode = *mode,
             Self::ShellSandbox(sandbox) => cfg.shell_sandbox = *sandbox,
@@ -88,6 +115,17 @@ impl SettingValue {
             Self::Observer(observer) => cfg.observer = *observer,
             Self::Theme(name) => cfg.theme.clone_from(name),
             Self::ComposerShape(shape) => shape.as_str().clone_into(&mut cfg.composer_shape),
+            Self::SymbolPreset(preset) => {
+                cfg.symbol_preset = Some(preset.as_str().to_owned());
+            }
+            Self::StatusPreset(preset) => {
+                cfg.status_preset = Some(preset.as_str().to_owned());
+            }
+            Self::ViewportMode(mode) => {
+                cfg.viewport_mode = Some(mode.as_str().to_owned());
+            }
+            Self::VimMode(enabled) => cfg.vim_mode = *enabled,
+            Self::ReadGroupCollapse(enabled) => cfg.read_group_collapse = *enabled,
             Self::DefaultProvider(provider) => cfg.default_provider = Some(provider.clone()),
             Self::DefaultModel(model) => cfg.default_model = Some(model.clone()),
         }
@@ -107,7 +145,12 @@ impl SettingValue {
             Self::ShellSandbox(_)
             | Self::BrowserPublicSubresources(_)
             | Self::Theme(_)
-            | Self::ComposerShape(_) => {}
+            | Self::ComposerShape(_)
+            | Self::SymbolPreset(_)
+            | Self::StatusPreset(_)
+            | Self::ViewportMode(_)
+            | Self::VimMode(_)
+            | Self::ReadGroupCollapse(_) => {}
         }
     }
 
@@ -124,6 +167,11 @@ impl SettingValue {
             | Self::ToolPack(_)
             | Self::Memory(_)
             | Self::Observer(_)
+            | Self::SymbolPreset(_)
+            | Self::StatusPreset(_)
+            | Self::ViewportMode(_)
+            | Self::VimMode(_)
+            | Self::ReadGroupCollapse(_)
             | Self::DefaultProvider(_)
             | Self::DefaultModel(_) => {}
         }
@@ -141,6 +189,11 @@ impl SettingValue {
             | Self::Observer(_)
             | Self::Theme(_)
             | Self::ComposerShape(_)
+            | Self::SymbolPreset(_)
+            | Self::StatusPreset(_)
+            | Self::ViewportMode(_)
+            | Self::VimMode(_)
+            | Self::ReadGroupCollapse(_)
             | Self::DefaultProvider(_)
             | Self::DefaultModel(_) => None,
         }
@@ -162,6 +215,14 @@ impl SettingValue {
             Self::ToolPack(pack) => (SettingKey::ToolPack, pack.to_config_text()),
             Self::Memory(backend) => (SettingKey::Memory, backend.as_str().to_owned()),
             Self::Observer(observer) => (SettingKey::Observer, observer.as_str().to_owned()),
+            Self::SymbolPreset(preset) => (SettingKey::SymbolPreset, preset.as_str().to_owned()),
+            Self::StatusPreset(preset) => (SettingKey::StatusPreset, preset.as_str().to_owned()),
+            Self::ViewportMode(mode) => (SettingKey::ViewportMode, mode.as_str().to_owned()),
+            Self::VimMode(enabled) => (SettingKey::VimMode, on_off_text(*enabled).to_owned()),
+            Self::ReadGroupCollapse(enabled) => (
+                SettingKey::ReadGroupCollapse,
+                on_off_text(*enabled).to_owned(),
+            ),
             Self::Theme(_)
             | Self::ComposerShape(_)
             | Self::DefaultProvider(_)
@@ -220,12 +281,31 @@ mod tests {
                 let mut cfg = OmsNextConfig::default();
                 value.write_to(&mut cfg);
                 let text = toml::to_string(&cfg).unwrap();
-                let line = if key == SettingKey::BrowserPublicSubresources {
-                    format!(" = {}\n", choice.value)
-                } else {
-                    format!(" = \"{}\"\n", choice.value)
-                };
-                assert!(text.contains(&line), "{key:?} {choice:?}: {text}");
+                let reloaded: OmsNextConfig = toml::from_str(&text).unwrap();
+                match key {
+                    SettingKey::VimMode => {
+                        assert_eq!(
+                            reloaded.vim_mode,
+                            choice.value == "on",
+                            "{key:?} {choice:?}"
+                        );
+                    }
+                    SettingKey::ReadGroupCollapse => {
+                        assert_eq!(
+                            reloaded.read_group_collapse,
+                            choice.value == "on",
+                            "{key:?} {choice:?}"
+                        );
+                    }
+                    SettingKey::BrowserPublicSubresources => {
+                        let line = format!(" = {}\n", choice.value);
+                        assert!(text.contains(&line), "{key:?} {choice:?}: {text}");
+                    }
+                    _ => {
+                        let line = format!(" = \"{}\"\n", choice.value);
+                        assert!(text.contains(&line), "{key:?} {choice:?}: {text}");
+                    }
+                }
             }
         }
     }

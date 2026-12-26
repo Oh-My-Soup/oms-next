@@ -32,11 +32,14 @@ $ProviderFeatures = @(
 )
 $ToolFeatures = @(
     'tool-files', 'tool-edit', 'tool-shell', 'tool-board', 'tool-mcp-bridge', 'tool-lsp',
-    'tool-dap', 'tool-re-disasm', 'tool-ssh', 'tool-browser', 'tool-desktop', 'tool-web', 'mesh'
+    'tool-dap', 'tool-re-disasm', 'tool-ssh', 'tool-browser', 'tool-web',
+    'tool-git', 'tool-forge', 'tool-ast', 'tool-docs', 'tool-eval', 'tool-interact',
+    'a2a', 'mesh'
 )
 $OtherFeatures = @(
-    'auth', 'context-discovery', 'memory-mnemopi', 'observer-observational', 'middleware-core',
-    'frontend-tui', 'frontend-acp'
+    'auth', 'secrets', 'context-discovery', 'memory-mnemopi', 'observer-observational', 'stats',
+    'middleware-core', 'worktree', 'session-ops',
+    'frontend-tui', 'frontend-acp', 'frontend-rpc'
 )
 $AllFeatures = $ProviderFeatures + $ToolFeatures + $OtherFeatures
 
@@ -60,12 +63,27 @@ $Aliases = @{
     'mcp'            = 'tool-mcp-bridge'
     'web-search'     = 'tool-web'
     'fetch'          = 'tool-web'
+    'commit'         = 'tool-git'
+    'github'         = 'tool-forge'
+    'gitlab'         = 'tool-forge'
+    'ast-grep'       = 'tool-ast'
+    'ast-edit'       = 'tool-ast'
+    'markit'         = 'tool-docs'
+    'todo'           = 'tool-interact'
+    'agent2agent'    = 'a2a'
+    'wt'             = 'worktree'
     'context'        = 'context-discovery'
     'mnemopi'        = 'memory-mnemopi'
     'observational'  = 'observer-observational'
+    'toks'           = 'stats'
     'middleware'     = 'middleware-core'
+    'export-html'    = 'session-ops'
+    'anonymize'      = 'session-ops'
+    'archive'        = 'session-ops'
+    'updater'        = 'session-ops'
     'tui'            = 'frontend-tui'
     'acp'            = 'frontend-acp'
+    'rpc'            = 'frontend-rpc'
 }
 foreach ($feature in $ProviderFeatures) {
     $Aliases[$feature.Substring('provider-'.Length)] = $feature
@@ -95,7 +113,7 @@ Options:
                              anthropic  (tui, provider-anthropic, tool-files, tool-shell)
                              google     (tui, provider-google, tool-files)
                              local      (tui, provider-ollama, tool-files, tool-board, memory-mnemopi)
-                             full       (all 30 optional modules)
+                             full       (all 43 optional modules)
   -Release                 Build an optimized binary (default: fast debug build)
   -Prefix <dir>            Install prefix (default: %LOCALAPPDATA%\Programs\oms-next)
   -NonInteractive, -y      Do not ask questions
@@ -169,22 +187,35 @@ function Read-Selection {
 
     Write-Host ''
     Write-Host '4) Middleware:'
-    if (Read-YesNo '   Enable `middleware-core` (tool gating in plan and explore mode)?' $false) {
+    if (Read-YesNo '   Enable `middleware-core` (mode gates, Shake, TTSR)?' $false) {
         $picked += 'middleware-core'
     }
 
     Write-Host ''
     Write-Host '5) Tools (comma-separated, `none`, or `all-tools`):'
-    Write-Host '   files, edit, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, desktop, web, mesh'
+    Write-Host '   files, edit, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, web,'
+    Write-Host '   git, forge, ast, docs, eval, interact, a2a, mesh'
     $picked += Read-Line '   Select tools' 'none'
 
     Write-Host ''
-    Write-Host '6) Auth and context discovery:'
+    Write-Host '6) Auth, secrets, context and operations:'
     if (Read-YesNo '   Enable encrypted `oms-auth` credential store (`auth`)?' $false) {
         $picked += 'auth'
     }
+    if (Read-YesNo '   Enable `oms-secrets` vault and scanner (`secrets`)?' $false) {
+        $picked += 'secrets'
+    }
     if (Read-YesNo '   Enable VCS-bounded `oms-context-discovery` (`AGENTS.md`, skills, rules)?' $false) {
         $picked += 'context-discovery'
+    }
+    if (Read-YesNo '   Enable `oms-worktree` managed Git/CoW worktrees (`worktree`)?' $false) {
+        $picked += 'worktree'
+    }
+    if (Read-YesNo '   Enable `oms-stats` token counter (`stats`)?' $false) {
+        $picked += 'stats'
+    }
+    if (Read-YesNo '   Enable `oms-session-ops` import/export-html/anonymize/archive (`session-ops`)?' $false) {
+        $picked += 'session-ops'
     }
 
     Write-Host ''
@@ -194,6 +225,9 @@ function Read-Selection {
     }
     if (Read-YesNo '   Enable the ACP server for editors (`frontend-acp`)?' $false) {
         $picked += 'frontend-acp'
+    }
+    if (Read-YesNo '   Enable the headless JSON-line RPC server (`frontend-rpc`)?' $false) {
+        $picked += 'frontend-rpc'
     }
 
     if (-not $script:Release) {

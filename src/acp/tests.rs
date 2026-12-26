@@ -273,6 +273,75 @@ async fn loads_of_one_session_at_once_open_it_once() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The second change must not start from options that the first one is about to replace.
+#[tokio::test]
+async fn a_mode_and_a_model_that_are_set_at_once_both_stay() {
+    let (dir, _silent, backend, session_id) = silent_session("changes").await;
+    let set_mode = backend.set_session_mode(SetSessionModeParams {
+        session_id: session_id.clone(),
+        mode_id: "plan".to_owned(),
+    });
+    let set_model = backend.set_session_config_option(SetSessionConfigOptionParams {
+        session_id: session_id.clone(),
+        config_id: "model".to_owned(),
+        value: oms_frontend_acp::AcpConfigValue::String("second-model".to_owned()),
+    });
+    let (mode, model) = tokio::join!(set_mode, set_model);
+    mode.unwrap();
+    model.unwrap();
+
+    let live = backend.lookup_session(&session_id).await.unwrap();
+    assert_eq!(
+        live.launch_opts.mode_override,
+        Some(crate::config::ExecutionModeChoice::Plan)
+    );
+    let model = live
+        .stack
+        .lock()
+        .await
+        .as_ref()
+        .unwrap()
+        .provider_spec
+        .model_id
+        .clone();
+    assert_eq!(model, "second-model");
+    drop(live);
+    backend.shutdown_all().await;
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn stored_sessions_are_listed_with_their_folder() {
+    let (dir, _silent, backend, session_id) = silent_session("list").await;
+    let live = backend.lookup_session(&session_id).await.unwrap();
+    let mut stack = live.stack.lock().await;
+    let coordinator = &mut stack.as_mut().unwrap().coordinator;
+    coordinator.set_title("stored").await.unwrap();
+    drop(stack);
+    drop(live);
+    backend.shutdown_all().await;
+
+    let list = async |cwd: Option<String>| {
+        let params = ListSessionsParams {
+            cwd,
+            ..ListSessionsParams::default()
+        };
+        backend.list_sessions(params).await.unwrap().sessions
+    };
+    let workspace = dir.join("workspace").display().to_string();
+    for filter in [Some(workspace.clone()), None] {
+        let [session] = list(filter).await.try_into().unwrap();
+        assert_eq!(session.session_id, session_id);
+        assert_eq!(session.title.as_deref(), Some("stored"));
+        assert_eq!(session.cwd.as_ref(), Some(&workspace));
+    }
+    let elsewhere = dir.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let others = list(Some(elsewhere.display().to_string())).await;
+    assert!(others.is_empty(), "{others:?}");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_waits_for_recovered_session_background_storage_to_release_handles() {
     use tokio::sync::broadcast;

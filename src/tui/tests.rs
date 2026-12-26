@@ -7,8 +7,9 @@ use oms_contracts::{
     EngineId, LeaseEpoch, MessageRole, SessionHeader, SessionId, StorageFence,
 };
 use oms_frontend_tui::{
-    ApprovalIndicator, InteractiveRuntimeUpdate, NoticeLevel, SettingKey, ThinkingEffort,
-    WorkerRequest,
+    ApprovalIndicator, BUILTIN_SLASH_COMMANDS, InteractiveRuntimeUpdate, KeybindingProfile,
+    KeybindingScope, NoticeLevel, SettingKey, SetupAuthMethod, SetupWizardResult, SlashCommandSpec,
+    SymbolPreset, ThinkingEffort, TuiAction, WorkerRequest,
 };
 use oms_platform_user::canonicalize;
 use oms_sdk::SessionStore as _;
@@ -18,6 +19,7 @@ use tokio::sync::{mpsc, watch};
 use super::{
     TuiWorkerState,
     live_stack::teardown_live_stack,
+    prompt::{TurnInput, handle_turn},
     stack_switch::SessionTarget,
     test_worker::{ANSWER, SeenNotice, TestWorker, notices},
     worker::run_worker,
@@ -838,8 +840,6 @@ async fn a_session_is_exported_for_people_and_for_an_import() {
 
 #[tokio::test]
 async fn select_model_action_only_persists_when_switch_succeeds() {
-    use oms_frontend_tui::TuiAction;
-
     let mut worker = TestWorker::new("select-model-persist");
     let config_path = worker.dir.join("config.toml");
     worker.state.cfg.save_to_path(&config_path).unwrap();
@@ -886,5 +886,168 @@ async fn select_model_action_only_persists_when_switch_succeeds() {
     assert_eq!(reloaded.default_provider.as_deref(), Some("ollama"));
     assert_eq!(reloaded.default_model.as_deref(), Some("qwen2.5-coder:7b"));
 
+    worker.close().await;
+}
+
+#[tokio::test]
+async fn modelpreset_use_clears_existing_overrides_and_routing() {
+    let mut worker = TestWorker::new("preset-override-clear");
+    worker.start().await;
+
+    let endpoint = worker.state.opts.endpoint_override.clone().unwrap();
+    worker.state.cfg.endpoint_override = Some(endpoint);
+    worker
+        .state
+        .cfg
+        .save_to_path(&worker.dir.join("config.toml"))
+        .unwrap();
+
+    worker.run("/modelpreset set fast ollama/second:low").await;
+    // Prior model override and pinned routing are active from `worker.start()`.
+    assert_eq!(worker.state.opts.model_override.as_deref(), Some("first"));
+
+    let notices = worker.run("/modelpreset use fast").await;
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.code == "PRESET" && notice.level == NoticeLevel::Success),
+        "{notices:?}"
+    );
+    assert_eq!(worker.state.opts.model_override.as_deref(), Some("second"));
+    assert_eq!(
+        worker.state.opts.thinking_effort_override.as_deref(),
+        Some("low")
+    );
+    assert_eq!(worker.state.current_effort, ThinkingEffort::Low);
+    assert_eq!(worker.stack().provider_spec.model_id, "second");
+
+    worker.close().await;
+}
+
+/// Without a stored turn there is nothing to repeat, but the prompt can still run.
+#[tokio::test]
+async fn a_retry_without_a_stored_turn_runs_the_last_prompt() {
+    let mut worker = TestWorker::new("retry-fallback");
+    worker.start().await;
+    worker.state.last_user_prompt = Some("please retry this prompt".to_owned());
+
+    let (outcome, _) = worker.run_outcome("/retry").await;
+    assert!(matches!(outcome, super::actions::ActionOutcome::RetryTurn));
+    let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    assert!(!handle_turn(&mut worker.state, TurnInput::Retry, &mut shutdown_rx).await);
+    let transcript = worker.stack().coordinator.transcript();
+    assert_eq!(questions(transcript), ["please retry this prompt"]);
+    worker.close().await;
+}
+
+/// The rules of a project hold only there, so the wizard must not write them into the file of the
+/// user.
+#[tokio::test]
+async fn the_setup_changes_only_its_own_keys_in_the_config_of_the_user() {
+    let mut worker = TestWorker::new("setup-project");
+    let config_path = worker.dir.join("config.toml");
+    let mut before = worker.saved_config();
+    before.enabled_modules = vec!["frontend-tui".to_owned(), "provider-ollama".to_owned()];
+    before.save_to_path(&config_path).unwrap();
+    let workspace = worker.dir.join("workspace");
+    fs::create_dir_all(workspace.join(".oms")).unwrap();
+    fs::write(
+        workspace.join(".oms/config.toml"),
+        "approval_mode = \"prompt-all\"\nmode = \"plan\"\ndenied_tools = [\"shell\"]\nrestricted_paths = [\"private\"]\n",
+    )
+    .unwrap();
+    worker.state.cfg = before.clone();
+    worker.state.cfg.apply_project_config(&workspace).unwrap();
+    assert_eq!(worker.state.cfg.denied_tools, ["shell"]);
+    worker.start().await;
+
+    let setup = SetupWizardResult {
+        provider: "ollama".to_owned(),
+        auth_method: SetupAuthMethod::LocalEndpoint,
+        auth_env_var: "OLLAMA_API_KEY".to_owned(),
+        model_id: "second".to_owned(),
+        thinking_effort: ThinkingEffort::Low,
+        tool_pack: "none".to_owned(),
+        enabled_modules: vec!["mcp".to_owned()],
+        theme_name: "light".to_owned(),
+        symbol_preset: SymbolPreset::Ascii,
+        keybinding_profile: KeybindingProfile::Vim,
+        keybinding_scope_hint: KeybindingScope::Composer,
+    };
+    let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let action = TuiAction::CompleteSetup(setup);
+    let outcome =
+        super::actions::handle_tui_action(&mut worker.state, action, &mut shutdown_rx).await;
+    assert!(matches!(outcome, super::actions::ActionOutcome::Continue));
+
+    let mut expected = before;
+    expected.default_provider = Some("ollama".to_owned());
+    expected.default_model = Some("second".to_owned());
+    expected.thinking_effort = "low".to_owned();
+    expected.enabled_modules.push("tool-mcp-bridge".to_owned());
+    expected.theme = "light".to_owned();
+    expected.symbol_preset = Some("ascii".to_owned());
+    expected.vim_mode = true;
+    let text = |cfg: &OmsNextConfig| toml::to_string(cfg).unwrap();
+    assert_eq!(text(&worker.saved_config()), text(&expected));
+
+    // The rules of the project still hold, and the conversation stays with its model.
+    assert_eq!(worker.state.cfg.denied_tools, ["shell"]);
+    assert_eq!(worker.state.current_effort, ThinkingEffort::Low);
+    assert_eq!(worker.stack().provider_spec.model_id, "first");
+    worker.close().await;
+}
+
+/// The interface sends every command of its list, so none of them may be unknown here.
+#[tokio::test]
+async fn every_listed_command_is_known() {
+    let mut worker = TestWorker::new("listed-commands");
+    let names = BUILTIN_SLASH_COMMANDS
+        .iter()
+        .filter(|spec| spec.runtime_handled)
+        .flat_map(SlashCommandSpec::names);
+    for name in names {
+        let (_, notices) = Box::pin(worker.run_outcome(name)).await;
+        let is_unknown = |notice: &SeenNotice| notice.message.contains("There is no command");
+        assert!(!notices.iter().any(is_unknown), "{name}: {notices:?}");
+    }
+    worker.close().await;
+}
+
+#[cfg(all(feature = "middleware-core", feature = "worktree"))]
+#[tokio::test]
+async fn notes_outlive_a_restart_and_the_lists_answer() {
+    let mut worker = TestWorker::new("notes-restart");
+    worker.start().await;
+    for (command, level, part) in [
+        ("/notes", NoticeLevel::Info, "No session notes"),
+        (
+            "/notes add keep the API",
+            NoticeLevel::Success,
+            "keep the API",
+        ),
+        ("/notes add", NoticeLevel::Warning, "Usage"),
+        ("/restart", NoticeLevel::Success, "Restarted"),
+        ("/notes", NoticeLevel::Info, "Notes (1)"),
+        ("/notes clear", NoticeLevel::Success, "Cleared 1"),
+        ("/forget-approvals", NoticeLevel::Info, "No remembered"),
+        ("/ttsr", NoticeLevel::Info, "TTSR"),
+        ("/worktree", NoticeLevel::Info, "No managed worktrees"),
+    ] {
+        let text = worker.answer(command, level).await;
+        assert!(text.contains(part), "{command}: {text}");
+    }
+    worker.close().await;
+}
+
+#[cfg(feature = "middleware-core")]
+#[tokio::test]
+async fn a_shake_that_changes_nothing_is_no_success() {
+    let mut worker = TestWorker::new("shake");
+    worker.start().await;
+    worker.prompt("first question").await;
+    let text = worker.answer("/shake", NoticeLevel::Info).await;
+    assert!(text.contains("Nothing had to change"), "{text}");
+    worker.answer("/shake images", NoticeLevel::Warning).await;
     worker.close().await;
 }

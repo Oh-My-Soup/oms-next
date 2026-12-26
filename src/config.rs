@@ -18,7 +18,7 @@ mod project;
 mod tests;
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     ffi::{OsStr, OsString},
     fs,
     io::ErrorKind,
@@ -33,7 +33,10 @@ use oms_store::project_context_scope;
 use serde::{Deserialize, Serialize};
 
 pub use self::project::{ProjectConfigRejection, ProjectConfigReport};
-use crate::tool_config::{DebugAdapterConfig, LanguageServerConfig};
+use crate::{
+    model_presets::ModelPreset,
+    tool_config::{DebugAdapterConfig, LanguageServerConfig},
+};
 
 /// Whether shell commands can run in a sandbox on this system.
 pub(crate) const SHELL_SANDBOX_AVAILABLE: bool = !cfg!(windows);
@@ -135,6 +138,11 @@ impl ExecutionModeChoice {
             Self::Explore => "explore",
         }
     }
+
+    /// Whether this mode lets tools only read.
+    pub const fn is_read_only(self) -> bool {
+        matches!(self, Self::Plan | Self::Explore)
+    }
 }
 
 /// When the agent asks before it uses a tool.
@@ -219,7 +227,7 @@ pub enum ToolPackPreset {
     Standard,
     /// Read-only files + Beads/Board (zero shell execution).
     Safe,
-    /// All compiled tool modules enabled (`files`, `shell`, `board`, `lsp`, `dap`, `re-disasm`, `ssh`, `browser`, `desktop`, `mesh`).
+    /// All compiled tool modules enabled (`files`, `shell`, `board`, `lsp`, `dap`, `re-disasm`, `ssh`, `browser`, `mesh`).
     Full,
     /// Zero built-in tools (chat-only or store-loaded `--module` tools only).
     None,
@@ -287,6 +295,10 @@ impl McpUserConfig {
 
 /// Persistent user configuration saved at `~/.config/oms-next/config.toml` (secret-free).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each boolean is an independent persistent user configuration flag"
+)]
 pub struct OmsNextConfig {
     /// Explicitly chosen static Cargo feature modules (e.g. `["frontend-tui", "provider-anthropic", "tool-files", "memory-mnemopi"]`).
     /// Keeps the user's binary lean by compiling ONLY what they selected.
@@ -368,6 +380,21 @@ pub struct OmsNextConfig {
     /// Built-in TUI composer shape (`band`, `box`, `claude`, `pi`, `borderless`, `rule`, `field`, `rail`).
     #[serde(default = "default_shape")]
     pub composer_shape: String,
+    /// Optional TUI glyph preset (`unicode`, `ascii`, `nerd`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_preset: Option<String>,
+    /// Optional TUI status bar preset (`default`, `minimal`, `dense`, `powerline`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_preset: Option<String>,
+    /// Optional TUI viewport mode (`fullscreen`, `inline`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport_mode: Option<String>,
+    /// Whether Vim modal editing is enabled in the TUI composer.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub vim_mode: bool,
+    /// Whether consecutive `read_file` cards collapse into a grouped card in the TUI transcript.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub read_group_collapse: bool,
     /// Optional custom `~/.oms/agent` catalog directory override.
     #[serde(default)]
     pub oms_agent_dir: Option<String>,
@@ -384,6 +411,10 @@ pub struct OmsNextConfig {
     /// `.oms/config.toml` (`R13`/`R19`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_dir: Option<String>,
+    /// Named secret-free model presets (`--preset <name>`, `/modelpreset`). TOML tables must come
+    /// after all plain values.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_presets: BTreeMap<String, ModelPreset>,
     /// User-level MCP bridge discovery settings (`R13`). TOML tables must come after all plain values.
     #[serde(default, skip_serializing_if = "McpUserConfig::is_default")]
     pub mcp: McpUserConfig,
@@ -431,6 +462,26 @@ fn default_shape() -> String {
     "band".to_owned()
 }
 
+const fn default_true() -> bool {
+    true
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &bool"
+)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &bool"
+)]
+const fn is_true(value: &bool) -> bool {
+    *value
+}
+
 impl Default for OmsNextConfig {
     fn default() -> Self {
         Self {
@@ -457,10 +508,16 @@ impl Default for OmsNextConfig {
             mesh_node_name: None,
             theme: default_theme(),
             composer_shape: default_shape(),
+            symbol_preset: None,
+            status_preset: None,
+            viewport_mode: None,
+            vim_mode: false,
+            read_group_collapse: true,
             oms_agent_dir: None,
             source_dir: None,
             allow_home: false,
             data_dir: None,
+            model_presets: BTreeMap::new(),
             mcp: McpUserConfig::default(),
             language_servers: Vec::new(),
             debug_adapters: Vec::new(),
@@ -589,7 +646,6 @@ struct ResolvedPath {
     /// including through intermediate folders inside symlink targets.
     steps_through_workspace: bool,
 }
-
 impl ResolvedPath {
     fn is_inside_workspace(&self, canonical_ws: &Path) -> bool {
         self.steps_through_workspace || self.path.starts_with(canonical_ws)
@@ -766,7 +822,6 @@ fn resolve_path(path: &Path, workspace_root: Option<&Path>) -> Option<ResolvedPa
             OwnedComponent::Normal(name) => walk.enter(&name)?,
         }
     }
-
     Some(ResolvedPath {
         path: walk.resolved,
         steps_through_workspace: walk.steps_through_workspace,
@@ -796,7 +851,7 @@ fn is_in_workspace_with_allow_home(path: &Path, workspace: &Path, allow_home: bo
 
 /// Crate-internal helper enforcing that host-private stores (such as `agent.db` or vault keys)
 /// never reside inside an exposed workspace, including `$HOME` (`R13`, `R19`).
-#[cfg(any(feature = "auth", feature = "tool-mcp-bridge"))]
+#[cfg(any(feature = "auth", feature = "secrets", feature = "tool-mcp-bridge"))]
 pub(crate) fn path_inside_workspace(path: &Path, workspace: &Path) -> bool {
     is_in_workspace_with_allow_home(path, workspace, true)
 }

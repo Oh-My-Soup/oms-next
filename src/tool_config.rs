@@ -1,19 +1,22 @@
 //! Settings of the built-in tools that start programs or reach other machines.
 
+#[cfg(feature = "tool-browser")]
+mod browser_eval;
 #[cfg(any(feature = "frontend-tui", feature = "tool-dap", feature = "tool-lsp"))]
 mod program_lookup;
 
-#[cfg(feature = "tool-browser")]
-use std::collections::BTreeSet;
 #[cfg(any(feature = "tool-dap", feature = "tool-lsp", feature = "tool-ssh"))]
 use std::env;
 #[cfg(any(
+    feature = "tool-browser",
     feature = "tool-dap",
     feature = "tool-lsp",
     feature = "tool-shell",
     feature = "tool-ssh"
 ))]
 use std::path::Path;
+#[cfg(feature = "tool-browser")]
+use std::{collections::BTreeSet, sync::Arc};
 
 #[cfg(feature = "tool-browser")]
 use async_trait::async_trait;
@@ -28,6 +31,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "tool-browser")]
 use serde_json::Value;
 
+#[cfg(feature = "tool-browser")]
+pub(crate) use self::browser_eval::GuardedBrowserEvaluateTool;
 #[cfg(any(feature = "frontend-tui", feature = "tool-dap", feature = "tool-lsp"))]
 pub(crate) use self::program_lookup::find_configured_program;
 #[cfg(any(
@@ -241,6 +246,12 @@ pub(crate) fn ssh_config(
                     .ok()
                     .filter(|sock| !sock.is_empty()),
             );
+            match config.clone().with_default_user_ssh_config(&home) {
+                Ok(with_cfg) => config = with_cfg,
+                Err(error) => notices.push(format!(
+                    "Ignored `~/.ssh/config` while configuring `ssh`: {error}"
+                )),
+            }
         }
         None => notices.push(
             "`ssh` can reach no host: the home directory is not known, so there is no `known_hosts` file."
@@ -264,15 +275,17 @@ pub(crate) fn ssh_config(
 
 /// Settings of the `browser` tool.
 ///
-/// Kept module-private (RFC-0002 CS-26) so callers must go through [`browser_tool`], which wraps
-/// the tool in [`GuardedBrowserTool`] and narrows global loopback/private flags back down to the
-/// explicitly listed `browser_origins`.
+/// Kept module-private (RFC-0002 CS-26) so callers must go through [`browser_tools`] or
+/// [`browser_tool`], which wrap the tool in [`GuardedBrowserTool`] and narrow global
+/// loopback/private flags back down to the explicitly listed `browser_origins`.
 ///
 /// With `automatic_approval` nobody sees the origin of a call, so only the listed ones are left.
 #[cfg(feature = "tool-browser")]
-fn browser_config(
+fn browser_config_with_mode(
     cfg: &OmsNextConfig,
-    cdp_url: String,
+    cdp_url: Option<String>,
+    workspace: Option<&Path>,
+    data_dir: Option<&Path>,
     automatic_approval: bool,
     notices: &mut Vec<String>,
 ) -> oms_tool_browser::BrowserToolConfig {
@@ -313,11 +326,34 @@ fn browser_config(
             }
         }
     }
-    oms_tool_browser::BrowserToolConfig::new(cdp_url).with_policy(policy)
+    let mut config = match cdp_url {
+        Some(url) => oms_tool_browser::BrowserToolConfig::new(url),
+        None => oms_tool_browser::BrowserToolConfig::managed(),
+    }
+    .with_policy(policy);
+    if let Some(ws) = workspace {
+        config = config.with_workspace_root(ws);
+    }
+    if let Some(dir) = data_dir {
+        config = config
+            .with_download_dir(dir.join("browser-downloads"))
+            .with_storage_state_dir(dir.join("browser-state"));
+    }
+    config
+}
+
+#[cfg(all(test, feature = "tool-browser"))]
+fn browser_config(
+    cfg: &OmsNextConfig,
+    cdp_url: String,
+    automatic_approval: bool,
+    notices: &mut Vec<String>,
+) -> oms_tool_browser::BrowserToolConfig {
+    browser_config_with_mode(cfg, Some(cdp_url), None, None, automatic_approval, notices)
 }
 
 /// Construct the `browser` tool with per-origin SSRF guarding for loopback and private networks.
-#[cfg(feature = "tool-browser")]
+#[cfg(all(test, feature = "tool-browser"))]
 pub(crate) fn browser_tool(
     cfg: &OmsNextConfig,
     cdp_url: String,
@@ -326,6 +362,37 @@ pub(crate) fn browser_tool(
 ) -> GuardedBrowserTool {
     let config = browser_config(cfg, cdp_url, automatic_approval, notices);
     GuardedBrowserTool::new(config)
+}
+
+/// Construct the SSRF-guarded `browser` and `browser_evaluate` tools sharing a single managed
+/// [`oms_tool_browser::BrowserSupervisor`]. When `cdp_url` is `None`, managed auto-launch is
+/// enabled automatically without requiring `OMS_BROWSER_CDP_URL`.
+#[cfg(feature = "tool-browser")]
+pub(crate) fn browser_tools(
+    cfg: &OmsNextConfig,
+    cdp_url: Option<String>,
+    workspace: Option<&Path>,
+    data_dir: &Path,
+    automatic_approval: bool,
+    notices: &mut Vec<String>,
+) -> (
+    GuardedBrowserTool,
+    GuardedBrowserEvaluateTool,
+    Arc<tokio::sync::Mutex<oms_tool_browser::BrowserSupervisor>>,
+) {
+    let config = browser_config_with_mode(
+        cfg,
+        cdp_url,
+        workspace,
+        Some(data_dir),
+        automatic_approval,
+        notices,
+    );
+    let browser = GuardedBrowserTool::new(config);
+    let supervisor = Arc::clone(browser.supervisor());
+    let evaluate =
+        GuardedBrowserEvaluateTool::new(Arc::clone(&supervisor), browser.allowed_origins.clone());
+    (browser, evaluate, supervisor)
 }
 
 /// Maximum nesting depth permitted when inspecting `CapabilitySpec::Delegate` trees.
@@ -351,26 +418,23 @@ impl GuardedBrowserTool {
         }
     }
 
+    /// Gives the model the images of screenshots, which `recorder` stores.
+    pub(crate) fn with_image_recorder(
+        mut self,
+        recorder: oms_tool_browser::ImageBlobRecorder,
+    ) -> Self {
+        self.inner = self.inner.with_image_blob_recorder(recorder);
+        self
+    }
+
+    pub(crate) fn supervisor(
+        &self,
+    ) -> &Arc<tokio::sync::Mutex<oms_tool_browser::BrowserSupervisor>> {
+        self.inner.supervisor()
+    }
+
     fn check_url(&self, raw_url: &str) -> Result<(), SdkError> {
-        if matches!(
-            oms_tool_browser::validate_navigation_url(raw_url, false),
-            Ok(Some(_))
-        ) {
-            return Ok(());
-        }
-        let origin =
-            oms_tool_browser::validate_navigation_url_with_options(raw_url, false, true, true)
-                .map_err(SdkError::from)?
-                .ok_or_else(|| {
-                    SdkError::CapabilityDenied(format!("browser URL `{raw_url}` is not permitted"))
-                })?;
-        if self.allowed_origins.contains(&origin) {
-            return Ok(());
-        }
-        Err(SdkError::CapabilityDenied(format!(
-            "non-public origin `{}` is blocked unless explicitly listed in `browser_origins`",
-            origin.as_str()
-        )))
+        check_browser_url(&self.allowed_origins, raw_url)
     }
 
     fn check_arguments_url(&self, arguments: &Value) -> Result<(), SdkError> {
@@ -393,68 +457,102 @@ impl GuardedBrowserTool {
     }
 
     fn check_capabilities(&self, capabilities: &[CapabilitySpec]) -> Result<(), SdkError> {
-        self.check_capabilities_at_depth(capabilities, 0)
+        check_browser_capabilities(&self.allowed_origins, capabilities)
     }
+}
 
-    fn check_connection(
-        &self,
-        origin: &str,
-        protocol: NetworkProtocol,
-        redirect_policy: &RedirectPolicy,
-    ) -> Result<(), SdkError> {
-        match protocol {
-            NetworkProtocol::Http | NetworkProtocol::Https => {}
-            NetworkProtocol::Tcp | NetworkProtocol::Wss => return Ok(()),
-        }
-        self.check_url(origin)?;
-
-        match redirect_policy {
-            RedirectPolicy::DenyAll | RedirectPolicy::SameOriginOnly => Ok(()),
-            RedirectPolicy::AllowListedOrigins { origins } => {
-                origins.iter().try_for_each(|origin| self.check_url(origin))
-            }
-        }
+#[cfg(feature = "tool-browser")]
+fn check_browser_url(
+    allowed_origins: &BTreeSet<oms_tool_browser::NormalizedOrigin>,
+    raw_url: &str,
+) -> Result<(), SdkError> {
+    if matches!(
+        oms_tool_browser::validate_navigation_url(raw_url, false),
+        Ok(Some(_))
+    ) {
+        return Ok(());
     }
+    let origin = oms_tool_browser::validate_navigation_url_with_options(raw_url, false, true, true)
+        .map_err(SdkError::from)?
+        .ok_or_else(|| {
+            SdkError::CapabilityDenied(format!("browser URL `{raw_url}` is not permitted"))
+        })?;
+    if allowed_origins.contains(&origin) {
+        return Ok(());
+    }
+    Err(SdkError::CapabilityDenied(format!(
+        "non-public origin `{}` is blocked unless explicitly listed in `browser_origins`",
+        origin.as_str()
+    )))
+}
 
-    fn check_capabilities_at_depth(
-        &self,
-        capabilities: &[CapabilitySpec],
-        depth: usize,
-    ) -> Result<(), SdkError> {
-        for capability in capabilities {
-            match capability {
-                CapabilitySpec::NetworkConnect {
-                    origin,
-                    protocol,
-                    redirect_policy,
-                } => self.check_connection(origin, *protocol, redirect_policy)?,
-                CapabilitySpec::Delegate {
-                    delegatable,
-                    max_depth: _,
-                } => {
-                    let next_depth = depth.checked_add(1).ok_or_else(|| {
-                        SdkError::CapabilityDenied(
-                            "delegated capability nesting depth exceeded".to_owned(),
-                        )
-                    })?;
-                    if next_depth > MAX_CAPABILITY_DELEGATION_DEPTH {
-                        return Err(SdkError::CapabilityDenied(format!(
-                            "delegated capability nesting exceeds maximum depth {MAX_CAPABILITY_DELEGATION_DEPTH}"
-                        )));
-                    }
-                    self.check_capabilities_at_depth(delegatable, next_depth)?;
+#[cfg(feature = "tool-browser")]
+fn check_browser_connection(
+    allowed_origins: &BTreeSet<oms_tool_browser::NormalizedOrigin>,
+    origin: &str,
+    protocol: NetworkProtocol,
+    redirect_policy: &RedirectPolicy,
+) -> Result<(), SdkError> {
+    match protocol {
+        NetworkProtocol::Http | NetworkProtocol::Https => {}
+        NetworkProtocol::Tcp | NetworkProtocol::Wss => return Ok(()),
+    }
+    check_browser_url(allowed_origins, origin)?;
+    match redirect_policy {
+        RedirectPolicy::DenyAll | RedirectPolicy::SameOriginOnly => Ok(()),
+        RedirectPolicy::AllowListedOrigins { origins } => origins
+            .iter()
+            .try_for_each(|redirect| check_browser_url(allowed_origins, redirect)),
+    }
+}
+
+#[cfg(feature = "tool-browser")]
+pub(super) fn check_browser_capabilities(
+    allowed_origins: &BTreeSet<oms_tool_browser::NormalizedOrigin>,
+    capabilities: &[CapabilitySpec],
+) -> Result<(), SdkError> {
+    check_browser_capabilities_at_depth(allowed_origins, capabilities, 0)
+}
+
+#[cfg(feature = "tool-browser")]
+fn check_browser_capabilities_at_depth(
+    allowed_origins: &BTreeSet<oms_tool_browser::NormalizedOrigin>,
+    capabilities: &[CapabilitySpec],
+    depth: usize,
+) -> Result<(), SdkError> {
+    for capability in capabilities {
+        match capability {
+            CapabilitySpec::NetworkConnect {
+                origin,
+                protocol,
+                redirect_policy,
+            } => check_browser_connection(allowed_origins, origin, *protocol, redirect_policy)?,
+            CapabilitySpec::Delegate {
+                delegatable,
+                max_depth: _,
+            } => {
+                let next_depth = depth.checked_add(1).ok_or_else(|| {
+                    SdkError::CapabilityDenied(
+                        "delegated capability nesting depth exceeded".to_owned(),
+                    )
+                })?;
+                if next_depth > MAX_CAPABILITY_DELEGATION_DEPTH {
+                    return Err(SdkError::CapabilityDenied(format!(
+                        "delegated capability nesting exceeds maximum depth {MAX_CAPABILITY_DELEGATION_DEPTH}"
+                    )));
                 }
-                CapabilitySpec::FsRead { .. }
-                | CapabilitySpec::FsWrite { .. }
-                | CapabilitySpec::ProcessSpawn { .. }
-                | CapabilitySpec::SecretUse { .. }
-                | CapabilitySpec::SessionRead { .. }
-                | CapabilitySpec::SessionAppend { .. }
-                | CapabilitySpec::ArtifactRead { .. } => {}
+                check_browser_capabilities_at_depth(allowed_origins, delegatable, next_depth)?;
             }
+            CapabilitySpec::FsRead { .. }
+            | CapabilitySpec::FsWrite { .. }
+            | CapabilitySpec::ProcessSpawn { .. }
+            | CapabilitySpec::SecretUse { .. }
+            | CapabilitySpec::SessionRead { .. }
+            | CapabilitySpec::SessionAppend { .. }
+            | CapabilitySpec::ArtifactRead { .. } => {}
         }
-        Ok(())
     }
+    Ok(())
 }
 
 #[cfg(feature = "tool-browser")]

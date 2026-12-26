@@ -9,7 +9,9 @@ The options of `tui` also work without a command, for example `oms-next -c` or `
 | Option | Description |
 | --- | --- |
 | `--json` | Print JSON. `init`, `module apply`, `tui` and `acp` ignore it |
-| `--config <path>` | Use this config file instead of the default. If it does not exist, `tui`, `run` and `acp` print a note and use the defaults |
+| `--config <path>` | Use this config file instead of the default. If it does not exist, `tui`, `run`, `acp` and `rpc` print a note and use the defaults |
+| `--profile <name>` | Use the config and the data directory of this [profile](#profiles). Also read from `OMS_PROFILE` |
+| `--alias <name>` | Print a shell function with this name that starts `oms-next` with the profile, and exit. `--alias-shell` names the shell |
 
 ## Files
 
@@ -23,9 +25,21 @@ The options of `tui` also work without a command, for example `oms-next -c` or `
 
 On Linux and macOS, the config follows `XDG_CONFIG_HOME` and the data `XDG_DATA_HOME`. `~` is your home directory, on Windows the profile directory such as `C:\Users\you`.
 
-You can override the default data directory in `config.toml` with `data_dir = "/path/outside/workspace"`, or per command with `--data-dir <dir>` (which wins over `data_dir` in `config.toml`). Every command that reads or writes sessions, credentials, memory, or store grants (`tui`, `run`, `acp`, `doctor`, `auth`, `memory`, `store`, `session`) resolves `data_dir` uniformly. When `data_dir` is set, that directory also holds the grants and `agent.db`. It must always reside outside the workspace. Without the variables that name the default directory (`HOME` and `XDG_DATA_HOME`, or `LOCALAPPDATA`), `--data-dir` (or `data_dir` in `config.toml`) is required.
+You can override the default data directory in `config.toml` with `data_dir = "/path/outside/workspace"`, or per command with `--data-dir <dir>` (which wins over `data_dir` in `config.toml`). Every command that reads or writes sessions, credentials, memory, or store grants resolves `data_dir` uniformly. When `data_dir` is set, that directory also holds the grants and `agent.db`. It must always reside outside the workspace. Without the variables that name the default directory (`HOME` and `XDG_DATA_HOME`, or `LOCALAPPDATA`), `--data-dir` (or `data_dir` in `config.toml`) is required.
 
 When the workspace is your home directory, file, shell, `lsp`, `dap` and `re-disasm` tools are disabled by default. Setting `allow_home = true` in your user `config.toml` opts into exposing `$HOME` as a workspace root while still requiring `data_dir` to reside strictly outside `$HOME`. A workspace that contains your home directory, such as `/home`, is always refused. Both `data_dir` and `allow_home` are ignored with a warning if the config file itself resides inside the workspace.
+
+### Profiles
+
+A profile keeps its config and data apart from the others, in the folder `profiles/<name>` of the config and data directories.
+
+```bash
+oms-next --profile work init
+oms-next profile list
+oms-next profile alias oms-work --profile work --shell zsh
+```
+
+`profile alias` prints a shell function that always uses the profile. The shells are `bash`, `zsh`, `fish` and `powershell`.
 
 ## Setup
 
@@ -113,6 +127,7 @@ A repository may contain `<workspace>/.oms/config.toml`. It is applied strictly 
 - `approval_mode` can only become **stricter** (e.g. `default` -> `prompt-all`); `yolo` is always rejected.
 - `tools` can only name tools that you selected too, and is rejected if the new selection has a right that yours does not have. For example, `board` on its own may write files, so it is rejected if you chose `safe`.
 - `default_provider` is rejected if it differs from your configured user provider; `default_model` is accepted only when it targets your configured user provider (a project cannot redirect prompts or API keys to another provider). With `oms-catalog` the model must name the provider of your own `default_model`.
+- `[model_presets.<name>]` follows the same rule as `default_model`: a preset that can lead to another provider is rejected. Your own preset wins over one with the same name.
 - `memory` and `observer` may only be turned `off`, never turned on when you have disabled them.
 - `data_dir`, `allow_home`, `endpoint_override`, `shell_sandbox = "off"`, `shell_program`, `ssh_hosts`, `browser_origins`, `browser_public_subresources`, `[[language_servers]]`, `[[debug_adapters]]`, `mesh_*`, and `mcp.enable_project_config = true` are always rejected from project config.
 - `[mcp]` `only_mcp` in project config is intersected with your user `only_mcp` allowlist (strict attenuation).
@@ -175,6 +190,7 @@ oms-next tui --provider anthropic --effort high
 oms-next tui --offline --theme amethyst --shape claude
 oms-next run "Explain this repo" --tools safe --effort medium
 oms-next acp --workspace . --tools standard
+oms-next rpc --workspace . --tools standard
 ```
 
 | Command | Description |
@@ -182,6 +198,7 @@ oms-next acp --workspace . --tools standard
 | `tui` | Open the terminal UI. Requires the `tui` module |
 | `run <prompt>` | Run one turn and print the answer |
 | `acp` | Serve the Agent Client Protocol over stdio. Requires the `acp` module |
+| `rpc` | Serve JSON lines over stdio, for programs that embed OMS. Requires the `rpc` module |
 
 | Option | Commands | Description |
 | --- | --- | --- |
@@ -196,6 +213,7 @@ oms-next acp --workspace . --tools standard
 | `-c`, `--continue` | `tui`, `run` | Go on with the session that was used last, if possible one of this workspace. If none was saved, start a new one |
 | `-r`, `--resume [n]` | `tui` | Go on with session `n`, which must exist. Without a number, choose from a list |
 | `--session-id <n>` | `tui`, `run` | Resume this session, or create it |
+| `--preset <name>` | `tui`, `run` | Use a [model preset](#model-presets). `--provider`, `--model` and `--effort` win over it |
 | `--effort <level>` | `tui`, `run` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` |
 | `--endpoint <url>` | `tui`, `run` | Provider endpoint |
 | `--observer <name>` | `tui`, `run` | `observational` or `off` |
@@ -212,7 +230,7 @@ Only one of `-c`, `-r` and `--session-id` can be used. A resumed session that wa
 
 `standard` is files, edit, board, shell and mesh. `safe` allows only file reads, also for subagents, so the board tools are loaded but refused. `full` is every tool. Only tools that are compiled in are loaded.
 
-`run` and `acp` cannot ask for approval, so they deny any request that needs it unless you pass `--auto-approve` (or `--yolo` with `run`), or set `approval_mode = "yolo"`.
+`run`, `acp` and `rpc` cannot ask for approval, so they deny any request that needs it unless you pass `--auto-approve` (or `--yolo` with `run`), or set `approval_mode = "yolo"`.
 
 SIGINT, SIGTERM and SIGHUP end `tui`, `run` and `acp`, cancel the active turn and kill its running shell commands. On Windows, `Ctrl+C`, `Ctrl+Break`, closing the window and logging off do the same. `run` waits up to three seconds for the turn to record its end, on Windows one second. A second signal ends it at once. A signal that was already ignored at startup, for example SIGHUP under `nohup`, stays ignored.
 
@@ -244,6 +262,19 @@ An endpoint is for one provider only:
 - An endpoint from the environment, for example `OPENAI_BASE_URL` or `AWS_BEDROCK_ENDPOINT`, counts only without one of these two.
 
 A running session keeps its provider, model and server when you change the mode, a setting or the goal, when you use `/reload`, and with `acp` also in `session/load` and `session/fork`. If the catalog no longer has the model, or has another server for it, the session stops with an error until you choose a model again.
+
+### Model presets
+
+A preset is a name for a model in `config.toml`. Use it with `--preset fast`, or with `/modelpreset fast` in the terminal UI.
+
+```toml
+[model_presets.fast]
+provider = "anthropic"
+model = "claude-haiku-4-5"
+effort = "low"
+```
+
+Only `model` is required.
 
 ### Copilot and web search environment variables
 
@@ -392,11 +423,18 @@ An installed module cannot replace a built-in tool. If one of its tools has the 
 | `store verify <id>` | Recheck an installed module's files and grant |
 | `store profile` | Show installed modules and grants |
 | `store init-dev` | Create a local store and signing key |
+| `store install-tuf <id>` | Verify and install a module from a TUF repository, given with `--repo-url` and `--bootstrap-root` |
+| `store install-oci <ref>` | Verify and install a module from an OCI registry. The reference must name its digest, and `--attestation-file`, `--trust-root-id` and `--public-key-hex` are required |
+| `store discover` | Check the signature of a local store and list its modules. `--filter <text>` limits the list |
+| `store upgrade <id>` | Install the newest version from a local store. An older one is refused |
+| `store uninstall <id>` | Deactivate a module and withdraw its grants |
 | `store publish-dev` | Add a module binary to a local store and sign the index. `--target <triple>` names the system it was built for, by default this one |
+| `store publish-tuf` | Create or update a signed TUF repository |
+| `store import-marketplace` | Package a plugin of the older marketplace into a local store |
 
-`grant`, `revoke`, `install`, `verify` and `profile` accept `--data-dir` and `--context`. The context is `user`, `project:/path`, `profile:<id>` or `session:<session>:<branch>`. `grant` and `install` accept `--version`. `install --allow-ungranted` installs a module without activating it when no grant exists.
+`grant`, `revoke`, `install`, `upgrade`, `uninstall`, `verify` and `profile` accept `--data-dir` and `--context`. The context is `user`, `project:/path`, `profile:<id>` or `session:<session>:<branch>`. `grant` and `install` accept `--version`. `install --allow-ungranted` installs a module without activating it when no grant exists.
 
-`grant` can also read a remote TUF repository, but `install` cannot. Pass `--repo-url <url>` and `--bootstrap-root <file>` instead of `--store-root` and `--pubkey`, with `--offline` to use cached metadata.
+`grant` can also read a remote TUF repository. Pass `--repo-url <url>` and `--bootstrap-root <file>` instead of `--store-root` and `--pubkey`, with `--offline` to use cached metadata.
 
 To create and publish to a local store:
 
@@ -417,6 +455,8 @@ oms-next session import-v4 --jsonl session.jsonl
 oms-next session import-v3 --jsonl old.jsonl --session-id 2
 oms-next session move --source-db <db> --dest-db <db> --coordinator-db <db> --session-id 1
 oms-next session recover-move --source-db <db> --dest-db <db> --coordinator-db <db> --tx-id 1
+oms-next session pack --session-id 1 --out session.oms
+oms-next session unpack --archive session.oms
 ```
 
 | Command | Description |
@@ -427,17 +467,90 @@ oms-next session recover-move --source-db <db> --dest-db <db> --coordinator-db <
 | `session import-v3` | Import a session from the older `oh-my-soup` JSONL format |
 | `session move` | Move a session between databases. Also accepts `--tx-id`, `--source-node-id`, `--dest-node-id` and `--new-writer-id` |
 | `session recover-move` | Finish or roll back an interrupted move. Also accepts `--fallback-writer-id` |
+| `session pack` | Write a session with its attachments into one file, which only you can read |
+| `session unpack` | Check such a file and add its session. `--scope` gives it to `user` or `project:/path` |
+| `session lease` | Show which program holds a session, without changing that |
 
-The list, export and import commands accept `--data-dir`.
+The list, export, import, pack, unpack and lease commands accept `--data-dir`.
+
+### Clean up and move
+
+```bash
+oms-next gc
+oms-next gc --apply --checkpoint-wal
+oms-next mv ~/old/project ~/new/project
+```
+
+`gc` shows what it would delete: stored content that no session uses. Only with `--apply` it deletes. `--strip-replays` also removes the provider data for exact replays, and `--delete-older-than-days <n>` deletes old sessions that are not pinned. Both need `--daemon-socket <path>`, so that no open session is touched.
+
+`mv` moves a project folder and gives its sessions and memory the new path. With `--virtual` it changes only the path, for a folder that you have moved already.
+
+### Transcripts
+
+These commands require the `session-ops` module.
+
+```bash
+oms-next export-html --session-id 1 --out session.html
+oms-next import --from codex rollout.jsonl --out rollout.json
+oms-next anonymize session.jsonl --out shared.jsonl
+oms-next archive index rollout.jsonl
+oms-next archive search "database migration"
+```
+
+| Command | Description |
+| --- | --- |
+| `export-html` | Write a session as one HTML page. It holds the whole conversation, and nothing is redacted. `--theme` is `auto`, `dark` or `light` |
+| `import` | Convert a transcript of Claude Code (`claude`), Codex (`codex`) or Antigravity (`agy`) to JSON. It adds no session, and without `--out` it only prints a summary |
+| `anonymize` | Replace paths, names, addresses and credentials in a JSONL transcript. Read the result before you share it |
+| `archive index <file>` | Add a JSONL transcript to a search index, apart from your sessions. `--from` names its format if that is not detected |
+| `archive search <words>`, `archive stats` | Search the index, or show its size |
+
+## Git
+
+```bash
+oms-next commit
+oms-next commit --all --message "fix(cli): keep the draft"
+oms-next worktree add feat/search
+oms-next worktree list
+oms-next worktree clear --all --dry-run
+```
+
+`commit` requires the `git` module. Without `--message` it shows the state of the repository. The message must be a [Conventional Commit](https://www.conventionalcommits.org). `-a`, `--all` stages the changes of all tracked files first, but no new files. `--dry-run` only checks the message.
+
+`worktree`, or `wt`, requires the `worktree` module. The worktrees are in the data directory.
+
+| Command | Description |
+| --- | --- |
+| `worktree list` | List the worktrees of this repository |
+| `worktree add <branch>` | Check out a branch in a new worktree. A branch that does not exist is created |
+| `worktree remove <id>` | Remove a worktree. With changes in it only with `--force`. `--delete-branch` also deletes a merged branch |
+| `worktree clear` | Remove the worktrees of this repository that are no longer usable, or with `--all` all of them. Those with changes, and those that cannot be checked, stay unless you add `--force`. `--dry-run` shows what would happen |
 
 ## Daemon
 
 ```bash
 oms-next daemon serve --socket <path>
 oms-next daemon ping --socket <path>
+oms-next ps
 ```
 
-`serve` runs the coordination daemon until it is interrupted, on a Unix socket or on Windows a named pipe derived from the path. Only your user can connect. `ping` checks that it is running.
+`serve` runs the coordination daemon until it is interrupted, on a Unix socket or on Windows a named pipe derived from the path. Only your user can connect. `ping` checks that it is running, and starts it with `--auto-spawn`.
+
+`ps` lists the background processes of the daemon. `ps logs <id>` shows their output, with `--lines` and `--grep`, and `ps stop <id>` ends one.
+
+## Other commands
+
+| Command | Description |
+| --- | --- |
+| `secrets set <name> --stdin` | Store a secret, encrypted in the data directory. Requires the `secrets` module, like all `secrets` commands |
+| `secrets list`, `secrets rename`, `secrets delete`, `secrets status` | Manage the stored secrets. Sessions do not use them, and mask nothing with them |
+| `secrets scan [path]` | Look for credentials in the workspace, with `--env` also in the environment. Rules in `.oms/secrets.yml` are added, but its allowlist is ignored, because it belongs to the repository |
+| `toks [file]` | Count the tokens of a file or of the standard input. Requires the `stats` module |
+| `ttsr list`, `ttsr test <text>` | Show the TTSR rules in `<data_dir>/ttsr.toml` and `.oms/ttsr.toml`, or which of them match a text. Requires the `middleware` module |
+| `a2a <command>` | Talk to an agent with the Agent2Agent protocol, for example `a2a discover --url <url>`. Requires the `a2a` module. `a2a --help` lists all commands |
+| `service generate` | Print a service file that runs the daemon, for `systemd`, `launchd` or on Windows WinSW. Requires the `session-ops` module. `--platform windows` works only on Windows, because the file names your account |
+| `update --check` | Look for a newer release. It installs nothing. Requires the `session-ops` module |
+| `completions <shell>` | Print completions for `bash`, `zsh`, `fish` or `powershell` |
 
 ## Custom builds
 
@@ -456,3 +569,6 @@ oms-next build --profile oms-profile.toml --output <dir> --compile --release
 | `--release` | Use a release build with `--compile` |
 | `--cargo-target-dir <dir>` | Cargo target directory for `--compile` |
 | `--signing-key-file <file>` | Ed25519 key (hex) used to sign the attestation |
+| `--operational` | Generate a complete runtime with the modules of the profile |
+
+`build compute-tcb-digest --crate-dir <dir>` prints the digest of a crate for the approval manifest.

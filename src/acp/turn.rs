@@ -7,7 +7,9 @@ use std::{
 };
 
 use oms_contracts::{EngineEvent, ProviderFinishReason, RunId, SessionId, TurnId};
-use oms_frontend_acp::{AcpError, PromptParams, PromptResult, finish_reason_to_stop_reason};
+use oms_frontend_acp::{
+    AcpError, AcpPromptUsage, PromptParams, PromptResult, finish_reason_to_stop_reason,
+};
 use oms_runtime::{RuntimeError, TurnSummary};
 use oms_sdk::CancelSignal;
 use oms_security_runtime::StreamingLiteralRedactor;
@@ -332,6 +334,19 @@ async fn finish_turn(
     let turn_id = summary.turn_id.as_u64();
     meta.last_run_id.store(run_id, Ordering::Release);
     meta.last_turn_id.store(turn_id, Ordering::Release);
+    {
+        let mut usage_map = meta
+            .prompt_usage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if usage_map.len() >= 32 {
+            if let Some(oldest) = usage_map.keys().next().copied() {
+                usage_map.remove(&oldest);
+            }
+        }
+        let telemetry = AcpPromptUsage::from_token_usage(summary.usage, None);
+        usage_map.insert((run_id, turn_id), telemetry);
+    }
 
     // Emit any lagged/missing `summary.final_text` BEFORE emitting `TurnCompleted`.
     let clean_final = scrub_with_redactor(&forwarded.redactor, &summary.final_text);

@@ -26,12 +26,23 @@ pub(crate) fn choose_provider(
 /// Choose the model that `target` names as `[provider/]model[:effort]`, and pin it in `opts`.
 /// Without a provider in `target`, the one in use stays if it can have the model. Returns the
 /// effort, if there is one in `target`.
+#[cfg(any(feature = "frontend-tui", feature = "frontend-acp", feature = "mesh"))]
 pub(crate) fn choose_model(
     cfg: &OmsNextConfig,
     opts: &mut RuntimeLaunchOptions,
     target: &str,
 ) -> OmsResult<Option<String>> {
-    let choice = Choice::read(None, Some(target), Origin::User)?;
+    choose_model_of(cfg, opts, None, target)
+}
+
+/// Like `choose_model`, for a client that can name the provider apart from the model.
+pub(crate) fn choose_model_of(
+    cfg: &OmsNextConfig,
+    opts: &mut RuntimeLaunchOptions,
+    provider: Option<&str>,
+    target: &str,
+) -> OmsResult<Option<String>> {
+    let choice = Choice::read(provider, Some(target), Origin::User)?;
     let (_, _, effort) = parse_model_target(target);
     if effort.is_some() {
         opts.thinking_effort_override.clone_from(&effort);

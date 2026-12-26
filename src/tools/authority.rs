@@ -8,7 +8,7 @@ use crate::config::ToolPackPreset;
 
 /// Least-privilege read-only filesystem [`AuthorityLayers`] for confined workspace access.
 ///
-/// `oms-tool-files` (`read_file`, `list_dir`, `grep`, `glob`) declares concrete per-call
+/// `oms-tool-files` (`read_file`, `list_dir`, `grep`, `glob`, `tree`) declares concrete per-call
 /// `CapabilitySpec::FsRead { root_handle, subpath: Some(rel) }`, which `oms-runtime` hashes via
 /// `canonical_resource_id(root_handle, subpath)` into distinct resource IDs. Because `oms-kernel`
 /// `ResourceScope` has no prefix tree (`Empty | Single(u64) | Any`), `ResourceScope::Any` is
@@ -112,7 +112,7 @@ pub(crate) fn build_authority_layers(
                     }
                     // Messages need no rights, and subagents get theirs from this agent.
                     Some("mesh") => {}
-                    Some("edit") => {
+                    Some("edit" | "ast") => {
                         only_files = false;
                         if expose_workspace_root {
                             flags.fs_read = true;
@@ -126,6 +126,9 @@ pub(crate) fn build_authority_layers(
                         flags.fs_write = true;
                         flags.session_read = true;
                         flags.session_append = true;
+                        // `beads sync` starts Git, which the user approves like a shell call.
+                        flags.process_spawn |= expose_workspace_root;
+                        flags.network_connect |= expose_workspace_root;
                         needs_any_resource = true;
                     }
                     Some("shell") => {
@@ -173,12 +176,25 @@ pub(crate) fn build_authority_layers(
                         needs_any_resource = true;
                         needs_secret_scope = true;
                     }
+                    Some("a2a") => {
+                        only_files = false;
+                        only_workspace_fs = false;
+                        flags.network_connect = true;
+                        needs_any_resource = true;
+                    }
                     Some("browser") => {
                         only_files = false;
                         only_workspace_fs = false;
+                        if expose_workspace_root {
+                            // For uploads. Saving a file needs a pack that can write, as `edit`.
+                            flags.fs_read = true;
+                        }
                         flags.process_spawn = true;
                         flags.network_connect = true;
+                        // For the logins that `storage_state` saves and loads.
+                        flags.secret_use = true;
                         needs_any_resource = true;
+                        needs_secret_scope = true;
                     }
                     Some("mcp") => {
                         only_files = false;
@@ -191,7 +207,7 @@ pub(crate) fn build_authority_layers(
                         flags.delegate = true;
                         needs_any_resource = true;
                     }
-                    Some("web") => {
+                    Some("web" | "forge") => {
                         only_files = false;
                         only_workspace_fs = false;
                         flags.network_connect = true;
@@ -199,11 +215,38 @@ pub(crate) fn build_authority_layers(
                         needs_any_resource = true;
                         needs_secret_scope = true;
                     }
-                    Some("desktop") => {
+                    Some("git") => {
                         only_files = false;
                         only_workspace_fs = false;
-                        flags.process_spawn = true;
-                        flags.artifact_read = true;
+                        if expose_workspace_root {
+                            flags.fs_read = true;
+                            flags.fs_write = true;
+                            flags.process_spawn = true;
+                            needs_any_resource = true;
+                        }
+                    }
+                    Some("docs") => {
+                        only_files = false;
+                        if expose_workspace_root {
+                            flags.fs_read = true;
+                            flags.artifact_read = true;
+                            needs_any_resource = true;
+                        }
+                    }
+                    Some("eval") => {
+                        only_files = false;
+                        only_workspace_fs = false;
+                        if expose_workspace_root {
+                            flags.fs_read = true;
+                            flags.process_spawn = true;
+                            needs_any_resource = true;
+                        }
+                    }
+                    Some("interact") => {
+                        only_files = false;
+                        only_workspace_fs = false;
+                        flags.session_read = true;
+                        flags.session_append = true;
                         needs_any_resource = true;
                     }
                     _ => {

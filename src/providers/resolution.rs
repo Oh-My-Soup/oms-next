@@ -62,7 +62,7 @@ fn no_compiled_providers_error() -> String {
     )
 }
 
-fn context_window(kind: ProviderKind, model_id: &str) -> u64 {
+pub(crate) fn context_window(kind: ProviderKind, model_id: &str) -> u64 {
     #[cfg(feature = "provider-bedrock")]
     if kind == ProviderKind::Bedrock {
         return oms_provider_bedrock::BedrockModelCapabilities::for_model(model_id)

@@ -2,12 +2,14 @@
 
 use std::time::Duration;
 
-use oms_contracts::{HostUiRequest, HostUiResponse};
+use oms_contracts::{CompactionMode, HostUiRequest, HostUiResponse};
+use oms_runtime::CompactionRequest;
 use tokio::sync::watch;
 
 use super::{
     APPROVAL_LIMIT, TuiWorkerState,
-    actions::{send_rewind_entries, send_tree_nodes},
+    actions::{ActionOutcome, send_rewind_entries, send_tree_nodes},
+    commands_extra::handle_extra_command,
     export::handle_export_command,
     live_stack::LiveStackHandle,
     model_commands::{
@@ -40,31 +42,27 @@ pub(super) fn split_command(command: &str) -> (String, &str) {
     (name.to_ascii_lowercase(), arg.trim())
 }
 
-/// Run one command. Returns whether the program is ending.
+/// Run one command. Returns what the worker does next.
 pub(super) async fn handle_runtime_command(
     state: &mut TuiWorkerState,
     raw_cmd: &str,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> bool {
+) -> ActionOutcome {
     if SideCommands::include(raw_cmd) {
         SideCommands::of(state).run(raw_cmd).await;
-        return false;
+        return ActionOutcome::Continue;
     }
     let (name, arg) = split_command(raw_cmd);
-    match name.as_str() {
-        "/model" => {
-            return matches!(
-                Box::pin(handle_model_command(state, arg, shutdown_rx)).await,
-                ModelCommandOutcome::Ending
-            );
-        }
+    let ending = match name.as_str() {
+        "/model" => matches!(
+            Box::pin(handle_model_command(state, arg, shutdown_rx)).await,
+            ModelCommandOutcome::Ending
+        ),
         "/provider" | "/providers" => {
-            return Box::pin(handle_provider_command(state, arg, shutdown_rx)).await;
+            Box::pin(handle_provider_command(state, arg, shutdown_rx)).await
         }
-        "/effort" | "/think" => {
-            return Box::pin(handle_effort_command(state, arg, shutdown_rx)).await;
-        }
-        "/mode" => return Box::pin(handle_mode_command(state, arg, shutdown_rx)).await,
+        "/effort" | "/think" => Box::pin(handle_effort_command(state, arg, shutdown_rx)).await,
+        "/mode" => Box::pin(handle_mode_command(state, arg, shutdown_rx)).await,
         "/plan" => {
             let next_mode = match state.mode() {
                 ExecutionModeChoice::Plan => ExecutionModeChoice::Normal,
@@ -72,42 +70,94 @@ pub(super) async fn handle_runtime_command(
                     ExecutionModeChoice::Plan
                 }
             };
-            return Box::pin(switch_mode(state, next_mode, shutdown_rx)).await;
+            Box::pin(switch_mode(state, next_mode, shutdown_rx)).await
         }
-        "/goal" => return Box::pin(handle_goal_command(state, arg, shutdown_rx)).await,
-        "/ask" => return handle_ask_command(state, arg, shutdown_rx).await,
-        "/btw" => return handle_btw_command(state, arg, shutdown_rx).await,
-        "/resume" => return Box::pin(handle_resume_command(state, arg, shutdown_rx)).await,
-        "/new" | "/fresh" => return Box::pin(handle_new_command(state, shutdown_rx)).await,
-        "/branch" => return Box::pin(handle_branch_command(state, arg, shutdown_rx)).await,
-        "/fork" => return Box::pin(handle_fork_command(state, arg, shutdown_rx)).await,
-        "/reload" => return Box::pin(handle_reload_command(state, shutdown_rx)).await,
-        "/rename" => handle_rename_command(state, arg).await,
+        "/goal" => Box::pin(handle_goal_command(state, arg, shutdown_rx)).await,
+        "/ask" => handle_ask_command(state, arg, shutdown_rx).await,
+        "/btw" => handle_btw_command(state, arg, shutdown_rx).await,
+        "/resume" => Box::pin(handle_resume_command(state, arg, shutdown_rx)).await,
+        "/new" | "/fresh" => Box::pin(handle_new_command(state, shutdown_rx)).await,
+        "/branch" => Box::pin(handle_branch_command(state, arg, shutdown_rx)).await,
+        "/fork" => Box::pin(handle_fork_command(state, arg, shutdown_rx)).await,
+        "/reload" => Box::pin(handle_reload_command(state, shutdown_rx)).await,
+        "/rename" => {
+            handle_rename_command(state, arg).await;
+            false
+        }
         "/tree" => {
             handle_tree_command(state).await;
             send_tree_nodes(state).await;
+            false
         }
-        "/rewind" => send_rewind_entries(state).await,
-        "/session" => handle_session_command(state).await,
-        "/export" => handle_export_command(state, arg).await,
-        "/context" => handle_context_command(state).await,
-        "/usage" | "/stats" => handle_usage_command(state).await,
-        "/security" | "/permissions" => handle_security_command(state).await,
-        "/tools" => handle_tools_command(state).await,
-        "/memory" => handle_memory_command(state, arg).await,
-        "/beads" => handle_beads_command(state).await,
-        "/board" => handle_board_command(state).await,
-        "/compact" => handle_compact_command(state).await,
-        "/doctor" => handle_doctor_command(state).await,
-        "/status" => handle_status_command(state).await,
+        "/rewind" => {
+            send_rewind_entries(state).await;
+            false
+        }
+        "/session" => {
+            handle_session_command(state).await;
+            false
+        }
+        "/export" => {
+            handle_export_command(state, arg).await;
+            false
+        }
+        "/context" => {
+            handle_context_command(state).await;
+            false
+        }
+        "/usage" | "/stats" => {
+            handle_usage_command(state).await;
+            false
+        }
+        "/security" | "/permissions" => {
+            handle_security_command(state).await;
+            false
+        }
+        "/tools" => {
+            handle_tools_command(state).await;
+            false
+        }
+        "/memory" => {
+            handle_memory_command(state, arg).await;
+            false
+        }
+        "/beads" => {
+            handle_beads_command(state).await;
+            false
+        }
+        "/board" => {
+            handle_board_command(state).await;
+            false
+        }
+        "/compact" => {
+            compact_context(state, "COMPACT", None).await;
+            false
+        }
+        "/doctor" => {
+            handle_doctor_command(state).await;
+            false
+        }
+        "/status" => {
+            handle_status_command(state).await;
+            false
+        }
         _ => {
+            let handled = Box::pin(handle_extra_command(state, &name, arg, shutdown_rx)).await;
+            if let Some(outcome) = handled {
+                return outcome;
+            }
             state
                 .ui
                 .warning("CMD", format!("There is no command `{name}`. See `/help`."))
                 .await;
+            false
         }
+    };
+    if ending {
+        ActionOutcome::Ending
+    } else {
+        ActionOutcome::Continue
     }
-    false
 }
 
 async fn handle_mode_command(
@@ -217,20 +267,37 @@ async fn handle_goal_command(
     false
 }
 
-/// Shorten the history that the next requests send, if it needs that.
-async fn handle_compact_command(state: &mut TuiWorkerState) {
-    const CODE: &str = "COMPACT";
+/// Shorten the history that the next requests send, if it needs that. The notices have this `code`.
+/// Without a `mode`, the policy of the runtime chooses one.
+pub(super) async fn compact_context(
+    state: &mut TuiWorkerState,
+    code: &str,
+    mode: Option<CompactionMode>,
+) {
     let Some(live) = state.active.as_mut() else {
-        state.ui.warning(CODE, NO_RUNTIME).await;
+        state.ui.warning(code, NO_RUNTIME).await;
         return;
     };
 
-    let context_limit = live.stack.provider_spec.context_window_tokens.max(1);
-    let result = match live.stack.coordinator.compact_session(context_limit).await {
+    let context_limit_tokens = live.stack.provider_spec.context_window_tokens.max(1);
+    let coordinator = &mut live.stack.coordinator;
+    let compacted = match mode {
+        Some(mode) => {
+            let request = CompactionRequest {
+                context_limit_tokens,
+                mode,
+                focus: None,
+                force_below_hysteresis: false,
+            };
+            coordinator.compact_session_with_options(request).await
+        }
+        None => coordinator.compact_session(context_limit_tokens).await,
+    };
+    let result = match compacted {
         Ok(result) => result,
         Err(error) => {
             let text = format!("The context was not compacted: {}", scrub(live, &error));
-            state.ui.error(CODE, text).await;
+            state.ui.error(code, text).await;
             return;
         }
     };
@@ -245,13 +312,13 @@ async fn handle_compact_command(state: &mut TuiWorkerState) {
     if result.messages_before == 0 {
         state
             .ui
-            .info(CODE, "There is nothing to compact yet.")
+            .info(code, "There is nothing to compact yet.")
             .await;
     } else if result.stage_applied == 0 {
         state
             .ui
             .info(
-                CODE,
+                code,
                 format!(
                     "The conversation has about {} tokens, which is below 80% of the context window. Nothing had to change.",
                     grouped(result.before_tokens)
@@ -263,7 +330,7 @@ async fn handle_compact_command(state: &mut TuiWorkerState) {
         state
             .ui
             .success(
-                CODE,
+                code,
                 format!(
                     "Compacted the context from about {} to {} tokens, and from {} to {}. The saved session still has every message.",
                     grouped(result.before_tokens),
@@ -278,7 +345,7 @@ async fn handle_compact_command(state: &mut TuiWorkerState) {
         state
             .ui
             .warning(
-                CODE,
+                code,
                 format!("The memory did not take its last records: {problem}"),
             )
             .await;

@@ -5,43 +5,49 @@
 #![expect(clippy::print_stderr, reason = "command line output")]
 
 mod cli;
+mod dispatch_admin;
+mod dispatch_ext;
+mod dispatch_frontends;
 
 use std::{
     io::{self, Write},
     num::NonZeroU64,
     path::{Path, PathBuf},
     process::ExitCode,
+    thread,
     time::Duration,
 };
 
-use oms_admin::terminal_text::{clean_terminal_text, escape_json_controls};
+use clap::CommandFactory as _;
+use oms_admin::{
+    json_output::print_json,
+    terminal_text::{clean_terminal_text, escape_json_controls},
+};
 use oms_contracts::{ExecutionContextScope, SessionId};
-#[cfg(feature = "frontend-tui")]
-use oms_next::tui::{FirstSession, TuiLaunch};
 use oms_next::{
     auth::{
         run_auth_add_cmd, run_auth_list_cmd, run_auth_login_cmd, run_auth_remove_cmd,
         run_auth_status_cmd,
     },
     beads_command::{BeadsAction, run_beads_cmd},
+    completions::{run_completions_cmd, run_dynamic_complete_cmd},
     config::{
         ApprovalModeChoice, ExecutionModeChoice, MemoryBackendChoice, ObserverChoice,
-        OmsNextConfig, OmsResult, ToolPackPreset, default_data_dir, resolve_workspace_policy,
+        OmsNextConfig, OmsResult, ToolPackPreset, resolve_workspace_policy,
     },
     doctor::run_doctor,
     init_wizard::run_init_wizard_with_path,
     memory_command::{run_memory_cmd, run_memory_forget},
     mesh_options::MeshOptions,
+    model_presets::apply_preset_to_launch,
     module_selection::{
         apply_module_selection, remove_replaced_programs, run_module_disable_with_path,
         run_module_enable_with_path, run_module_list,
     },
-    ops::{
-        run_build_profile, run_daemon_ping, run_daemon_serve, run_profile_show,
-        run_session_export_v4, run_session_import_v3, run_session_import_v4, run_session_list,
-        run_session_move, run_session_recover_move, run_single_turn, run_store_grant,
-        run_store_init_dev, run_store_install, run_store_publish_dev, run_store_revoke,
-        run_store_verify,
+    ops::run_single_turn,
+    profiles::{
+        ShellKind, list_profiles, profile_config_path, render_profile_alias_script,
+        resolve_active_profile_name,
     },
     provider_listing::{run_bedrock_models_cmd, run_providers_cmd},
     providers::Routing,
@@ -51,36 +57,38 @@ use oms_next::{
 };
 use oms_platform_user::{canonicalize, user_name};
 
-use self::cli::{
-    AcpArgs, AuthCommands, BeadsSubcommands, BedrockCommands, Cli, Commands, DaemonCommands,
-    MemoryCommands, ModuleCommands, RunArgs, SessionCommands, StoreCommands, TuiArgs,
+use self::{
+    cli::{
+        AuthCommands, BeadsSubcommands, BedrockCommands, Cli, Commands, MemoryCommands,
+        ModuleCommands, ProfileCommands, RunArgs,
+    },
+    dispatch_admin::{
+        dispatch_build, dispatch_daemon, dispatch_gc, dispatch_mv, dispatch_ps, dispatch_session,
+        dispatch_store,
+    },
+    dispatch_ext::{
+        dispatch_a2a, dispatch_anonymize, dispatch_archive, dispatch_commit, dispatch_export_html,
+        dispatch_import, dispatch_secrets, dispatch_service, dispatch_toks, dispatch_ttsr,
+        dispatch_update, dispatch_worktree,
+    },
+    dispatch_frontends::{
+        data_dir_for_session, dispatch_acp, dispatch_bare_default, dispatch_rpc, dispatch_tui,
+    },
 };
 
 /// Longest wait for tasks and blocked calls after a command ended. Dropped tool tasks kill their
 /// child processes in this time.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
-fn default_workspace() -> PathBuf {
+/// Stack of each thread that runs the program. The main thread of a Windows program has 1 MiB, which
+/// is too little to parse the command line in a debug build with all modules.
+const PROGRAM_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+pub(crate) fn default_workspace() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// Resolve the host data directory while ignoring `cfg.data_dir` if the config file resides inside
-/// `workspace` (`R13`/`R19`), without mutating `cfg` so downstream `sanitize_workspace_config`
-/// calls still emit every security warning.
-fn safe_data_dir_for_workspace(
-    explicit: Option<PathBuf>,
-    cfg: &OmsNextConfig,
-    config_path: Option<&Path>,
-    workspace: &Path,
-) -> OmsResult<PathBuf> {
-    if let Some(dir) = explicit {
-        return Ok(dir);
-    }
-    if let Some(configured) = cfg.safe_configured_data_dir(config_path, workspace) {
-        return Ok(PathBuf::from(configured));
-    }
-    default_data_dir()
-}
+use crate::dispatch_frontends::safe_data_dir_for_workspace;
 
 /// The data directory for a command that writes a credential. Fails if tools that work in the
 /// current directory could read it (`R13`/`R19`), as a session there would.
@@ -88,10 +96,11 @@ fn credential_data_dir(
     explicit: Option<PathBuf>,
     cfg: &OmsNextConfig,
     config_path: Option<&Path>,
+    profile: Option<&str>,
 ) -> OmsResult<PathBuf> {
     let workspace = default_workspace();
     let is_explicit = explicit.is_some();
-    let dir = safe_data_dir_for_workspace(explicit, cfg, config_path, &workspace)?;
+    let dir = safe_data_dir_for_workspace(explicit, cfg, config_path, &workspace, profile)?;
     resolve_workspace_policy(&workspace, &dir, is_explicit)?;
     Ok(dir)
 }
@@ -121,7 +130,7 @@ fn default_actor(explicit: Option<String>) -> String {
     user_name().unwrap_or_else(|| "cli".to_owned())
 }
 
-fn parse_optional_memory(raw: Option<&str>) -> OmsResult<Option<MemoryBackendChoice>> {
+pub(crate) fn parse_optional_memory(raw: Option<&str>) -> OmsResult<Option<MemoryBackendChoice>> {
     match raw {
         Some(value) => MemoryBackendChoice::parse(value).map(Some).ok_or_else(|| {
             format!("invalid --memory `{value}` (expected `mnemopi`, `local`, or `off`)")
@@ -130,7 +139,7 @@ fn parse_optional_memory(raw: Option<&str>) -> OmsResult<Option<MemoryBackendCho
     }
 }
 
-fn parse_optional_observer(raw: Option<&str>) -> OmsResult<Option<ObserverChoice>> {
+pub(crate) fn parse_optional_observer(raw: Option<&str>) -> OmsResult<Option<ObserverChoice>> {
     match raw {
         Some(value) => ObserverChoice::parse(value).map(Some).ok_or_else(|| {
             format!("invalid --observer `{value}` (expected `observational` or `off`)")
@@ -139,7 +148,7 @@ fn parse_optional_observer(raw: Option<&str>) -> OmsResult<Option<ObserverChoice
     }
 }
 
-fn parse_optional_mode(raw: Option<&str>) -> OmsResult<Option<ExecutionModeChoice>> {
+pub(crate) fn parse_optional_mode(raw: Option<&str>) -> OmsResult<Option<ExecutionModeChoice>> {
     match raw {
         Some(value) => ExecutionModeChoice::parse(value).map(Some).ok_or_else(|| {
             format!("invalid --mode `{value}` (expected `normal`, `plan`, or `explore`)")
@@ -148,7 +157,7 @@ fn parse_optional_mode(raw: Option<&str>) -> OmsResult<Option<ExecutionModeChoic
     }
 }
 
-fn parse_optional_effort(raw: Option<&str>) -> OmsResult<Option<String>> {
+pub(crate) fn parse_optional_effort(raw: Option<&str>) -> OmsResult<Option<String>> {
     match raw.map(str::trim).filter(|value| !value.is_empty()) {
         Some(value) => {
             let norm = value.to_ascii_lowercase();
@@ -198,64 +207,11 @@ fn resolve_memory_scope(
 }
 
 /// The approval mode that an option asks for. Without one the config decides.
-fn approval_mode_override(yolo: bool) -> Option<ApprovalModeChoice> {
+pub(crate) fn approval_mode_override(yolo: bool) -> Option<ApprovalModeChoice> {
     yolo.then_some(ApprovalModeChoice::Yolo)
 }
 
-#[cfg(feature = "frontend-tui")]
-fn build_launch_options_from_tui(
-    args: &TuiArgs,
-    cfg: &OmsNextConfig,
-    config_path: Option<&Path>,
-) -> OmsResult<RuntimeLaunchOptions> {
-    let explicit_data_dir = args.data_dir.is_some();
-    let workspace = args.workspace.clone().unwrap_or_else(default_workspace);
-    let data_dir =
-        safe_data_dir_for_workspace(args.data_dir.clone(), cfg, config_path, &workspace)?;
-    Ok(RuntimeLaunchOptions {
-        workspace,
-        data_dir,
-        explicit_data_dir,
-        session_id: None,
-        branch_id: None,
-        require_existing_session: false,
-        provider_override: args.provider.clone(),
-        model_override: args.model.clone(),
-        endpoint_override: args.endpoint.clone(),
-        thinking_effort_override: parse_optional_effort(args.effort.as_deref())?,
-        tools_override: args.tools.as_deref().map(ToolPackPreset::parse),
-        memory_override: parse_optional_memory(args.memory.as_deref())?,
-        observer_override: parse_optional_observer(args.observer.as_deref())?,
-        mode_override: parse_optional_mode(args.mode.as_deref())?,
-        routing: Routing::default(),
-        goal_override: None,
-        explicit_store_modules: args.modules.clone(),
-        auto_approve: args.auto_approve,
-        approval_mode_override: approval_mode_override(args.yolo),
-        oms_agent_dir: args.oms_agent_dir.clone(),
-        context_home_dir: None,
-        mesh: MeshOptions {
-            uses_network: true,
-            listen: args.mesh_listen.clone(),
-            control_plane: args.mesh_control_plane.clone(),
-            node_name: args.mesh_node_name.clone(),
-        },
-    })
-}
-
-/// The session that the options of the terminal UI ask for.
-#[cfg(feature = "frontend-tui")]
-fn first_session(args: &TuiArgs) -> FirstSession {
-    let request = match (args.continue_last, args.resume, args.session_id) {
-        (_, Some(None), _) => return FirstSession::Choose,
-        (_, Some(Some(id)), _) => SessionRequest::Existing(SessionId::new(id.get())),
-        (true, None, _) => SessionRequest::Latest,
-        (false, None, id) => session_by_id(id),
-    };
-    FirstSession::Open(request)
-}
-
-fn session_by_id(id: Option<NonZeroU64>) -> SessionRequest {
+pub(crate) fn session_by_id(id: Option<NonZeroU64>) -> SessionRequest {
     id.map_or(SessionRequest::New, |id| {
         SessionRequest::OpenOrCreate(SessionId::new(id.get()))
     })
@@ -265,12 +221,19 @@ fn build_launch_options_from_run(
     args: &RunArgs,
     cfg: &OmsNextConfig,
     config_path: Option<&Path>,
+    profile: Option<&str>,
 ) -> OmsResult<RuntimeLaunchOptions> {
     let explicit_data_dir = args.data_dir.is_some();
     let workspace = args.workspace.clone().unwrap_or_else(default_workspace);
-    let data_dir =
-        safe_data_dir_for_workspace(args.data_dir.clone(), cfg, config_path, &workspace)?;
-    Ok(RuntimeLaunchOptions {
+    let data_dir = data_dir_for_session(
+        args.data_dir.clone(),
+        cfg,
+        config_path,
+        &workspace,
+        profile,
+        args.session_id,
+    )?;
+    let mut opts = RuntimeLaunchOptions {
         workspace,
         data_dir,
         explicit_data_dir,
@@ -293,56 +256,42 @@ fn build_launch_options_from_run(
         oms_agent_dir: args.oms_agent_dir.clone(),
         context_home_dir: None,
         mesh: MeshOptions::default(),
-    })
-}
-
-#[cfg(feature = "frontend-acp")]
-fn build_launch_options_from_acp(
-    args: &AcpArgs,
-    cfg: &OmsNextConfig,
-    config_path: Option<&Path>,
-) -> OmsResult<RuntimeLaunchOptions> {
-    let explicit_data_dir = args.data_dir.is_some();
-    let workspace = args.workspace.clone().unwrap_or_else(default_workspace);
-    let data_dir =
-        safe_data_dir_for_workspace(args.data_dir.clone(), cfg, config_path, &workspace)?;
-    Ok(RuntimeLaunchOptions {
-        workspace,
-        data_dir,
-        explicit_data_dir,
-        session_id: None,
-        branch_id: None,
-        require_existing_session: false,
-        provider_override: args.provider.clone(),
-        model_override: args.model.clone(),
-        endpoint_override: None,
-        thinking_effort_override: None,
-        routing: Routing::default(),
-        tools_override: args.tools.as_deref().map(ToolPackPreset::parse),
-        memory_override: parse_optional_memory(args.memory.as_deref())?,
-        observer_override: None,
-        mode_override: None,
-        goal_override: None,
-        explicit_store_modules: Vec::new(),
-        auto_approve: args.auto_approve,
-        approval_mode_override: None,
-        oms_agent_dir: args.oms_agent_dir.clone(),
-        context_home_dir: None,
-        mesh: MeshOptions::default(),
-    })
+    };
+    if let Some(preset_name) = args.preset.as_deref() {
+        apply_preset_to_launch(preset_name, cfg, &mut opts)?;
+    }
+    Ok(opts)
 }
 
 /// Tell the user something on stderr, so that stdout stays clean.
-fn print_note(note: Option<&str>) {
+pub(crate) fn print_note(note: Option<&str>) {
     if let Some(note) = note {
         print_to_stderr(&format!("note: {note}"));
     }
 }
 
 fn main() -> ExitCode {
+    let program = thread::Builder::new()
+        .name("main".to_owned())
+        .stack_size(PROGRAM_STACK_BYTES)
+        .spawn(run_program);
+    let program = match program {
+        Ok(program) => program,
+        Err(err) => {
+            print_to_stderr(&format!("error: failed to start the program: {err}"));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // The message of a panic is already on stderr, and 101 is the exit code that Rust gives it.
+    program.join().unwrap_or(ExitCode::from(101))
+}
+
+fn run_program() -> ExitCode {
     let cli = Cli::from_command_line();
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_stack_size(PROGRAM_STACK_BYTES)
         .build()
     {
         Ok(rt) => rt,
@@ -380,9 +329,82 @@ fn print_to_stderr(line: &str) {
     let _ = writeln!(io::stderr(), "{line}");
 }
 
+#[expect(clippy::print_stdout, reason = "command line output")]
+fn emit_profile_alias(
+    alias_name: &str,
+    profile_name: Option<&str>,
+    shell_override: Option<&str>,
+    json_out: bool,
+) -> OmsResult<()> {
+    let target_profile = profile_name.ok_or_else(|| {
+        "specify a target profile with `--profile <NAME>` (or `OMS_PROFILE`) when generating an alias"
+            .to_owned()
+    })?;
+    let shell = match shell_override {
+        Some(raw) => ShellKind::parse(raw)?,
+        None => ShellKind::detect_default(),
+    };
+    let script = render_profile_alias_script(alias_name, target_profile, shell)?;
+    if json_out {
+        print_json(&serde_json::json!({
+            "alias": alias_name,
+            "profile": target_profile,
+            "shell": shell.as_str(),
+            "script": script,
+        }))
+    } else {
+        print!("{script}");
+        Ok(())
+    }
+}
+
+#[expect(clippy::print_stdout, reason = "command line output")]
+fn emit_profile_list(active_profile: Option<&str>, json_out: bool) -> OmsResult<()> {
+    let profiles = list_profiles();
+    if json_out {
+        return print_json(&serde_json::json!({
+            "active_profile": active_profile,
+            "profiles": profiles,
+        }));
+    }
+    if profiles.is_empty() {
+        println!("No isolated runtime profiles created yet.");
+        println!("Create one automatically with `oms-next --profile <name> init`.");
+    } else {
+        println!("OMS Runtime Profiles:");
+        for name in &profiles {
+            let mark = if active_profile == Some(name.as_str()) {
+                "▸"
+            } else {
+                " "
+            };
+            println!("  {mark} {name}");
+        }
+    }
+    Ok(())
+}
+
 async fn dispatch(cli: Cli) -> OmsResult<()> {
     let json_out = cli.json;
-    let config_override = cli.config.clone();
+    let subcmd_profile = match &cli.command {
+        Some(Commands::Run(args)) => args.profile.as_deref(),
+        _ => None,
+    };
+    let active_profile = resolve_active_profile_name(subcmd_profile.or(cli.profile.as_deref()))?;
+    if let Some(alias_name) = cli.alias.as_deref() {
+        return emit_profile_alias(
+            alias_name,
+            active_profile.as_deref(),
+            cli.alias_shell.as_deref(),
+            json_out,
+        );
+    }
+
+    let config_override = match (&cli.config, &active_profile) {
+        (Some(path), _) => Some(path.clone()),
+        (None, Some(profile)) => Some(profile_config_path(profile)?),
+        (None, None) => None,
+    };
     let mut cfg = match &config_override {
         Some(path) => OmsNextConfig::load_from_path(path)?,
         None => OmsNextConfig::load_default()?,
@@ -393,14 +415,15 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             &cfg,
             config_override.as_deref(),
             &default_workspace(),
+            active_profile.as_deref(),
         )
     };
 
     let runs_a_session = matches!(
         cli.command,
-        None | Some(Commands::Tui(_) | Commands::Run(_) | Commands::Acp(_))
+        None | Some(Commands::Tui(_) | Commands::Run(_) | Commands::Acp(_) | Commands::Rpc(_))
     );
-    if let Some(path) = config_override.as_ref().filter(|path| !path.exists()) {
+    if let Some(path) = cli.config.as_ref().filter(|path| !path.exists()) {
         // Otherwise a mistyped path would silently turn off the tool rules in the config.
         if runs_a_session {
             print_to_stderr(&format!(
@@ -412,10 +435,15 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
 
     match cli.command {
         None => match cli.tui {
-            Some(args) => dispatch_tui(cfg, config_override, args).await,
-            None => dispatch_bare_default(cfg, config_override, json_out).await,
+            Some(args) => dispatch_tui(cfg, config_override, args, active_profile.as_deref()).await,
+            None => {
+                dispatch_bare_default(cfg, config_override, active_profile.as_deref(), json_out)
+                    .await
+            }
         },
-        Some(Commands::Tui(args)) => dispatch_tui(cfg, config_override, args).await,
+        Some(Commands::Tui(args)) => {
+            dispatch_tui(cfg, config_override, args, active_profile.as_deref()).await
+        }
         Some(Commands::Init(args)) => run_init_wizard_with_path(
             &mut cfg,
             config_override.as_deref(),
@@ -464,6 +492,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 &cfg,
                 config_override.as_deref(),
                 &workspace,
+                active_profile.as_deref(),
             )?;
             run_doctor(
                 &cfg,
@@ -476,7 +505,12 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
         Some(Commands::Run(args)) => {
             let workspace = args.workspace.clone().unwrap_or_else(default_workspace);
             apply_workspace_config_guards(&mut cfg, config_override.as_deref(), &workspace)?;
-            let mut opts = build_launch_options_from_run(&args, &cfg, config_override.as_deref())?;
+            let mut opts = build_launch_options_from_run(
+                &args,
+                &cfg,
+                config_override.as_deref(),
+                active_profile.as_deref(),
+            )?;
             let request = if args.continue_last {
                 SessionRequest::Latest
             } else {
@@ -501,7 +535,12 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 data_dir,
                 callback_port,
             } => {
-                let dir = credential_data_dir(data_dir, &cfg, config_override.as_deref())?;
+                let dir = credential_data_dir(
+                    data_dir,
+                    &cfg,
+                    config_override.as_deref(),
+                    active_profile.as_deref(),
+                )?;
                 run_auth_login_cmd(&dir, &provider, callback_port, json_out).await
             }
             AuthCommands::Add {
@@ -510,7 +549,12 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
                 api_key_env,
                 label,
             } => {
-                let dir = credential_data_dir(data_dir, &cfg, config_override.as_deref())?;
+                let dir = credential_data_dir(
+                    data_dir,
+                    &cfg,
+                    config_override.as_deref(),
+                    active_profile.as_deref(),
+                )?;
                 run_auth_add_cmd(
                     &dir,
                     &provider,
@@ -539,8 +583,13 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             } => {
                 let explicit_data_dir = data_dir.is_some();
                 let ws = workspace.unwrap_or_else(default_workspace);
-                let dir =
-                    safe_data_dir_for_workspace(data_dir, &cfg, config_override.as_deref(), &ws)?;
+                let dir = safe_data_dir_for_workspace(
+                    data_dir,
+                    &cfg,
+                    config_override.as_deref(),
+                    &ws,
+                    active_profile.as_deref(),
+                )?;
                 let choice = parse_optional_memory(backend.as_deref())?.unwrap_or(cfg.memory);
                 let resolved_scope =
                     resolve_memory_scope(Some(ws), &dir, explicit_data_dir, scope.as_deref())?;
@@ -556,8 +605,13 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             } => {
                 let explicit_data_dir = data_dir.is_some();
                 let ws = workspace.unwrap_or_else(default_workspace);
-                let dir =
-                    safe_data_dir_for_workspace(data_dir, &cfg, config_override.as_deref(), &ws)?;
+                let dir = safe_data_dir_for_workspace(
+                    data_dir,
+                    &cfg,
+                    config_override.as_deref(),
+                    &ws,
+                    active_profile.as_deref(),
+                )?;
                 let choice = parse_optional_memory(backend.as_deref())?.unwrap_or(cfg.memory);
                 let resolved_scope =
                     resolve_memory_scope(Some(ws), &dir, explicit_data_dir, scope.as_deref())?;
@@ -571,8 +625,13 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             } => {
                 let explicit_data_dir = data_dir.is_some();
                 let ws = workspace.unwrap_or_else(default_workspace);
-                let dir =
-                    safe_data_dir_for_workspace(data_dir, &cfg, config_override.as_deref(), &ws)?;
+                let dir = safe_data_dir_for_workspace(
+                    data_dir,
+                    &cfg,
+                    config_override.as_deref(),
+                    &ws,
+                    active_profile.as_deref(),
+                )?;
                 let resolved_scope =
                     resolve_memory_scope(Some(ws), &dir, explicit_data_dir, scope.as_deref())?;
                 run_memory_forget(&dir, &resolved_scope, yes, json_out).await
@@ -601,306 +660,118 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             };
             run_beads_cmd(&workspace, action, json_out)
         }
-        Some(Commands::Acp(args)) => dispatch_acp(cfg, config_override, args).await,
-        Some(Commands::Store { command }) => match command {
-            StoreCommands::InitDev {
-                store_dir,
-                key_out,
-                pubkey_out,
-                trust_root,
-            } => run_store_init_dev(&store_dir, &key_out, &pubkey_out, &trust_root, json_out),
-            StoreCommands::PublishDev {
-                store_dir,
-                key_file,
-                trust_root,
-                manifest,
-                binary,
-                target,
-            } => run_store_publish_dev(
-                &store_dir,
-                &key_file,
-                &trust_root,
-                &manifest,
-                &binary,
-                target.as_deref(),
+        Some(Commands::Acp(args)) => {
+            dispatch_acp(cfg, config_override, args, active_profile.as_deref()).await
+        }
+        Some(Commands::Rpc(args)) => {
+            dispatch_rpc(cfg, config_override, args, active_profile.as_deref()).await
+        }
+        Some(Commands::Store { command }) => {
+            dispatch_store(
+                command,
+                &cfg,
+                config_override.as_deref(),
+                active_profile.as_deref(),
                 json_out,
-            ),
-            StoreCommands::Grant {
-                data_dir,
-                store_root,
-                pubkey,
-                repo_url,
-                bootstrap_root,
-                offline,
-                trust_root,
-                module,
-                version,
-                context,
-            } => {
-                let dir = host_data_dir(data_dir)?;
-                run_store_grant(
-                    &dir,
-                    store_root.as_deref(),
-                    pubkey.as_deref(),
-                    repo_url.as_deref(),
-                    bootstrap_root.as_deref(),
-                    offline,
-                    &trust_root,
-                    &module,
-                    version.as_deref(),
-                    &context,
-                    json_out,
-                )
-                .await
-            }
-            StoreCommands::Revoke {
-                data_dir,
-                module,
-                context,
-            } => {
-                let dir = host_data_dir(data_dir)?;
-                run_store_revoke(&dir, &module, &context, json_out)
-            }
-            StoreCommands::Install {
-                module_id,
-                data_dir,
-                store_root,
-                pubkey,
-                trust_root,
-                version,
-                context,
-                allow_ungranted,
-            } => {
-                let dir = host_data_dir(data_dir)?;
-                run_store_install(
-                    &module_id,
-                    &dir,
-                    &store_root,
-                    &pubkey,
-                    &trust_root,
-                    version.as_deref(),
-                    &context,
-                    allow_ungranted,
-                    json_out,
-                )
-                .await
-            }
-            StoreCommands::Verify {
-                module_id,
-                data_dir,
-                context,
-            } => {
-                let dir = host_data_dir(data_dir)?;
-                run_store_verify(&module_id, &dir, &context, json_out)
-            }
-            StoreCommands::Profile { data_dir, context } => {
-                let dir = host_data_dir(data_dir)?;
-                run_profile_show(&dir, &context, json_out)
-            }
-        },
-        Some(Commands::Session { command }) => match command {
-            SessionCommands::List {
-                data_dir,
-                limit,
-                offset,
-            } => {
-                let dir = host_data_dir(data_dir)?;
-                run_session_list(&dir, limit, offset, json_out).await
-            }
-            SessionCommands::ImportV3 {
-                data_dir,
-                jsonl,
-                session_id,
-            } => {
-                let dir = host_data_dir(data_dir)?;
-                run_session_import_v3(&dir, &jsonl, session_id, json_out)
-            }
-            SessionCommands::ExportV4 {
-                data_dir,
-                session_id,
-                out,
-            } => {
-                let dir = host_data_dir(data_dir)?;
-                run_session_export_v4(&dir, session_id, out.as_deref(), json_out)
-            }
-            SessionCommands::ImportV4 { data_dir, jsonl } => {
-                let dir = host_data_dir(data_dir)?;
-                run_session_import_v4(&dir, &jsonl, json_out)
-            }
-            SessionCommands::Move {
-                source_db,
-                dest_db,
-                coordinator_db,
-                session_id,
-                tx_id,
-                source_node_id,
-                dest_node_id,
-                new_writer_id,
-            } => run_session_move(
-                &source_db,
-                &dest_db,
-                &coordinator_db,
-                session_id,
-                tx_id,
-                source_node_id,
-                dest_node_id,
-                new_writer_id,
+            )
+            .await
+        }
+        Some(Commands::Session { command }) => {
+            dispatch_session(
+                command,
+                &cfg,
+                config_override.as_deref(),
+                active_profile.as_deref(),
                 json_out,
-            ),
-            SessionCommands::RecoverMove {
-                source_db,
-                dest_db,
-                coordinator_db,
-                tx_id,
-                fallback_writer_id,
-            } => run_session_recover_move(
-                &source_db,
-                &dest_db,
-                &coordinator_db,
-                tx_id,
-                fallback_writer_id,
+            )
+            .await
+        }
+        Some(Commands::Daemon { command }) => dispatch_daemon(command, json_out).await,
+        Some(Commands::Ps(args)) => dispatch_ps(args, json_out).await,
+        Some(Commands::Gc(args)) => {
+            dispatch_gc(
+                args,
+                &cfg,
+                config_override.as_deref(),
+                active_profile.as_deref(),
                 json_out,
-            ),
-        },
-        Some(Commands::Daemon { command }) => match command {
-            DaemonCommands::Serve { socket } => run_daemon_serve(&socket, json_out).await,
-            DaemonCommands::Ping { socket } => run_daemon_ping(&socket, json_out).await,
-        },
-        Some(Commands::Build(args)) => run_build_profile(
-            &args.profile,
-            &args.output,
-            args.tcb_opt_in.as_deref(),
-            args.compile,
-            args.release,
-            args.cargo_target_dir,
-            args.signing_key_file.as_deref(),
+            )
+            .await
+        }
+        Some(Commands::Mv(args)) => dispatch_mv(
+            args,
+            &cfg,
+            config_override.as_deref(),
+            active_profile.as_deref(),
             json_out,
         ),
-    }
-}
-
-#[cfg_attr(
-    not(feature = "frontend-tui"),
-    expect(
-        clippy::print_stdout,
-        clippy::unused_async,
-        reason = "without the terminal UI this prints a summary and awaits nothing"
-    )
-)]
-async fn dispatch_bare_default(
-    cfg: OmsNextConfig,
-    config_path: Option<PathBuf>,
-    json_out: bool,
-) -> OmsResult<()> {
-    #[cfg(feature = "frontend-tui")]
-    {
-        let _ = json_out;
-        dispatch_tui(cfg, config_path, TuiArgs::default()).await
-    }
-
-    #[cfg(not(feature = "frontend-tui"))]
-    {
-        let _ = (cfg, config_path);
-        let compiled = oms_next::modules::compiled_module_features();
-        if json_out {
-            let payload = serde_json::json!({
-                "version": format!("oms-next {}", env!("CARGO_PKG_VERSION")),
-                "headless": true,
-                "compiled_modules": compiled,
-                "hint": "Run `oms-next init` or `oms-next module enable frontend-tui --apply` to enable the interactive TUI."
-            });
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&payload)
-                    .map_err(|error| format!("failed serializing JSON output: {error}"))?
-            );
-        } else {
-            println!(
-                "oms-next {} (headless lean build — {} opt-in module(s) compiled)",
-                env!("CARGO_PKG_VERSION"),
-                compiled.len()
-            );
-            if !compiled.is_empty() {
-                println!("  compiled: {}", compiled.join(", "));
+        Some(Commands::Build(args)) => dispatch_build(args, json_out),
+        Some(Commands::Profile { command }) => match command {
+            ProfileCommands::List => emit_profile_list(active_profile.as_deref(), json_out),
+            ProfileCommands::Alias {
+                alias,
+                profile,
+                shell,
+            } => {
+                let resolved =
+                    resolve_active_profile_name(profile.as_deref().or(active_profile.as_deref()))?;
+                emit_profile_alias(&alias, resolved.as_deref(), shell.as_deref(), json_out)
             }
-            println!();
-            println!("Quick commands:");
-            println!(
-                "  oms-next init                                # Pick your modules & save config"
-            );
-            println!(
-                "  oms-next doctor                              # Check Verus kernels, confinement & providers"
-            );
-            println!(
-                "  oms-next module enable frontend-tui --apply  # Add the 1:1 oh-my-soup interactive TUI"
-            );
-            println!(
-                "  oms-next run \"<prompt>\"                      # Execute a durable turn headlessly"
-            );
+        },
+        Some(Commands::Completions { shell }) => {
+            let kind = ShellKind::parse(&shell)?;
+            let cmd = Cli::command();
+            run_completions_cmd(&cmd, kind)
         }
-        Ok(())
-    }
-}
-
-#[cfg_attr(
-    not(feature = "frontend-tui"),
-    expect(
-        clippy::unused_async,
-        reason = "the function awaits only when this module is compiled in"
-    )
-)]
-async fn dispatch_tui(
-    cfg: OmsNextConfig,
-    config_path: Option<PathBuf>,
-    args: TuiArgs,
-) -> OmsResult<()> {
-    #[cfg(feature = "frontend-tui")]
-    {
-        // Leave `cfg` unmutated here so `run_interactive_tui` runs `sanitize_workspace_config`
-        // once and surfaces every R13/R19 warning in the TUI transcript, while
-        // `build_launch_options_from_tui` still ignores untrusted workspace-resident `data_dir`.
-        let launch = TuiLaunch {
-            opts: build_launch_options_from_tui(&args, &cfg, config_path.as_deref())?,
-            session: first_session(&args),
-            offline: args.offline,
-            theme: args.theme,
-            shape: args.shape,
-        };
-        Box::pin(oms_next::tui::run_interactive_tui(cfg, config_path, launch)).await
-    }
-
-    #[cfg(not(feature = "frontend-tui"))]
-    {
-        let _ = (cfg, config_path, args);
-        Err(oms_next::modules::format_enable_hint("frontend-tui", None))
-    }
-}
-
-#[cfg_attr(
-    not(feature = "frontend-acp"),
-    expect(
-        clippy::unused_async,
-        reason = "the function awaits only when this module is compiled in"
-    )
-)]
-async fn dispatch_acp(
-    cfg: OmsNextConfig,
-    config_path: Option<PathBuf>,
-    args: AcpArgs,
-) -> OmsResult<()> {
-    #[cfg(feature = "frontend-acp")]
-    {
-        // Leave `cfg` unmutated here so `LiveAcpBackend::build_live_session` sanitizes against
-        // each session's workspace and emits every R13/R19 warning, while
-        // `build_launch_options_from_acp` still ignores untrusted workspace-resident `data_dir`.
-        let opts = build_launch_options_from_acp(&args, &cfg, config_path.as_deref())?;
-        oms_next::acp::run_acp_stdio_server(cfg, config_path, opts).await
-    }
-
-    #[cfg(not(feature = "frontend-acp"))]
-    {
-        let _ = (cfg, config_path, args);
-        Err(oms_next::modules::format_enable_hint("frontend-acp", None))
+        Some(Commands::Complete { words }) => {
+            let cmd = Cli::command();
+            run_dynamic_complete_cmd(&cmd, &cfg, &words)
+        }
+        Some(Commands::Worktree(args)) => {
+            dispatch_worktree(
+                args,
+                &cfg,
+                config_override.as_deref(),
+                active_profile.as_deref(),
+                json_out,
+            )
+            .await
+        }
+        Some(Commands::Commit(args)) => dispatch_commit(args, json_out).await,
+        Some(Commands::Secrets(args)) => dispatch_secrets(
+            args,
+            &cfg,
+            config_override.as_deref(),
+            active_profile.as_deref(),
+            json_out,
+        ),
+        Some(Commands::Toks(args)) => dispatch_toks(&args, json_out),
+        Some(Commands::Ttsr(args)) => dispatch_ttsr(
+            args,
+            &cfg,
+            config_override.as_deref(),
+            active_profile.as_deref(),
+            json_out,
+        ),
+        Some(Commands::Import(args)) => dispatch_import(&args, json_out),
+        Some(Commands::ExportHtml(args)) => dispatch_export_html(
+            args,
+            &cfg,
+            config_override.as_deref(),
+            active_profile.as_deref(),
+            json_out,
+        ),
+        Some(Commands::Anonymize(args)) => dispatch_anonymize(&args, json_out),
+        Some(Commands::Archive(args)) => dispatch_archive(
+            args,
+            &cfg,
+            config_override.as_deref(),
+            active_profile.as_deref(),
+            json_out,
+        ),
+        Some(Commands::Service(args)) => dispatch_service(args, json_out),
+        Some(Commands::Update(args)) => dispatch_update(args, json_out).await,
+        Some(Commands::A2a(args)) => dispatch_a2a(args).await,
     }
 }
 

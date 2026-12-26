@@ -204,6 +204,11 @@ mod tests {
             last_run_id: AtomicU64::new(0),
             last_turn_id: AtomicU64::new(0),
             is_stale: std::sync::atomic::AtomicBool::new(false),
+            workspace: std::path::PathBuf::from("."),
+            current_mode: Mutex::new("default".to_owned()),
+            current_model: Mutex::new("test-model".to_owned()),
+            current_effort: Mutex::new(oms_contracts::EffortPolicy::Auto),
+            prompt_usage: Mutex::new(BTreeMap::new()),
         })
     }
 

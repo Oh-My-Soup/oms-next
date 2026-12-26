@@ -215,9 +215,8 @@ pub fn run_init_wizard_with_path(
             current_tools.join(",")
         };
         println!("\n5) Static Tools (comma-separated, `none`, or `all-tools`):");
-        println!(
-            "   files, edit, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, desktop, mesh"
-        );
+        println!("   files, edit, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, web,");
+        println!("   git, forge, ast, docs, eval, interact, mesh");
         println!(
             "   (All but `mcp` and `mesh` can also be installed dynamically from signed stores without compiling them in.)"
         );

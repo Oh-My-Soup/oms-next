@@ -1,8 +1,21 @@
 //! Command line of `oms-next`. The doc comments are the help text.
 
+pub(crate) mod admin_args;
+pub(crate) mod ext_args;
+
 use std::{ffi::OsString, num::NonZeroU64, path::PathBuf};
 
 use clap::{Args, CommandFactory as _, Parser, Subcommand, error::ErrorKind};
+
+use self::{
+    admin_args::{
+        BuildArgs, DaemonCommands, GcArgs, MvArgs, PsArgs, SessionCommands, StoreCommands,
+    },
+    ext_args::{
+        A2aArgs, AnonymizeArgs, ArchiveArgs, CommitArgs, ExportHtmlArgs, ImportArgs, SecretsArgs,
+        ServiceArgs, ToksArgs, TtsrArgs, UpdateArgs, WorktreeArgs,
+    },
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -18,6 +31,18 @@ pub(crate) struct Cli {
     /// Path to a custom secret-free `config.toml` (defaults to `~/.config/oms-next/config.toml`).
     #[arg(long, global = true)]
     pub(crate) config: Option<PathBuf>,
+
+    /// Isolated runtime profile name (also read from `OMS_PROFILE`; stores config and data under `profiles/<name>`).
+    #[arg(long)]
+    pub(crate) profile: Option<String>,
+
+    /// Emit a shell wrapper function alias targeting `--profile` (or `OMS_PROFILE`) and exit.
+    #[arg(long, value_name = "ALIAS")]
+    pub(crate) alias: Option<String>,
+
+    /// Shell dialect for `--alias` (`bash`, `zsh`, `fish`, `powershell`; auto-detected when omitted).
+    #[arg(long = "alias-shell", value_name = "SHELL")]
+    pub(crate) alias_shell: Option<String>,
 
     /// The options of `tui` also work without that command.
     #[command(
@@ -76,7 +101,7 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: BedrockCommands,
     },
-    /// List all 13 opt-in tool packs (compiled vs dynamically store-installable).
+    /// List all opt-in tool packs (compiled vs dynamically store-installable).
     Tools,
     /// Inspect active memory backend status or run a recall query.
     Memory {
@@ -87,6 +112,8 @@ pub(crate) enum Commands {
     Beads(BeadsArgs),
     /// Run the Agent Client Protocol (ACP) JSON-RPC 2.0 IDE server over stdio (requires `frontend-acp`).
     Acp(AcpArgs),
+    /// Run the headless JSON-line RPC stdio server (requires `frontend-rpc`; also `--mode rpc`).
+    Rpc(RpcArgs),
     /// Manage local/TUF signed module stores, context-bound host grants & installed profiles.
     Store {
         #[command(subcommand)]
@@ -102,8 +129,74 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: DaemonCommands,
     },
+    /// Inspect and control supervised background process units hosted by `oms-daemon`.
+    Ps(PsArgs),
+    /// Sweep unreferenced blobs, strip old replay payloads, prune stale sessions, and checkpoint WAL.
+    Gc(GcArgs),
+    /// Relocate a project workspace and atomically re-scope its sessions and memories.
+    Mv(MvArgs),
     /// Assemble (and optionally compile) a deterministic custom static profile binary with TCB attestation.
     Build(BuildArgs),
+    /// Manage isolated runtime profiles and shell wrapper aliases.
+    Profile {
+        #[command(subcommand)]
+        command: ProfileCommands,
+    },
+    /// Generate shell completion scripts for `bash`, `zsh`, `fish`, or `powershell`.
+    Completions {
+        /// Target shell (`bash`, `zsh`, `fish`, or `powershell`).
+        shell: String,
+    },
+    /// Dynamic completion helper invoked by generated shell completion scripts.
+    #[command(name = "__complete", hide = true)]
+    Complete {
+        /// Command line words typed after `oms-next`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        words: Vec<String>,
+    },
+    /// Manage isolated Git worktrees and `CoW` snapshot sandboxes (requires `worktree`).
+    #[command(visible_alias = "wt")]
+    Worktree(WorktreeArgs),
+    /// Inspect Git/Jujutsu status and lint or apply Conventional Commits (requires `tool-git`).
+    Commit(CommitArgs),
+    /// Keep named secrets encrypted, and scan a workspace for leaked credentials (requires `secrets`).
+    Secrets(SecretsArgs),
+    /// Count BPE tokens and estimate costs offline for a file or stdin (requires `stats`).
+    Toks(ToksArgs),
+    /// List and test TTSR (Time-Traveling Stream Rules) rules (requires `middleware-core`).
+    Ttsr(TtsrArgs),
+    /// Convert a Claude Code, Codex or Antigravity transcript to JSON. Adds no session (requires `session-ops`).
+    Import(ImportArgs),
+    /// Export a durable session to a self-contained offline HTML viewer (requires `session-ops`).
+    ExportHtml(ExportHtmlArgs),
+    /// Deterministically anonymize a JSONL transcript for safe sharing (requires `session-ops`).
+    Anonymize(AnonymizeArgs),
+    /// Index and search transcripts in a SQLite FTS5 archive (requires `session-ops`).
+    Archive(ArchiveArgs),
+    /// Generate persistent service unit files (`systemd`, `launchd`, `WinSW`; requires `session-ops`).
+    Service(ServiceArgs),
+    /// Inspect installation ownership and check GitHub Releases for updates (requires `session-ops`).
+    Update(UpdateArgs),
+    /// Talk to other agents with the `Agent2Agent` protocol (A2A v1.0.1 and v0.3.0; requires `a2a`).
+    #[command(disable_help_flag = true)]
+    A2a(A2aArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ProfileCommands {
+    /// List discovered isolated runtime profiles.
+    List,
+    /// Print a shell wrapper function binding `<alias>` to `OMS_PROFILE=<profile> oms-next`.
+    Alias {
+        /// Shell function / alias name (e.g. `oms-work`).
+        alias: String,
+        /// Target runtime profile name (defaults to `--profile` / `OMS_PROFILE`).
+        #[arg(long)]
+        profile: Option<String>,
+        /// Target shell (`bash`, `zsh`, `fish`, or `powershell`; auto-detected when omitted).
+        #[arg(long)]
+        shell: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Args, Default)]
@@ -149,6 +242,9 @@ pub(crate) struct TuiArgs {
     /// Model selector override (`provider/model[:effort]` or bare model ID).
     #[arg(long)]
     pub(crate) model: Option<String>,
+    /// Named model preset defined under `[model_presets.<name>]` in `config.toml`.
+    #[arg(long)]
+    pub(crate) preset: Option<String>,
     /// Thinking/reasoning effort override (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
     #[arg(long)]
     pub(crate) effort: Option<String>,
@@ -164,7 +260,7 @@ pub(crate) struct TuiArgs {
     /// Trajectory observer override (`observational`, `off`).
     #[arg(long)]
     pub(crate) observer: Option<String>,
-    /// Execution mode override (`normal`, `plan`, `explore`).
+    /// Execution mode override (`normal`, `plan` or `explore`). `rpc` starts the RPC server.
     #[arg(long)]
     pub(crate) mode: Option<String>,
     /// Installed verified confined store module ID(s) to load (repeatable).
@@ -229,7 +325,7 @@ pub(crate) struct InitArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ModuleCommands {
-    /// List all 30 opt-in modules with compile-time and profile status.
+    /// List all opt-in modules with compile-time and profile status.
     List,
     /// Enable one or more opt-in modules in your profile.
     Enable {
@@ -295,6 +391,12 @@ pub(crate) struct RunArgs {
     /// Model selector override.
     #[arg(long)]
     pub(crate) model: Option<String>,
+    /// Named model preset defined under `[model_presets.<name>]` in `config.toml`.
+    #[arg(long)]
+    pub(crate) preset: Option<String>,
+    /// Isolated runtime profile name override.
+    #[arg(long)]
+    pub(crate) profile: Option<String>,
     /// Thinking/reasoning effort override (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
     #[arg(long)]
     pub(crate) effort: Option<String>,
@@ -310,7 +412,7 @@ pub(crate) struct RunArgs {
     /// Trajectory observer override (`observational`, `off`).
     #[arg(long)]
     pub(crate) observer: Option<String>,
-    /// Execution mode override (`normal`, `plan`, `explore`).
+    /// Execution mode override (`normal`, `plan` or `explore`).
     #[arg(long)]
     pub(crate) mode: Option<String>,
     /// Installed verified confined store module ID(s) to load (repeatable).
@@ -533,212 +635,39 @@ pub(crate) struct AcpArgs {
     pub(crate) oms_agent_dir: Option<PathBuf>,
 }
 
-#[derive(Debug, Subcommand)]
-pub(crate) enum StoreCommands {
-    /// Initialize a local dev store with a fresh Ed25519 keypair and signed empty index.
-    InitDev {
-        #[arg(long)]
-        store_dir: PathBuf,
-        #[arg(long)]
-        key_out: PathBuf,
-        #[arg(long)]
-        pubkey_out: PathBuf,
-        #[arg(long)]
-        trust_root: String,
-    },
-    /// Package a compiled module binary + manifest into a local dev store and re-sign the index.
-    PublishDev {
-        #[arg(long)]
-        store_dir: PathBuf,
-        #[arg(long)]
-        key_file: PathBuf,
-        #[arg(long)]
-        trust_root: String,
-        #[arg(long)]
-        manifest: PathBuf,
-        #[arg(long)]
-        binary: PathBuf,
-        /// Target triple the binary was built for. Default: the target of this program.
-        #[arg(long, value_name = "TRIPLE")]
-        target: Option<String>,
-    },
-    /// Authenticate a store target and record an explicit context-bound capability grant locally.
-    Grant {
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        #[arg(long)]
-        store_root: Option<String>,
-        #[arg(long)]
-        pubkey: Option<String>,
-        #[arg(long)]
-        repo_url: Option<String>,
-        #[arg(long)]
-        bootstrap_root: Option<PathBuf>,
-        #[arg(long)]
-        offline: bool,
-        #[arg(long)]
-        trust_root: String,
-        #[arg(long)]
-        module: String,
-        #[arg(long)]
-        version: Option<String>,
-        #[arg(long, default_value = "user")]
-        context: String,
-    },
-    /// Withdraw every grant of a module in a context, also for sessions that are running.
-    Revoke {
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        #[arg(long)]
-        module: String,
-        #[arg(long, default_value = "user")]
-        context: String,
-    },
-    /// Verify, extract, confined-handshake, and install a module from a local signed store.
-    Install {
-        module_id: String,
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        #[arg(long)]
-        store_root: String,
-        #[arg(long)]
-        pubkey: String,
-        #[arg(long)]
-        trust_root: String,
-        #[arg(long)]
-        version: Option<String>,
-        #[arg(long, default_value = "user")]
-        context: String,
-        #[arg(long)]
-        allow_ungranted: bool,
-    },
-    /// Re-hash every file in an installed module generation and verify grant + lockfile integrity.
-    Verify {
-        module_id: String,
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        #[arg(long, default_value = "user")]
-        context: String,
-    },
-    /// Show active installed store modules, digests, trust roots, and host grants for a context.
-    Profile {
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        #[arg(long, default_value = "user")]
-        context: String,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub(crate) enum SessionCommands {
-    /// List sessions stored in `sessions.sqlite`.
-    List {
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        /// Maximum number of sessions to return.
-        #[arg(long, default_value_t = 100)]
-        limit: usize,
-        /// Pagination offset into sessions ordered by session_id ASC.
-        #[expect(clippy::doc_markdown, reason = "clap prints this comment as help text")]
-        #[arg(long, default_value_t = 0)]
-        offset: usize,
-    },
-    /// Atomically import a legacy `oh-my-soup` JSONL v3 session into SQLite WAL.
-    ImportV3 {
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        #[arg(long)]
-        jsonl: PathBuf,
-        #[arg(long)]
-        session_id: u64,
-    },
-    /// Export an OMS v2 session from SQLite WAL into lossless versioned JSONL v4 format.
-    ExportV4 {
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        #[arg(long)]
-        session_id: u64,
-        #[arg(long)]
-        out: Option<PathBuf>,
-    },
-    /// Atomically validate and import an OMS v2 JSONL v4 session into SQLite WAL.
-    ImportV4 {
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        #[arg(long)]
-        jsonl: PathBuf,
-    },
-    /// Atomically move a durable session across databases via Verus-verified 2PC.
-    Move {
-        #[arg(long)]
-        source_db: PathBuf,
-        #[arg(long)]
-        dest_db: PathBuf,
-        #[arg(long)]
-        coordinator_db: PathBuf,
-        #[arg(long)]
-        session_id: u64,
-        #[arg(long)]
-        tx_id: Option<u64>,
-        #[arg(long, default_value_t = 1)]
-        source_node_id: u64,
-        #[arg(long, default_value_t = 2)]
-        dest_node_id: u64,
-        #[arg(long)]
-        new_writer_id: Option<u64>,
-    },
-    /// Reconcile an interrupted 2PC session move (`Commit` roll-forward or conservative `Abort`).
-    RecoverMove {
-        #[arg(long)]
-        source_db: PathBuf,
-        #[arg(long)]
-        dest_db: PathBuf,
-        #[arg(long)]
-        coordinator_db: PathBuf,
-        #[arg(long)]
-        tx_id: u64,
-        #[arg(long)]
-        fallback_writer_id: Option<u64>,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub(crate) enum DaemonCommands {
-    /// Bind and serve the per-user OMS coordination daemon over a `0o600` Unix domain socket.
-    Serve {
-        #[arg(long)]
-        socket: PathBuf,
-    },
-    /// Ping a running OMS coordination daemon over its Unix domain socket.
-    Ping {
-        #[arg(long)]
-        socket: PathBuf,
-    },
-}
-
 #[derive(Debug, Args)]
-pub(crate) struct BuildArgs {
-    /// Path to declarative static profile specification (`oms-profile.toml`).
+#[cfg_attr(
+    not(feature = "frontend-rpc"),
+    expect(
+        dead_code,
+        reason = "the options are read only when the RPC server is compiled in"
+    )
+)]
+pub(crate) struct RpcArgs {
+    /// Workspace root directory (defaults to current working directory).
     #[arg(long)]
-    pub(crate) profile: PathBuf,
-    /// Destination directory for generated Cargo crate and `TCB_BUILD_ATTESTATION.json`.
-    #[arg(long, visible_alias = "output-dir")]
-    pub(crate) output: PathBuf,
-    /// Optional explicit operator TCB approval manifest (`tcb-opt-in.toml`).
+    pub(crate) workspace: Option<PathBuf>,
+    /// Local OMS host data directory (defaults to `~/.local/share/oms-next`).
     #[arg(long)]
-    pub(crate) tcb_opt_in: Option<PathBuf>,
-    /// Invoke `cargo build` on the generated profile crate.
+    pub(crate) data_dir: Option<PathBuf>,
+    /// Provider override.
     #[arg(long)]
-    pub(crate) compile: bool,
-    /// Compile with `--release` when `--compile` is enabled.
+    pub(crate) provider: Option<String>,
+    /// Model selector override.
     #[arg(long)]
-    pub(crate) release: bool,
-    /// Optional explicit `CARGO_TARGET_DIR` when `--compile` is enabled.
+    pub(crate) model: Option<String>,
+    /// Tool pack preset (`standard`, `safe`, `full`, `none`, or comma-separated tool names).
     #[arg(long)]
-    pub(crate) cargo_target_dir: Option<PathBuf>,
-    /// Optional path to a 32-byte hex Ed25519 secret signing key file to sign the attestation.
+    pub(crate) tools: Option<String>,
+    /// Memory backend override (`mnemopi`, `local`, `off`).
     #[arg(long)]
-    pub(crate) signing_key_file: Option<PathBuf>,
+    pub(crate) memory: Option<String>,
+    /// Answer yes to every approval request, also for restricted paths.
+    #[arg(long)]
+    pub(crate) auto_approve: bool,
+    /// Optional `~/.oms/agent` legacy catalog directory override.
+    #[arg(long)]
+    pub(crate) oms_agent_dir: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -816,17 +745,58 @@ mod tests {
             "memory forget -y",
             "beads --workspace . ready",
             "acp --workspace . --tools none --auto-approve",
+            "rpc --workspace . --tools none --auto-approve",
             "store profile --context user",
+            "store discover --store-root store --pubkey pub.hex --trust-root tr",
+            "store uninstall oms/demo --context user",
+            "store upgrade oms/demo --store-root store --pubkey pub.hex --trust-root tr",
             "session list --limit 5",
             "session export-v4 --session-id 1",
+            "session pack --session-id 1 --out s.oms",
+            "session unpack --archive s.oms",
+            "session lease --session-id 1",
             "daemon ping --socket s",
-            "build --profile p.toml --output out --release",
+            "daemon ping --auto-spawn",
+            "daemon serve --idle-timeout-ms 5000",
+            "ps",
+            "ps list",
+            "ps logs worker-1 --lines 20 --grep err",
+            "ps stop worker-1",
+            "gc --strip-replays --checkpoint-wal",
+            "mv old_ws new_ws --virtual",
+            "build --profile p.toml --output out --release --operational",
+            "build compute-tcb-digest --crate-dir .",
+            "completions bash",
+            "__complete -- run --mo",
+            "worktree list",
+            "wt add feat/demo",
+            "commit -m feat(cli):demo --dry-run",
+            "secrets list",
+            "secrets scan --env",
+            "toks README.md",
+            "ttsr list",
+            "import --from claude sess.jsonl",
+            "export-html --session-id 1 --out out.html",
+            "anonymize in.jsonl --out out.jsonl",
+            "archive index --from codex rollout.jsonl",
+            "archive stats",
+            "service generate --platform linux",
+            "update --check",
+            "a2a discover --url https://example.com",
+            "profile list",
+            "profile alias oms-work --profile work --shell zsh",
             "--config used.toml --json run hello",
             "run hello --json --config used.toml",
         ] {
             let cli = parse(line).unwrap_or_else(|error| panic!("{line}: {error}"));
             assert!(cli.command.is_some() && cli.tui.is_none(), "{line}");
         }
+        let alias_cli = parse("--profile work --alias oms-work --alias-shell fish")
+            .expect("profile alias flags should parse cleanly");
+        assert_eq!(alias_cli.profile.as_deref(), Some("work"));
+        assert_eq!(alias_cli.alias.as_deref(), Some("oms-work"));
+        assert_eq!(alias_cli.alias_shell.as_deref(), Some("fish"));
+        assert!(alias_cli.command.is_none());
     }
 
     #[test]
@@ -854,6 +824,16 @@ mod tests {
             ("run --session-id 0 hello", ErrorKind::ValueValidation),
             ("frobnicate", ErrorKind::InvalidSubcommand),
             ("run --theme dark hello", ErrorKind::UnknownArgument),
+            // These did nothing.
+            ("jobs", ErrorKind::InvalidSubcommand),
+            ("schedule list", ErrorKind::InvalidSubcommand),
+            ("stats", ErrorKind::InvalidSubcommand),
+            ("usage", ErrorKind::InvalidSubcommand),
+            ("skills list", ErrorKind::InvalidSubcommand),
+            ("run --max-cost 2 hello", ErrorKind::UnknownArgument),
+            ("--goal win", ErrorKind::UnknownArgument),
+            // The option deletes sessions, and archives none.
+            ("gc --archive-older-than-days 3", ErrorKind::UnknownArgument),
         ] {
             let error = parse(line).expect_err(line);
             assert_eq!(error.kind(), kind, "{line}: {error}");

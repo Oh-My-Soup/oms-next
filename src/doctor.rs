@@ -194,6 +194,20 @@ struct MiddlewareSlotReport {
 struct FrontendsSlotReport {
     tui_compiled: bool,
     acp_compiled: bool,
+    rpc_compiled: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "JSON diagnostic report exposes one boolean per optional extension crate"
+)]
+struct ExtensionsReport {
+    worktree_compiled: bool,
+    secrets_compiled: bool,
+    stats_compiled: bool,
+    session_ops_compiled: bool,
+    a2a_compiled: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -223,6 +237,7 @@ struct DoctorReport {
     observer: ObserverSlotReport,
     middleware: MiddlewareSlotReport,
     frontends: FrontendsSlotReport,
+    extensions: ExtensionsReport,
     paths: PathsReport,
 }
 
@@ -273,7 +288,7 @@ fn verus_kernel_statuses() -> VerusSummary {
             linked: true,
             integrated: true,
             required_feature: None,
-            runtime_consumer: "oms-runtime (compaction), oms-tool-desktop (coords)",
+            runtime_consumer: "oms-runtime (compaction)",
             role: "minimal compaction stages, safe transcript cuts & coordinate scaling",
         },
         VerusKernelStatus {
@@ -470,6 +485,15 @@ pub fn run_doctor(
     let frontends = FrontendsSlotReport {
         tui_compiled: cfg!(feature = "frontend-tui"),
         acp_compiled: cfg!(feature = "frontend-acp"),
+        rpc_compiled: cfg!(feature = "frontend-rpc"),
+    };
+
+    let extensions = ExtensionsReport {
+        worktree_compiled: cfg!(feature = "worktree"),
+        secrets_compiled: cfg!(feature = "secrets"),
+        stats_compiled: cfg!(feature = "stats"),
+        session_ops_compiled: cfg!(feature = "session-ops"),
+        a2a_compiled: cfg!(feature = "a2a"),
     };
 
     let config_path = config_path.map_or_else(default_config_path, |path| Some(path.to_path_buf()));
@@ -492,6 +516,7 @@ pub fn run_doctor(
         observer,
         middleware,
         frontends,
+        extensions,
         paths: PathsReport {
             config_path,
             config_exists,
@@ -662,7 +687,7 @@ pub fn run_doctor(
         println!("               : session #{}: {losses}", losses.session_id);
     }
     println!(
-        "  {} middleware : compiled={}  mode={}",
+        "  {} middleware : core={}  mode={}",
         if report.middleware.compiled {
             "✓"
         } else {
@@ -672,8 +697,29 @@ pub fn run_doctor(
         report.middleware.mode
     );
     println!(
-        "  {} frontends  : tui={}  acp={}",
-        if report.frontends.tui_compiled || report.frontends.acp_compiled {
+        "  {} extensions : worktree={}  secrets={}  stats={}  session_ops={}  a2a={}",
+        if report.extensions.worktree_compiled
+            || report.extensions.secrets_compiled
+            || report.extensions.stats_compiled
+            || report.extensions.session_ops_compiled
+            || report.extensions.a2a_compiled
+        {
+            "✓"
+        } else {
+            "○"
+        },
+        report.extensions.worktree_compiled,
+        report.extensions.secrets_compiled,
+        report.extensions.stats_compiled,
+        report.extensions.session_ops_compiled,
+        report.extensions.a2a_compiled
+    );
+    println!(
+        "  {} frontends  : tui={}  acp={}  rpc={}",
+        if report.frontends.tui_compiled
+            || report.frontends.acp_compiled
+            || report.frontends.rpc_compiled
+        {
             "✓"
         } else {
             "○"
@@ -684,6 +730,11 @@ pub fn run_doctor(
             "not compiled"
         },
         if report.frontends.acp_compiled {
+            "compiled"
+        } else {
+            "not compiled"
+        },
+        if report.frontends.rpc_compiled {
             "compiled"
         } else {
             "not compiled"

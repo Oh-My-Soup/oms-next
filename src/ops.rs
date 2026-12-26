@@ -8,6 +8,7 @@
 
 mod admin_commands;
 mod session_list;
+mod store_lifecycle;
 mod turn_printer;
 
 use std::{
@@ -32,11 +33,15 @@ use tokio::sync::broadcast::error::RecvError;
 use self::turn_printer::TurnPrinter;
 pub use self::{
     admin_commands::{
-        run_build_profile, run_profile_show, run_session_import_v3, run_session_move,
-        run_session_recover_move, run_store_grant, run_store_init_dev, run_store_install,
-        run_store_publish_dev, run_store_revoke,
+        run_build_compute_tcb_digest, run_build_operational_profile, run_build_profile,
+        run_daemon_serve_with_options, run_gc_cmd, run_profile_show, run_project_move, run_ps_list,
+        run_ps_logs, run_ps_stop, run_session_import_v3, run_session_lease, run_session_move,
+        run_session_pack, run_session_recover_move, run_session_unpack, run_store_grant,
+        run_store_import_marketplace, run_store_init_dev, run_store_install, run_store_install_oci,
+        run_store_install_tuf, run_store_publish_dev, run_store_publish_tuf, run_store_revoke,
     },
     session_list::run_session_list,
+    store_lifecycle::{run_store_discover, run_store_uninstall, run_store_upgrade},
 };
 use crate::{
     config::{OmsNextConfig, OmsResult},

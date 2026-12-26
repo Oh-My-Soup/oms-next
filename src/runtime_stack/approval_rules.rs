@@ -61,7 +61,10 @@ fn all_denied_names(cfg: &OmsNextConfig) -> impl Iterator<Item = &str> {
 }
 
 /// Whether the config denies the tool `name`.
-#[cfg(feature = "mesh")]
+#[cfg(any(
+    feature = "mesh",
+    all(feature = "middleware-core", feature = "tool-lsp")
+))]
 pub(crate) fn is_denied_tool(cfg: &OmsNextConfig, name: &str) -> bool {
     all_denied_names(cfg).any(|denied| denied == name)
 }

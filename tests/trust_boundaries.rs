@@ -174,12 +174,29 @@ fn allow_home_still_fails_closed_when_data_dir_resides_inside_workspace() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-// Verifies sibling module registration (auth, context-discovery, provider-copilot, tool-web).
+// Verifies optional sibling module registration across module, provider, and tool catalogs.
 #[test]
 fn optional_sibling_modules_are_registered_in_module_provider_and_tool_catalogs() {
     let modules = all_module_entries();
-    assert_eq!(modules.len(), 30);
-    for feature in ["auth", "context-discovery", "provider-copilot", "tool-web"] {
+    assert_eq!(modules.len(), 41);
+    for feature in [
+        "a2a",
+        "auth",
+        "context-discovery",
+        "provider-copilot",
+        "tool-web",
+        "worktree",
+        "tool-git",
+        "tool-forge",
+        "tool-ast",
+        "tool-docs",
+        "tool-eval",
+        "tool-interact",
+        "frontend-rpc",
+        "secrets",
+        "stats",
+        "session-ops",
+    ] {
         assert!(
             modules.iter().any(|entry| entry.feature == feature),
             "missing module `{feature}`"

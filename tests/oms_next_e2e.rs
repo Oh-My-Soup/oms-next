@@ -57,8 +57,8 @@ fn module_catalog_covers_all_opt_in_repos_and_resolves_aliases() {
     let entries = all_module_entries();
     assert_eq!(
         entries.len(),
-        30,
-        "expected 10 providers + 13 tools + 7 other modules"
+        41,
+        "expected 10 providers + 19 tools + 12 other modules"
     );
 
     assert_eq!(
@@ -110,7 +110,35 @@ fn module_catalog_covers_all_opt_in_repos_and_resolves_aliases() {
         vec!["context-discovery"]
     );
     assert_eq!(resolve_module_features("all-providers").unwrap().len(), 10);
-    assert_eq!(resolve_module_features("all-tools").unwrap().len(), 13);
+    assert_eq!(resolve_module_features("all-tools").unwrap().len(), 19);
+    assert_eq!(resolve_module_features("a2a").unwrap(), vec!["a2a"]);
+    assert_eq!(resolve_module_features("agent2agent").unwrap(), vec!["a2a"]);
+    assert_eq!(resolve_module_features("wt").unwrap(), vec!["worktree"]);
+    assert_eq!(resolve_module_features("commit").unwrap(), vec!["tool-git"]);
+    assert_eq!(
+        resolve_module_features("github").unwrap(),
+        vec!["tool-forge"]
+    );
+    assert_eq!(
+        resolve_module_features("ast-grep").unwrap(),
+        vec!["tool-ast"]
+    );
+    assert_eq!(resolve_module_features("docs").unwrap(), vec!["tool-docs"]);
+    assert_eq!(resolve_module_features("eval").unwrap(), vec!["tool-eval"]);
+    assert_eq!(
+        resolve_module_features("todo").unwrap(),
+        vec!["tool-interact"]
+    );
+    assert_eq!(
+        resolve_module_features("rpc").unwrap(),
+        vec!["frontend-rpc"]
+    );
+    assert_eq!(resolve_module_features("secrets").unwrap(), vec!["secrets"]);
+    assert_eq!(resolve_module_features("toks").unwrap(), vec!["stats"]);
+    assert_eq!(
+        resolve_module_features("export-html").unwrap(),
+        vec!["session-ops"]
+    );
     assert!(resolve_module_features("nonexistent-widget").is_err());
 
     let normalized = normalize_feature_list(&[
@@ -357,7 +385,7 @@ fn cli_doctor_init_module_toggle_providers_tools_and_memory_json_roundtrip() {
             >= 5
     );
     assert_eq!(doc_json["providers"].as_array().unwrap().len(), 10);
-    assert_eq!(doc_json["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(doc_json["tools"].as_array().unwrap().len(), 19);
     assert_eq!(
         doc_json["modules"]["compiled_features"]
             .as_array()
@@ -913,12 +941,13 @@ async fn cli_run_executes_confined_file_read_against_local_mock_chat_completions
     .await
     .unwrap();
 
-    server_task.await.unwrap();
     assert!(
         out.status.success(),
         "oms-next run failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // Only now: a program that ended early never connects, and the server would wait forever.
+    server_task.await.unwrap();
     let json: Value = serde_json::from_slice(&out.stdout).expect("run json output");
     assert_eq!(json["final_text"], "Read verified: OMS-NEXT-MODULAR-OK-777");
     assert_eq!(json["steps_executed"], 2);
@@ -1122,13 +1151,14 @@ async fn cli_run_bedrock_executes_dynamic_aws_profile_sigv4_with_guardrail_again
     .await
     .unwrap();
 
-    server_task.await.unwrap();
     assert!(
         out.status.success(),
         "oms-next bedrock e2e failed: stderr={} stdout={}",
         String::from_utf8_lossy(&out.stderr),
         String::from_utf8_lossy(&out.stdout)
     );
+    // Only now: a program that ended early never connects, and the server would wait forever.
+    server_task.await.unwrap();
     let json: Value = serde_json::from_slice(&out.stdout).expect("valid json output");
     assert_eq!(json["final_text"], "Bedrock E2E verified!");
 
@@ -1332,13 +1362,14 @@ async fn cli_run_hashline_read_and_edit_via_confined_broker() {
     .await
     .unwrap();
 
-    server_task.await.unwrap();
     assert!(
         out.status.success(),
         "oms-next hashline e2e failed: stderr={} stdout={}",
         String::from_utf8_lossy(&out.stderr),
         String::from_utf8_lossy(&out.stdout)
     );
+    // Only now: a program that ended early never connects, and the server would wait forever.
+    server_task.await.unwrap();
     let json: Value = serde_json::from_slice(&out.stdout).expect("valid json output");
     assert_eq!(json["final_text"], "Hashline edit complete!");
     assert_eq!(

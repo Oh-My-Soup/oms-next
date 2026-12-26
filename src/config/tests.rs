@@ -686,7 +686,6 @@ fn unreadable_or_non_directory_path_components_fail_closed_for_containment() {
 
     fs::remove_dir_all(&dir).unwrap();
 }
-
 #[cfg(windows)]
 #[test]
 fn windows_drive_relative_and_rooted_paths_preserve_parent_components_for_containment() {

@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 mod event_scrub;
+mod methods;
 mod steering;
 #[cfg(all(feature = "observer-observational", feature = "provider-ollama"))]
 #[cfg(test)]
@@ -28,13 +29,22 @@ use std::{
 };
 
 use async_trait::async_trait;
-use oms_contracts::{BranchId, EngineEvent, SessionId};
-use oms_frontend_acp::{
-    AcpError, AcpServer, AcpSessionBackend, CancelParams, CancelResult, ForkSessionParams,
-    ForkSessionResult, LoadSessionParams, LoadSessionResult, NewSessionParams, NewSessionResult,
-    PromptParams, PromptResult, SteeringParams, SteeringResult, canonical_session_key,
+use oms_contracts::{
+    ApprovalDecision, ApprovalRequest, BranchId, EffortPolicy, EngineEvent, SessionId,
 };
-use oms_runtime::{ActiveRunHandle, AutoApproveTrustedChannel, DenyAllApprovalChannel};
+use oms_frontend_acp::{
+    AcpAuthMethod, AcpAvailableCommand, AcpBridgeError, AcpClientBridge, AcpClientChannel,
+    AcpClientProfile, AcpError, AcpLiveWiring, AcpPermissionPolicy, AcpPromptUsage, AcpServer,
+    AcpSessionBackend, AcpSessionStateSnapshot, AcpSlashCommandOutcome, AuthenticateParams,
+    AuthenticateResult, CancelParams, CancelResult, CloseSessionParams, CloseSessionResult,
+    DecodedPromptImage, ForkSessionParams, ForkSessionResult, ListSessionsParams,
+    ListSessionsResult, LoadSessionParams, LoadSessionResult, NewSessionParams, NewSessionResult,
+    PromptParams, PromptResult, ResumeSessionParams, ResumeSessionResult,
+    SetSessionConfigOptionParams, SetSessionConfigOptionResult, SetSessionModeParams,
+    SetSessionModeResult, SteeringParams, SteeringResult, canonical_session_key,
+};
+use oms_kernel::CapabilitySet;
+use oms_runtime::{ActiveRunHandle, AutoApproveTrustedChannel};
 use oms_sdk::{SdkError, SessionStore, TrustedApprovalChannel};
 use oms_storage_sqlite::SqliteSessionStore;
 use tokio::{
@@ -42,7 +52,11 @@ use tokio::{
     task::JoinSet,
 };
 
-use self::{steering::AcpSteeringState, turn::run_prompt};
+use self::{
+    methods::{acp_mode_id, effort_policy_from_str},
+    steering::AcpSteeringState,
+    turn::run_prompt,
+};
 use crate::{
     config::{OmsNextConfig, OmsResult},
     ops::print_notices,
@@ -73,6 +87,11 @@ struct AcpSessionMeta {
     /// Another writer took over the session, for example `memory forget`. No prompt can succeed
     /// until `session/load` recovers it.
     is_stale: AtomicBool,
+    workspace: PathBuf,
+    current_mode: StdMutex<String>,
+    current_model: StdMutex<String>,
+    current_effort: StdMutex<EffortPolicy>,
+    prompt_usage: StdMutex<BTreeMap<(u64, u64), AcpPromptUsage>>,
 }
 
 impl AcpSessionMeta {
@@ -100,18 +119,24 @@ struct LiveAcpSession {
     meta: Arc<AcpSessionMeta>,
     parent_session_id: Option<String>,
     stack: Mutex<Option<ActiveRuntimeStack>>,
+    /// What the session was built from, with the settings of its workspace.
+    cfg: OmsNextConfig,
     launch_opts: RuntimeLaunchOptions,
 }
 
-/// Live [`AcpSessionBackend`] backed by real `oms-next` [`ActiveRuntimeStack`] sessions.
+/// Live [`AcpSessionBackend`] backed by real `oms-next` [`ActiveRuntimeStack`] sessions and
+/// [`AcpLiveWiring`] (`AcpPermissionGate`, `AcpClientBridge`, and form elicitation).
 pub(crate) struct LiveAcpBackend {
     cfg: OmsNextConfig,
     /// The file `cfg` was loaded from, or `None` for the default path.
     config_path: Option<PathBuf>,
     base_opts: RuntimeLaunchOptions,
+    wiring: Arc<AcpLiveWiring>,
+    client_profile: StdMutex<AcpClientProfile>,
     sessions: Mutex<BTreeMap<String, Arc<LiveAcpSession>>>,
     fork_lock: Mutex<()>,
-    /// Held while a session is opened, so that two requests do not both open it.
+    /// Held while a session is opened or changed, so that two requests do not both open it, and
+    /// none undoes the change of another.
     load_lock: Mutex<()>,
 }
 
@@ -126,10 +151,43 @@ impl LiveAcpBackend {
             cfg,
             config_path,
             base_opts,
+            wiring: Arc::new(AcpLiveWiring::default()),
+            client_profile: StdMutex::new(AcpClientProfile::default()),
             sessions: Mutex::new(BTreeMap::new()),
             fork_lock: Mutex::new(()),
             load_lock: Mutex::new(()),
         }
+    }
+
+    /// Construct an attenuated [`AcpClientBridge`] (`G_bridge ⊆ G_session`) wired live to the
+    /// connected IDE client's `fs/*` and `terminal/*` capabilities.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "exposed for attenuated IDE fs/terminal bridge integration and verification"
+        )
+    )]
+    pub(crate) fn client_bridge_for_session(
+        &self,
+        session_id: &str,
+        session_authority: &CapabilitySet,
+        requested_bridge: &CapabilitySet,
+    ) -> Result<AcpClientBridge, AcpBridgeError> {
+        self.wiring
+            .client_bridge_for_session(session_id, session_authority, requested_bridge)
+    }
+
+    /// Access the live [`AcpLiveWiring`] hub backing permission gates and client bridges.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "exposed for live wiring inspection and integration verification"
+        )
+    )]
+    pub(crate) fn wiring(&self) -> &Arc<AcpLiveWiring> {
+        &self.wiring
     }
 
     async fn lookup_session(&self, raw_id: &str) -> Result<Arc<LiveAcpSession>, AcpError> {
@@ -184,7 +242,7 @@ impl LiveAcpBackend {
         mut launch_opts: RuntimeLaunchOptions,
         parent_session_id: Option<String>,
     ) -> Result<Arc<LiveAcpSession>, AcpError> {
-        let approval_channel = make_approval_channel(launch_opts.auto_approve);
+        let approval_channel = make_approval_channel(launch_opts.auto_approve, &self.wiring);
 
         // The client chooses the workspace of each session.
         let mut cfg = self.cfg.clone();
@@ -225,6 +283,9 @@ impl LiveAcpBackend {
         let branch_id = stack.branch_id.as_u64();
         let lease_epoch = stack.coordinator.writer_lease_epoch().as_u64();
         let active_run_tracker = stack.coordinator.active_run_tracker();
+        let initial_mode = acp_mode_id(launch_opts.mode_override.unwrap_or(cfg.mode)).to_owned();
+        let initial_model = stack.provider_spec.model_id.clone();
+        let initial_effort = effort_policy_from_str(&stack.provider_spec.thinking_effort);
 
         let meta = Arc::new(AcpSessionMeta {
             session_id: canonical_id,
@@ -237,12 +298,18 @@ impl LiveAcpBackend {
             last_run_id: AtomicU64::new(0),
             last_turn_id: AtomicU64::new(0),
             is_stale: AtomicBool::new(false),
+            workspace: launch_opts.workspace.clone(),
+            current_mode: StdMutex::new(initial_mode),
+            current_model: StdMutex::new(initial_model),
+            current_effort: StdMutex::new(initial_effort),
+            prompt_usage: StdMutex::new(BTreeMap::new()),
         });
 
         Ok(Arc::new(LiveAcpSession {
             meta,
             parent_session_id,
             stack: Mutex::new(Some(stack)),
+            cfg,
             launch_opts,
         }))
     }
@@ -527,6 +594,113 @@ impl AcpSessionBackend for LiveAcpBackend {
             session_id: session.meta.session_id.clone(),
         })
     }
+
+    async fn attach_client_channel(&self, channel: Arc<AcpClientChannel>) {
+        self.wiring.attach_channel(channel);
+    }
+
+    async fn on_initialize(&self, profile: AcpClientProfile) {
+        *self
+            .client_profile
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = profile;
+    }
+
+    async fn auth_methods(&self, profile: &AcpClientProfile) -> Vec<AcpAuthMethod> {
+        Self::advertised_auth_methods(profile)
+    }
+
+    async fn authenticate(
+        &self,
+        params: AuthenticateParams,
+    ) -> Result<AuthenticateResult, AcpError> {
+        self.handle_authenticate(&params)
+    }
+
+    async fn list_sessions(
+        &self,
+        params: ListSessionsParams,
+    ) -> Result<ListSessionsResult, AcpError> {
+        self.handle_list_sessions(params).await
+    }
+
+    async fn resume_session(
+        &self,
+        params: ResumeSessionParams,
+    ) -> Result<ResumeSessionResult, AcpError> {
+        self.handle_resume_session(params).await
+    }
+
+    async fn close_session(
+        &self,
+        params: CloseSessionParams,
+    ) -> Result<CloseSessionResult, AcpError> {
+        self.handle_close_session(params).await
+    }
+
+    async fn set_session_mode(
+        &self,
+        params: SetSessionModeParams,
+    ) -> Result<SetSessionModeResult, AcpError> {
+        self.handle_set_session_mode(params).await
+    }
+
+    async fn set_session_config_option(
+        &self,
+        params: SetSessionConfigOptionParams,
+    ) -> Result<SetSessionConfigOptionResult, AcpError> {
+        self.handle_set_session_config_option(params).await
+    }
+
+    async fn session_state_snapshot(&self, session_id: &str) -> Option<AcpSessionStateSnapshot> {
+        self.build_session_snapshot(session_id).await
+    }
+
+    async fn available_commands(&self, _session_id: &str) -> Vec<AcpAvailableCommand> {
+        Self::list_available_commands()
+    }
+
+    async fn dispatch_slash_command(
+        &self,
+        session_id: &str,
+        command: &str,
+        args: &str,
+    ) -> Result<AcpSlashCommandOutcome, AcpError> {
+        self.handle_slash_command(session_id, command, args).await
+    }
+
+    async fn on_session_warning(&self, _session_id: &str, warning: &str) {
+        print_notices(&[warning.to_owned()]);
+    }
+
+    async fn prompt_with_images(
+        &self,
+        params: PromptParams,
+        decoded_images: Vec<DecodedPromptImage>,
+        event_tx: mpsc::Sender<EngineEvent>,
+    ) -> Result<PromptResult, AcpError> {
+        if !decoded_images.is_empty() {
+            return Err(AcpError::InvalidParams(
+                "images in a prompt are not supported".to_owned(),
+            ));
+        }
+        self.prompt(params, event_tx).await
+    }
+
+    async fn take_prompt_usage(
+        &self,
+        session_id: &str,
+        run_id: u64,
+        turn_id: u64,
+    ) -> Option<AcpPromptUsage> {
+        let session = self.lookup_session(session_id).await.ok()?;
+        let mut usage = session
+            .meta
+            .prompt_usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        usage.remove(&(run_id, turn_id))
+    }
 }
 
 /// Run the ACP JSON-RPC 2.0 IDE server over `tokio::io::stdin()` / `tokio::io::stdout()`.
@@ -597,11 +771,33 @@ async fn close_session(session: Arc<LiveAcpSession>) {
     }
 }
 
-fn make_approval_channel(auto_approve: bool) -> Arc<dyn TrustedApprovalChannel> {
+/// Fail-closed interactive ACP approval channel delegating every capability prompt through
+/// [`AcpLiveWiring`] (`AcpPermissionGate` + epoch-fenced `AcpSessionApprovalMemory`).
+struct LiveAcpApprovalChannel {
+    wiring: Arc<AcpLiveWiring>,
+}
+
+#[async_trait]
+impl TrustedApprovalChannel for LiveAcpApprovalChannel {
+    async fn request_approval(&self, req: ApprovalRequest) -> Result<ApprovalDecision, SdkError> {
+        let session_key =
+            canonical_session_key(&format!("sess-{}", req.binding.session_id.as_u64()));
+        self.wiring
+            .request_session_permission(&session_key, AcpPermissionPolicy::default(), req)
+            .await
+    }
+}
+
+fn make_approval_channel(
+    auto_approve: bool,
+    wiring: &Arc<AcpLiveWiring>,
+) -> Arc<dyn TrustedApprovalChannel> {
     if auto_approve {
         Arc::new(AutoApproveTrustedChannel)
     } else {
-        Arc::new(DenyAllApprovalChannel::default())
+        Arc::new(LiveAcpApprovalChannel {
+            wiring: Arc::clone(wiring),
+        })
     }
 }
 
@@ -625,4 +821,104 @@ fn parse_numeric_session_id(raw: &str) -> Result<u64, AcpError> {
         ));
     }
     Ok(parsed)
+}
+
+#[cfg(test)]
+mod wiring_tests {
+    use oms_contracts::{
+        ApprovalSeverity, ArtifactDigest, AuthorizationBinding, CapabilityEpoch, CapabilitySpec,
+        ContentDigest, LeaseEpoch, LogicalCallId, PolicyEpoch, ResourceHandleId, SpeculationClass,
+    };
+
+    use super::*;
+    use crate::{
+        config::{MemoryBackendChoice, ObserverChoice, ToolPackPreset},
+        mesh_options::MeshOptions,
+        providers::Routing,
+    };
+
+    fn offline_opts(dir: &std::path::Path) -> RuntimeLaunchOptions {
+        let workspace = dir.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        RuntimeLaunchOptions {
+            workspace,
+            data_dir: dir.join("data"),
+            explicit_data_dir: true,
+            session_id: None,
+            branch_id: None,
+            require_existing_session: false,
+            provider_override: None,
+            model_override: None,
+            endpoint_override: None,
+            thinking_effort_override: None,
+            routing: Routing::default(),
+            tools_override: Some(ToolPackPreset::None),
+            memory_override: Some(MemoryBackendChoice::Off),
+            observer_override: Some(ObserverChoice::Off),
+            mode_override: None,
+            goal_override: None,
+            auto_approve: false,
+            approval_mode_override: None,
+            explicit_store_modules: Vec::new(),
+            oms_agent_dir: None,
+            context_home_dir: None,
+            mesh: MeshOptions::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnected_acp_wiring_denies_approvals_and_client_bridge_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("oms-acp-wiring-{}", std::process::id()));
+        let backend = LiveAcpBackend::new(OmsNextConfig::default(), None, offline_opts(&dir));
+
+        let bridge_err = backend
+            .client_bridge_for_session("sess-1", &CapabilitySet::empty(), &CapabilitySet::empty())
+            .err()
+            .expect("disconnected ACP client bridge must fail closed");
+        assert!(
+            bridge_err.to_string().contains("not attached"),
+            "{bridge_err}"
+        );
+
+        let channel = make_approval_channel(false, backend.wiring());
+        let req = ApprovalRequest {
+            approval_id: "apr-1".to_owned(),
+            binding: AuthorizationBinding {
+                module_digest: ArtifactDigest::sha256_of(b"mod"),
+                tool_id: "shell".to_owned(),
+                finalized_op_digest: ContentDigest::sha256_of(b"{}"),
+                resolved_resource_ids: Vec::new(),
+                logical_call_id: LogicalCallId::new(1),
+                session_id: SessionId::new(1),
+                branch_id: BranchId::initial(),
+                lease_epoch: LeaseEpoch::initial(),
+                policy_epoch: PolicyEpoch::initial(),
+                capability_epoch: CapabilityEpoch::initial(),
+            },
+            requested_capabilities: vec![CapabilitySpec::ProcessSpawn {
+                allowed_program_handles: vec![ResourceHandleId::new("sh").unwrap()],
+                allow_network: false,
+            }],
+            severity: ApprovalSeverity::High,
+            summary: "test approval".to_owned(),
+            speculation_class: SpeculationClass::None,
+        };
+        let decision = channel.request_approval(req).await.unwrap();
+        assert!(
+            matches!(decision, ApprovalDecision::Denied { .. }),
+            "disconnected ACP permission gate must fail closed: {decision:?}"
+        );
+
+        let methods = backend.auth_methods(&AcpClientProfile::default()).await;
+        assert!(methods.iter().any(|method| method.id() == "agent"));
+        assert!(!methods.iter().any(|method| method.id() == "terminal"));
+
+        let listed = backend
+            .list_sessions(ListSessionsParams::default())
+            .await
+            .unwrap();
+        assert_eq!(listed.sessions.len(), 0);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

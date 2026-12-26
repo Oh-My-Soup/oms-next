@@ -5,20 +5,20 @@ mod tests;
 
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
-#[cfg(feature = "tool-files")]
-use oms_contracts::ContentDigest;
 use oms_contracts::{AuthorizationDomain, ExecutionContextScope, PolicyEpoch, SessionId};
 use oms_kernel::CapabilitySet;
 use oms_runtime::{RuntimeError, ToolHost, ToolRegistry, WasmComponentConfig};
-#[cfg(feature = "tool-files")]
-use oms_sdk::SdkError;
 use oms_sdk::Tool;
 use oms_security_runtime::{ConfinedFsCapBroker, LiveEpochFence, StreamingLiteralRedactor};
 use oms_storage_sqlite::SqliteSessionStore;
-#[cfg(feature = "tool-files")]
-use oms_storage_sqlite::session_blob_scope;
 use oms_store::StoreManager;
 
+#[cfg(feature = "context-discovery")]
+use super::assembly_ext::append_planned_ext_tool_ids;
+#[cfg(feature = "tool-browser")]
+use super::assembly_ext::image_recorder;
+#[cfg(feature = "tool-files")]
+use super::assembly_ext::{FilesPackContext, register_files_pack};
 #[cfg(feature = "tool-board")]
 use super::board_database;
 #[cfg(feature = "tool-mcp-bridge")]
@@ -26,13 +26,19 @@ use super::mcp;
 #[cfg(feature = "tool-web")]
 use super::web;
 #[cfg(any(
+    feature = "a2a",
     feature = "mesh",
+    feature = "tool-ast",
     feature = "tool-board",
     feature = "tool-browser",
     feature = "tool-dap",
-    feature = "tool-desktop",
+    feature = "tool-docs",
     feature = "tool-edit",
+    feature = "tool-eval",
     feature = "tool-files",
+    feature = "tool-forge",
+    feature = "tool-git",
+    feature = "tool-interact",
     feature = "tool-lsp",
     feature = "tool-mcp-bridge",
     feature = "tool-re-disasm",
@@ -41,15 +47,25 @@ use super::web;
     feature = "tool-web"
 ))]
 use super::workspace_handle::bind_workspace_handle;
-use super::{all_tool_infos, normalize_tool_pack_name};
+use super::{
+    all_tool_infos,
+    assembly_ext::{ExtensionPackContext, register_extension_pack},
+    normalize_tool_pack_name,
+};
 #[cfg(any(
+    feature = "a2a",
     feature = "mesh",
+    feature = "tool-ast",
     feature = "tool-board",
     feature = "tool-browser",
     feature = "tool-dap",
-    feature = "tool-desktop",
+    feature = "tool-docs",
     feature = "tool-edit",
+    feature = "tool-eval",
     feature = "tool-files",
+    feature = "tool-forge",
+    feature = "tool-git",
+    feature = "tool-interact",
     feature = "tool-lsp",
     feature = "tool-mcp-bridge",
     feature = "tool-re-disasm",
@@ -98,26 +114,11 @@ pub(crate) fn has_tool_pack(preset: &ToolPackPreset, pack: &str) -> bool {
 /// Compute expected static tool IDs for `preset` without side effects so workspace context
 /// discovery can render `# Tool Inventory` before provider construction.
 #[cfg(feature = "context-discovery")]
-#[cfg_attr(
-    not(any(
-        feature = "tool-files",
-        feature = "tool-edit",
-        feature = "tool-shell",
-        feature = "tool-lsp",
-        feature = "tool-dap",
-        feature = "tool-re-disasm",
-        feature = "tool-board",
-        feature = "tool-ssh",
-        feature = "tool-browser",
-        feature = "tool-desktop",
-        feature = "tool-web",
-        feature = "mesh"
-    )),
-    expect(unused_mut, reason = "no static tool packs are compiled in this build")
-)]
 pub(crate) fn planned_tool_ids(
     preset: &ToolPackPreset,
     expose_workspace_root: bool,
+    cfg: &OmsNextConfig,
+    automatic_approval: bool,
     #[cfg(feature = "mesh")] swarm_tools: &[Arc<dyn Tool>],
 ) -> Vec<String> {
     let mut ids = BTreeSet::new();
@@ -130,7 +131,7 @@ pub(crate) fn planned_tool_ids(
         {
             continue;
         }
-        if !expose_workspace_root && home_directory_notice(pack).is_some() {
+        if left_out_notice(pack, expose_workspace_root, cfg, automatic_approval).is_some() {
             continue;
         }
         match pack {
@@ -138,6 +139,9 @@ pub(crate) fn planned_tool_ids(
             "files" => {
                 ids.insert("read_file".to_owned());
                 ids.insert("list_dir".to_owned());
+                ids.insert("grep".to_owned());
+                ids.insert("glob".to_owned());
+                ids.insert("tree".to_owned());
             }
             #[cfg(feature = "tool-edit")]
             "edit" => {
@@ -171,11 +175,7 @@ pub(crate) fn planned_tool_ids(
             #[cfg(feature = "tool-browser")]
             "browser" => {
                 ids.insert("browser".to_owned());
-            }
-            #[cfg(feature = "tool-desktop")]
-            "desktop" => {
-                ids.insert("desktop_observe".to_owned());
-                ids.insert("desktop".to_owned());
+                ids.insert("browser_evaluate".to_owned());
             }
             #[cfg(feature = "tool-web")]
             "web" => {
@@ -188,7 +188,7 @@ pub(crate) fn planned_tool_ids(
                     ids.insert(tool.descriptor().tool_id);
                 }
             }
-            _ => {}
+            other => append_planned_ext_tool_ids(other, &mut ids),
         }
     }
     ids.into_iter().collect()
@@ -212,10 +212,16 @@ pub(crate) fn requested_tool_packs(
             "re-disasm",
             "ssh",
             "browser",
-            "desktop",
             "web",
             "mcp",
             "mesh",
+            "git",
+            "forge",
+            "ast",
+            "docs",
+            "eval",
+            "interact",
+            "a2a",
         ],
         ToolPackPreset::Custom(items) => {
             let mut seen = BTreeSet::new();
@@ -264,21 +270,54 @@ fn home_directory_notice(pack: &str) -> Option<&'static str> {
         "lsp" => Some("Skipped `lsp`: disabled while launched from `$HOME`."),
         "dap" => Some("Skipped `dap`: disabled while launched from `$HOME`."),
         "re-disasm" => Some("Skipped `re-disasm`: disabled while launched from `$HOME`."),
+        "git" => Some("Skipped `git`: disabled while launched from `$HOME`."),
+        "ast" => Some("Skipped `ast`: disabled while launched from `$HOME`."),
+        "docs" => Some("Skipped `docs`: disabled while launched from `$HOME`."),
+        "eval" => Some("Skipped `eval`: disabled while launched from `$HOME`."),
         _ => None,
     }
 }
 
+/// Why a session does not get `pack`, or `None` if it does.
+fn left_out_notice(
+    pack: &str,
+    expose_workspace_root: bool,
+    cfg: &OmsNextConfig,
+    automatic_approval: bool,
+) -> Option<&'static str> {
+    let has_restricted_paths = cfg
+        .restricted_paths
+        .iter()
+        .any(|path| !path.trim().is_empty());
+    if pack == "eval" && automatic_approval && has_restricted_paths {
+        // The runtime finds a restricted path in the arguments of a call, but not in program code.
+        return Some(
+            "Skipped `eval`: the config has `restricted_paths`, and with `--auto-approve` or `--yolo` nobody would see that code reads one of them.",
+        );
+    }
+    if expose_workspace_root {
+        return None;
+    }
+    home_directory_notice(pack)
+}
+
 /// Changes a tool before a session gets it.
-type Adapt<'a> = &'a (dyn Fn(Arc<dyn Tool>) -> Arc<dyn Tool> + Sync);
+pub(super) type Adapt<'a> = &'a (dyn Fn(Arc<dyn Tool>) -> Arc<dyn Tool> + Sync);
 
 #[cfg(any(
+    feature = "a2a",
     feature = "mesh",
+    feature = "tool-ast",
     feature = "tool-board",
     feature = "tool-browser",
     feature = "tool-dap",
-    feature = "tool-desktop",
+    feature = "tool-docs",
     feature = "tool-edit",
+    feature = "tool-eval",
     feature = "tool-files",
+    feature = "tool-forge",
+    feature = "tool-git",
+    feature = "tool-interact",
     feature = "tool-lsp",
     feature = "tool-mcp-bridge",
     feature = "tool-re-disasm",
@@ -286,7 +325,7 @@ type Adapt<'a> = &'a (dyn Fn(Arc<dyn Tool>) -> Arc<dyn Tool> + Sync);
     feature = "tool-ssh",
     feature = "tool-web"
 ))]
-fn register(
+pub(super) fn register(
     registry: &mut ToolRegistry,
     adapt: Adapt<'_>,
     name: &str,
@@ -325,7 +364,7 @@ fn register(
     )),
     expect(
         unused_variables,
-        reason = "only specific tool packs use session_store, session_id, parent_caps, data_dir, epochs, redactor, config, or automatic_approval"
+        reason = "only specific tool packs use session_store, session_id, parent_caps, data_dir, epochs, redactor, config, mode, or automatic_approval"
     )
 )]
 pub(crate) async fn assemble_tools(
@@ -359,6 +398,7 @@ pub(crate) async fn assemble_tools(
     let mut host = ToolHost::new();
     #[cfg_attr(
         not(any(
+            feature = "tool-browser",
             feature = "tool-dap",
             feature = "tool-lsp",
             feature = "tool-mcp-bridge"
@@ -373,6 +413,15 @@ pub(crate) async fn assemble_tools(
     let edit_requested = requested.contains(&"edit");
     #[cfg(feature = "tool-edit")]
     let edit_store = oms_tool_edit::EditStore::new();
+    #[cfg(feature = "tool-ssh")]
+    let shared_ssh_tool = requested.contains(&"ssh").then(|| {
+        Arc::new(oms_tool_ssh::SshTool::new(tool_config::ssh_config(
+            cfg,
+            workspace,
+            automatic_approval,
+            &mut skipped_notices,
+        )))
+    });
 
     let catalog = all_tool_infos();
     for pack in requested {
@@ -383,52 +432,30 @@ pub(crate) async fn assemble_tools(
             skipped_notices.push(format_enable_hint(missing.feature, missing.store_module_id));
             continue;
         }
-        if !expose_workspace_root {
-            if let Some(notice) = home_directory_notice(pack) {
-                skipped_notices.push(notice.to_owned());
-                continue;
-            }
+        if let Some(notice) = left_out_notice(pack, expose_workspace_root, cfg, automatic_approval)
+        {
+            skipped_notices.push(notice.to_owned());
+            continue;
         }
         match pack {
             #[cfg(feature = "tool-files")]
             "files" => {
-                let img_store = session_store.clone();
-                let img_scope = session_blob_scope(session_id);
-                let image_recorder: oms_tool_files::ImageBlobRecorder = Arc::new(
-                    move |expected_ref, _media_type, bytes| {
-                        let digest = ContentDigest::sha256_of(bytes);
-                        let stored_ref = img_store.store_blob_scoped(&img_scope, &digest, bytes)?;
-                        if &stored_ref != expected_ref {
-                            return Err(SdkError::InvalidArgument(format!(
-                                "stored image blob ref `{stored_ref}` did not match expected `{expected_ref}`"
-                            )));
-                        }
-                        Ok(())
+                register_files_pack(
+                    &mut registry,
+                    adapt,
+                    &FilesPackContext {
+                        session_store,
+                        session_id,
+                        #[cfg(feature = "context-discovery")]
+                        context_uri_resolver: context_uri_resolver.as_ref(),
+                        #[cfg(feature = "tool-edit")]
+                        edit_requested,
+                        #[cfg(feature = "tool-edit")]
+                        edit_store: &edit_store,
+                        #[cfg(feature = "tool-ssh")]
+                        ssh_tool: shared_ssh_tool.as_ref(),
                     },
-                );
-                let read_tool = oms_tool_files::ObservableReadFileTool::new()
-                    .with_image_blob_recorder(image_recorder);
-                #[cfg(feature = "tool-edit")]
-                let read_tool = if edit_requested {
-                    // An edit must name lines that the model has read.
-                    let reads = edit_store.clone();
-                    read_tool
-                        .with_default_hashline(true)
-                        .with_observer(Arc::new(move |path, lf_text, displayed| {
-                            reads.record_read(path, lf_text, displayed);
-                        }))
-                } else {
-                    read_tool
-                };
-                #[cfg(feature = "context-discovery")]
-                let read_tool = if let Some(resolver) = &context_uri_resolver {
-                    read_tool.with_uri_resolver(Arc::clone(resolver))
-                } else {
-                    read_tool
-                };
-                register(&mut registry, adapt, "read_file", Arc::new(read_tool))?;
-                let list_tool = Arc::new(oms_tool_files::ListDirTool);
-                register(&mut registry, adapt, "list_dir", list_tool)?;
+                )?;
             }
             #[cfg(feature = "tool-edit")]
             "edit" => {
@@ -496,13 +523,10 @@ pub(crate) async fn assemble_tools(
             }
             #[cfg(feature = "tool-ssh")]
             "ssh" => {
-                let ssh_tool = oms_tool_ssh::SshTool::new(tool_config::ssh_config(
-                    cfg,
-                    workspace,
-                    automatic_approval,
-                    &mut skipped_notices,
-                ));
-                register(&mut registry, adapt, "ssh", Arc::new(ssh_tool))?;
+                if let Some(ssh_tool) = shared_ssh_tool.as_ref() {
+                    let cloned = Arc::clone(ssh_tool);
+                    register(&mut registry, adapt, "ssh", cloned)?;
+                }
             }
             #[cfg(feature = "tool-browser")]
             "browser" => {
@@ -510,38 +534,24 @@ pub(crate) async fn assemble_tools(
                     .ok()
                     .map(|value| value.trim().to_owned())
                     .filter(|value| !value.is_empty());
-                if let Some(url) = cdp_url {
-                    let browser_tool = tool_config::browser_tool(
-                        cfg,
-                        url,
-                        automatic_approval,
-                        &mut skipped_notices,
-                    );
-                    register(&mut registry, adapt, "browser", Arc::new(browser_tool))?;
-                } else {
-                    skipped_notices.push(
-                        "Skipped `browser` tool: set `OMS_BROWSER_CDP_URL` (e.g. `ws://127.0.0.1:9222/devtools/browser`) to attach a CDP browser."
-                            .to_owned(),
-                    );
-                }
-            }
-            #[cfg(feature = "tool-desktop")]
-            "desktop" => {
-                let supervisor = Arc::new(std::sync::Mutex::new(
-                    oms_tool_desktop::DesktopSupervisor::new(
-                        oms_tool_desktop::VirtualLinuxDesktopBackend::default(),
-                    ),
-                ));
-                let observe_tool =
-                    oms_tool_desktop::DesktopObserveTool::new(Arc::clone(&supervisor));
-                let desktop_tool = oms_tool_desktop::DesktopTool::from_supervisor(supervisor);
+                let (browser_tool, eval_tool, supervisor) = tool_config::browser_tools(
+                    cfg,
+                    cdp_url,
+                    expose_workspace_root.then_some(workspace),
+                    data_dir,
+                    automatic_approval,
+                    &mut skipped_notices,
+                );
+                processes.watch_browser(supervisor);
+                let browser_tool = browser_tool
+                    .with_image_recorder(Arc::new(image_recorder(session_store, session_id)));
+                register(&mut registry, adapt, "browser", Arc::new(browser_tool))?;
                 register(
                     &mut registry,
                     adapt,
-                    "desktop_observe",
-                    Arc::new(observe_tool),
+                    oms_tool_browser::BROWSER_EVALUATE_TOOL_ID,
+                    Arc::new(eval_tool),
                 )?;
-                register(&mut registry, adapt, "desktop", Arc::new(desktop_tool))?;
             }
             #[cfg(feature = "tool-web")]
             "web" => {
@@ -581,7 +591,19 @@ pub(crate) async fn assemble_tools(
                     register(&mut registry, adapt, &name, Arc::clone(tool))?;
                 }
             }
-            _ => {}
+            other => register_extension_pack(
+                other,
+                &mut registry,
+                adapt,
+                ExtensionPackContext {
+                    workspace,
+                    data_dir,
+                    auth_domain,
+                    epochs,
+                    redactor,
+                    skipped_notices: &mut skipped_notices,
+                },
+            )?,
         }
     }
 

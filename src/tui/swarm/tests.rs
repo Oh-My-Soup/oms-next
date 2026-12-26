@@ -493,7 +493,18 @@ async fn a_subagent_of_another_machine_only_reads() {
     let scout = model.requests_of("Scout").pop().unwrap();
     let mut tools = scout.tools();
     tools.sort_unstable();
-    assert_eq!(tools, ["list_dir", "mesh", "read_file", "swarm"]);
+    assert_eq!(
+        tools,
+        [
+            "glob",
+            "grep",
+            "list_dir",
+            "mesh",
+            "read_file",
+            "swarm",
+            "tree"
+        ]
+    );
     let outputs = scout.outputs();
     for (index, refusal) in [
         // Nobody is asked here, so the answer is no.

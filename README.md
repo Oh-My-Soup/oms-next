@@ -22,11 +22,12 @@ Requires Rust 1.100.1. On Windows you also need the C++ build tools of Visual St
 
 ```bash
 for repo in oms-next oms-contracts oms-engine oms-platform \
-  oms-auth oms-context-discovery \
+  oms-auth oms-context-discovery oms-secrets oms-worktree oms-stats oms-session-ops \
   oms-provider-{openai,anthropic,google,bedrock,ollama,azure,vertex,openrouter,xai,copilot} \
-  oms-tool-{files,edit,shell,board,mcp-bridge,lsp,dap,re-disasm,ssh,browser,desktop,web} oms-mesh \
+  oms-tool-{files,edit,shell,board,mcp-bridge,lsp,dap,re-disasm,ssh,browser,desktop,web,git,forge,ast,docs,eval,interact} \
+  oms-a2a oms-mesh \
   oms-memory-mnemopi oms-observer-observational oms-middleware-core \
-  oms-frontend-{tui,acp}; do
+  oms-frontend-{tui,acp,rpc}; do
   git clone "https://github.com/Oh-My-Soup/$repo"
 done
 cd oms-next
@@ -100,22 +101,33 @@ Use the alias with `oms-next module enable` or the `--modules` option of the ins
 | `edit` | [oms-tool-edit](https://github.com/Oh-My-Soup/oms-tool-edit) | Edit files, after a check that the agent knows their current content |
 | `shell` | [oms-tool-shell](https://github.com/Oh-My-Soup/oms-tool-shell) | Run shell commands in the workspace |
 | `board` | [oms-tool-board](https://github.com/Oh-My-Soup/oms-tool-board) | Task tracker (beads) and shared board for agents |
-| `mcp` | [oms-tool-mcp-bridge](https://github.com/Oh-My-Soup/oms-tool-mcp-bridge) | MCP client library, adds no tools to a session yet |
+| `mcp` | [oms-tool-mcp-bridge](https://github.com/Oh-My-Soup/oms-tool-mcp-bridge) | Tools of the [MCP servers](docs/cli.md#mcp-servers-mcp) that you configure |
 | `lsp` | [oms-tool-lsp](https://github.com/Oh-My-Soup/oms-tool-lsp) | Code intelligence from the [language servers](docs/cli.md#language-servers-and-debug-adapters) in your config |
 | `dap` | [oms-tool-dap](https://github.com/Oh-My-Soup/oms-tool-dap) | Debugging through the [debug adapters](docs/cli.md#language-servers-and-debug-adapters) in your config |
 | `re-disasm` | [oms-tool-re-disasm](https://github.com/Oh-My-Soup/oms-tool-re-disasm) | Binary analysis and disassembly |
 | `ssh` | [oms-tool-ssh](https://github.com/Oh-My-Soup/oms-tool-ssh) | Remote commands over SSH, on hosts in your `known_hosts` |
-| `browser` | [oms-tool-browser](https://github.com/Oh-My-Soup/oms-tool-browser) | Browser automation, needs `OMS_BROWSER_CDP_URL` |
-| `desktop` | [oms-tool-desktop](https://github.com/Oh-My-Soup/oms-tool-desktop) | Desktop control against an in-memory simulator |
-| `web` | [oms-tool-web](https://github.com/Oh-My-Soup/oms-tool-web) | SSRF-safe URL fetch and brokered multi-provider web search |
+| `browser` | [oms-tool-browser](https://github.com/Oh-My-Soup/oms-tool-browser) | Browser automation. Starts an installed Chrome, Chromium or Edge, or uses the one at `OMS_BROWSER_CDP_URL` |
+| `web` | [oms-tool-web](https://github.com/Oh-My-Soup/oms-tool-web) | Fetch URLs and search the web |
+| `git` | [oms-tool-git](https://github.com/Oh-My-Soup/oms-tool-git) | Tool for Git and Jujutsu, and the [`commit`](docs/cli.md#git) command |
+| `forge` | [oms-tool-forge](https://github.com/Oh-My-Soup/oms-tool-forge) | Issues, pull requests, files and CI on GitHub and GitLab (`github`, `gitlab`) |
+| `ast` | [oms-tool-ast](https://github.com/Oh-My-Soup/oms-tool-ast) | Search and rewrite code by its syntax (`ast_grep`, `ast_edit`) |
+| `docs` | [oms-tool-docs](https://github.com/Oh-My-Soup/oms-tool-docs) | Read archives, Office files, SQLite, JSON, YAML and TOML, and the metadata of media files |
+| `eval` | [oms-tool-eval](https://github.com/Oh-My-Soup/oms-tool-eval) | Evaluate expressions, and run Python and JavaScript in a sandbox. On Windows only expressions |
+| `interact` | [oms-tool-interact](https://github.com/Oh-My-Soup/oms-tool-interact) | Task list of the session (`todo`) |
+| `a2a` | [oms-a2a](https://github.com/Oh-My-Soup/oms-a2a) | Talk to other agents with the Agent2Agent protocol (A2A v1.0.1 and v0.3.0), as a tool and with the [`a2a`](docs/cli.md#other-commands) command |
 | `mesh` | [oms-mesh](https://github.com/Oh-My-Soup/oms-mesh) | [Subagents](docs/cli.md#subagents) that work beside the agent and talk to each other, also on [other machines](docs/cli.md#other-machines) |
+| `worktree` | [oms-worktree](https://github.com/Oh-My-Soup/oms-worktree) | Git worktrees and copies of a workspace, with the [`worktree`](docs/cli.md#git) command |
 | `auth` | [oms-auth](https://github.com/Oh-My-Soup/oms-auth) | Encrypted credential store (`agent.db`) and multi-account OAuth/API-key pool |
+| `secrets` | [oms-secrets](https://github.com/Oh-My-Soup/oms-secrets) | Encrypted store for named secrets, and a scanner for leaked credentials. Sessions do not use the stored secrets, and mask nothing with this module |
 | `context` | [oms-context-discovery](https://github.com/Oh-My-Soup/oms-context-discovery) | VCS-bounded `AGENTS.md`, skills, rules, and cache-split system prompts |
 | `mnemopi` | [oms-memory-mnemopi](https://github.com/Oh-My-Soup/oms-memory-mnemopi) | Local memory with ranked recall |
 | `observational` | [oms-observer-observational](https://github.com/Oh-My-Soup/oms-observer-observational) | Session events over WebSocket, set `OMS_OBSERVER_WS_URL` to a `ws://` address |
-| `middleware` | [oms-middleware-core](https://github.com/Oh-My-Soup/oms-middleware-core) | Tool gating in plan and explore modes |
+| `stats` | [oms-stats](https://github.com/Oh-My-Soup/oms-stats) | Token counter ([`toks`](docs/cli.md#other-commands)) |
+| `middleware` | [oms-middleware-core](https://github.com/Oh-My-Soup/oms-middleware-core) | Tool gating in plan and explore modes, context compaction with `/shake`, TTSR rules, and diagnostics after edits |
+| `session-ops` | [oms-session-ops](https://github.com/Oh-My-Soup/oms-session-ops) | Convert, export, anonymize and search [transcripts](docs/cli.md#transcripts), write service files, and check for updates |
 | `tui` | [oms-frontend-tui](https://github.com/Oh-My-Soup/oms-frontend-tui) | Terminal UI, enabled by default |
 | `acp` | [oms-frontend-acp](https://github.com/Oh-My-Soup/oms-frontend-acp) | Agent Client Protocol server for editors |
+| `rpc` | [oms-frontend-rpc](https://github.com/Oh-My-Soup/oms-frontend-rpc) | JSON-line server for programs that embed OMS |
 
 ### Sandboxing and credentials
 
