@@ -957,3 +957,151 @@ async fn proactive_oauth_refresh_503_keeps_using_unexpired_token_while_revoked_g
     drop(registered);
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test]
+async fn oauth_broker_execute_http_pinned_forwards_and_refreshes_token() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let endpoint = format!("http://{addr}/v1/messages");
+
+    let server = tokio::spawn(async move {
+        let mut seen_auth_headers = Vec::new();
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 8192 {
+                let read = socket.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..read]);
+            }
+            let raw = String::from_utf8_lossy(&buf);
+            let auth_line = raw
+                .lines()
+                .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            seen_auth_headers.push(auth_line);
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        }
+        seen_auth_headers
+    });
+
+    let dir = temp_dir("oauth-refresh-pinned");
+    let ws = dir.join("workspace");
+    let data = dir.join("data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&data).unwrap();
+
+    let initial_token = "tok-pinned-initial-1111111111";
+    let refreshed_token = "tok-pinned-fresh-2222222222";
+    let future_ms = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+        + 3_600_000;
+
+    let store = open_credential_store(&data, Some(&ws)).unwrap();
+    let initial_oauth = OAuthTokenSecret::new(SecretString::new(initial_token).unwrap())
+        .with_refresh_token(SecretString::new("refresh-pinned-1").unwrap())
+        .with_expires_at_unix_ms(future_ms);
+    let meta = store
+        .upsert_credential(
+            &ProviderId::anthropic(),
+            &CredentialSecret::oauth(initial_oauth),
+            false,
+        )
+        .unwrap();
+    drop(store);
+
+    let mock_oauth = Arc::new(MockOAuthTransport::new(vec![MockOAuthTransport::json_ok(
+        &serde_json::json!({
+            "access_token": refreshed_token,
+            "refresh_token": "refresh-pinned-2",
+            "expires_in": 3600
+        }),
+    )]));
+
+    let epochs = LiveEpochFence::initial();
+    let scoped = Arc::new(ScopedHttpCredentialBroker::new(epochs.clone()).unwrap());
+    let origin = canonical_origin(&Url::parse(&endpoint).unwrap()).unwrap();
+    let spec = BrokerRegistrationSpec::bearer("oms/provider-anthropic", vec![origin])
+        .with_allowed_path_prefixes(vec!["/v1/messages".to_owned()])
+        .with_allowed_methods(vec!["POST".to_owned()])
+        .with_max_redirect_policy(RedirectPolicy::DenyAll)
+        .with_oauth_header("authorization", Some("Bearer "));
+
+    let registered = select_and_register_for_provider_id_with_transport(
+        &data,
+        Some(&ws),
+        &ProviderId::anthropic(),
+        SessionId::new(12),
+        "claude-sonnet-4-6",
+        spec,
+        scoped,
+        Some(mock_oauth.clone()),
+    )
+    .await
+    .unwrap()
+    .expect("expected OAuth credential");
+
+    let current = epochs.current();
+    let make_req = || HttpBrokerRequest {
+        method: "POST".to_owned(),
+        url: endpoint.clone(),
+        headers: BTreeMap::new(),
+        body: Vec::new(),
+        secret_handle: Some(registered.handle.secret_handle.clone()),
+        credential_header: Some("authorization".to_owned()),
+        credential_prefix: Some("Bearer ".to_owned()),
+        credential_scope: Some(CredentialScope {
+            provider_instance: "oms/provider-anthropic".to_owned(),
+            account: registered.handle.account_affinity.clone(),
+        }),
+        redirect_policy: RedirectPolicy::DenyAll,
+        timeout_ms: 5_000,
+        lease_epoch: current.lease_epoch,
+        policy_epoch: current.policy_epoch,
+        capability_epoch: current.capability_epoch,
+    };
+
+    let resp1 = registered
+        .broker
+        .execute_http_pinned(make_req(), &[addr])
+        .await
+        .unwrap();
+    assert_eq!(resp1.status, 200);
+
+    // Expire the stored token and confirm execute_http_pinned rotates it transparently.
+    let store2 = open_credential_store(&data, Some(&ws)).unwrap();
+    let expiring_oauth = OAuthTokenSecret::new(SecretString::new(initial_token).unwrap())
+        .with_refresh_token(SecretString::new("refresh-pinned-1").unwrap())
+        .with_expires_at_unix_ms(1);
+    store2
+        .update_credential_secret(meta.id, &CredentialSecret::oauth(expiring_oauth))
+        .unwrap();
+    drop(store2);
+
+    let resp2 = registered
+        .broker
+        .execute_http_pinned(make_req(), &[addr])
+        .await
+        .unwrap();
+    assert_eq!(resp2.status, 200);
+
+    let headers = server.await.unwrap();
+    assert_eq!(headers.len(), 2);
+    assert!(headers[0].contains(initial_token), "{:?}", headers[0]);
+    assert!(headers[1].contains(refreshed_token), "{:?}", headers[1]);
+    assert_eq!(mock_oauth.seen_urls.lock().unwrap().len(), 1);
+
+    drop(registered);
+    fs::remove_dir_all(&dir).unwrap();
+}

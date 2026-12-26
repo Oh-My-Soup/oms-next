@@ -477,6 +477,15 @@ impl HttpCredentialBroker for OAuthRefreshingBroker {
         self.inner.execute_http(req).await
     }
 
+    async fn execute_http_pinned(
+        &self,
+        req: HttpBrokerRequest,
+        pinned_addrs: &[std::net::SocketAddr],
+    ) -> Result<HttpBrokerResponse, SdkError> {
+        let req = self.rewrite_request(req).await?;
+        self.inner.execute_http_pinned(req, pinned_addrs).await
+    }
+
     async fn execute_http_stream(
         &self,
         req: HttpBrokerRequest,
