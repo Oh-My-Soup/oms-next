@@ -147,20 +147,29 @@ The runtime uses small kernels checked with Verus. See [oms-engine](https://gith
 - [Terminal UI](docs/tui.md)
 - [Coding standards (RFC-0002)](docs/RFC-0002.md)
 - [Governance and pull requests (RFC-0003)](docs/RFC-0003.md)
+- [Cross-repository revisions](docs/revisions.md)
+- [Performance measurement](docs/performance.md)
 
 ## Development
 
 Requires Rust 1.100.1. Clone the repos listed under [Install](#install) next to this repo.
 
+`oms-revisions.lock` pins the sibling repositories used by integration CI and releases. Validate a local sibling checkout before testing:
+
+```bash
+scripts/revisions.sh verify ..
+```
+
 ```bash
 cargo test
 ```
 
-Besides `oms-next`, the workspace has one crate:
+Besides `oms-next`, the workspace has support crates:
 
 | Crate | Purpose |
 | --- | --- |
 | `oms-e2e-acceptance` | End-to-end tests across the engine, both command line tools and the modules |
+| `oms-perf` | Deterministic local performance workloads and machine-readable comparison results |
 
 The end-to-end tests also need [oms-store-dev](https://github.com/Oh-My-Soup/oms-store-dev) next to this repo, and the WebAssembly target:
 

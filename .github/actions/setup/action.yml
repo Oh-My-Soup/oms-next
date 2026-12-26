@@ -38,27 +38,26 @@ runs:
           done
         }
 
-        # A sibling branch with the same name wins, so a change across repos is tested together.
-        # For a tag only a tag counts, because anybody with write access can push a branch of that name.
+        # A same-named organization branch may override the locked fallback for a coordinated PR.
+        # Tags always use an explicit token revision (or the same tag for legacy unpinned callers).
         same_name="refs/heads/$BRANCH"
-        if [[ "$GITHUB_REF_TYPE" == tag ]]; then same_name="$GITHUB_REF"; fi
 
         for sibling in $SIBLINGS; do
           name="${sibling%@*}"
           url="https://github.com/$OWNER/$name"
-          if [[ "$sibling" == *@* ]]; then
-            ref="${sibling#*@}"
-          else
-            ref="$same_name"
-            if [[ "$ref" != refs/heads/main ]]; then
-              status=0
-              retry git ls-remote --exit-code "$url" "$ref" >/dev/null || status=$?
-              case "$status" in
-                0) ;;
-                2) ref=refs/heads/main ;;
-                *) exit "$status" ;;
-              esac
-            fi
+          fallback=refs/heads/main
+          if [[ "$sibling" == *@* ]]; then fallback="${sibling#*@}"; fi
+          if [[ "$GITHUB_REF_TYPE" == tag && "$sibling" != *@* ]]; then fallback="$GITHUB_REF"; fi
+          ref="$fallback"
+
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_REF_TYPE" != tag && "$same_name" != refs/heads/main ]]; then
+            status=0
+            retry git ls-remote --exit-code "$url" "$same_name" >/dev/null || status=$?
+            case "$status" in
+              0) ref="$same_name" ;;
+              2) ;;
+              *) exit "$status" ;;
+            esac
           fi
           git init --quiet "$name"
           retry git -C "$name" fetch --quiet --depth 1 "$url" "$ref"

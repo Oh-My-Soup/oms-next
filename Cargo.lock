@@ -2540,6 +2540,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "oms-perf"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "oms-contracts",
+ "oms-redaction-kernel",
+ "oms-sdk",
+ "oms-storage-sqlite",
+ "semver",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "oms-platform-fs-safe"
 version = "0.1.0"
 dependencies = [

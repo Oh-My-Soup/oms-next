@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/oms-e2e-acceptance"]
+members = ["crates/oms-e2e-acceptance", "crates/oms-perf"]
 resolver = "2"
 
 [package]
