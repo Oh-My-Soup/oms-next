@@ -20,9 +20,9 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
 
-# `LINUX_X64_RUNNER` and `WINDOWS_X64_RUNNER` are variables of the organization or the repo with the
-# labels of our own runners. Without them, GitHub runs these jobs. The code of a fork always stays on
-# the runners of GitHub.
+# `LINUX_X64_RUNNER`, `WINDOWS_X64_RUNNER` and `MACOS_ARM64_RUNNER` are variables of the organization
+# or the repo with the labels of other runners. Without them, GitHub runs these jobs. The code of a
+# fork always stays on the runners of GitHub.
 jobs:
   format:
     name: Format
@@ -60,7 +60,8 @@ jobs:
             runner: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
           - { name: Linux ARM64, runner: ubuntu-24.04-arm }
           - { name: macOS x64, runner: macos-26-intel }
-          - { name: macOS ARM64, runner: macos-26 }
+          - name: macOS ARM64
+            runner: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'macos-26' || vars.MACOS_ARM64_RUNNER || 'macos-26' }}
           - name: Windows x64
             runner: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'windows-2025' || vars.WINDOWS_X64_RUNNER || 'windows-2025' }}
           - { name: Windows ARM64, runner: windows-11-arm }
