@@ -24,6 +24,25 @@ use super::{
 };
 use crate::config::OmsResult;
 
+fn configured_catalog_vision(model_id: &str) -> Option<bool> {
+    oms_model_catalog::bundled_catalog()
+        .find_model_for_request("ollama", model_id)
+        .map(oms_model_catalog::CatalogModel::supports_vision)
+}
+
+fn authenticated_ollama_paths(chat_endpoint: &Url) -> Vec<String> {
+    let chat_path = chat_endpoint.path();
+    if !chat_path.starts_with('/') || chat_path.is_empty() {
+        return Vec::new();
+    }
+
+    let mut paths = vec![chat_path.to_owned()];
+    if let Some(prefix) = chat_path.strip_suffix("/api/chat") {
+        paths.push(format!("{prefix}/api/show"));
+    }
+    paths
+}
+
 pub(super) fn build_ollama_provider(
     spec: &ResolvedProviderSpec,
     epochs: LiveEpochFence,
@@ -43,6 +62,9 @@ pub(super) fn build_ollama_provider(
         affinity.clone(),
     )
     .with_redirect_policy(RedirectPolicy::DenyAll);
+    if let Some(supports_vision) = configured_catalog_vision(&spec.model_id) {
+        cfg = cfg.with_supports_vision(supports_vision);
+    }
 
     if let Some(sys) = system_instructions {
         cfg = cfg.with_system_override(sys);
@@ -73,11 +95,7 @@ pub(super) fn build_ollama_provider(
                     hide_url_secrets(&cfg.endpoint_url)
                 )
             })?;
-            let allowed_paths = if parsed.path().starts_with('/') && !parsed.path().is_empty() {
-                vec![parsed.path().to_owned()]
-            } else {
-                Vec::new()
-            };
+            let allowed_paths = authenticated_ollama_paths(&parsed);
             let http_broker = build_http_broker(
                 epochs.clone(),
                 &redactor,
@@ -121,4 +139,36 @@ pub(super) fn build_ollama_provider(
         redactor,
         capabilities,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use url::Url;
+
+    use super::{authenticated_ollama_paths, configured_catalog_vision};
+
+    #[test]
+    fn bundled_ollama_capabilities_are_applied_only_to_known_models() {
+        assert_eq!(configured_catalog_vision("gemma3"), Some(true));
+        assert_eq!(configured_catalog_vision("qwen3:32b"), Some(false));
+        assert_eq!(configured_catalog_vision("private-model:latest"), None);
+    }
+
+    #[test]
+    fn authenticated_scope_includes_chat_and_show_at_the_same_base_path() {
+        let endpoint = Url::parse("https://ollama.example/proxy/api/chat").unwrap();
+        assert_eq!(
+            authenticated_ollama_paths(&endpoint),
+            vec!["/proxy/api/chat".to_owned(), "/proxy/api/show".to_owned()]
+        );
+    }
+
+    #[test]
+    fn authenticated_scope_does_not_add_show_for_non_chat_paths() {
+        let endpoint = Url::parse("https://ollama.example/proxy/not-chat").unwrap();
+        assert_eq!(
+            authenticated_ollama_paths(&endpoint),
+            vec!["/proxy/not-chat".to_owned()]
+        );
+    }
 }

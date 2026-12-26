@@ -69,14 +69,18 @@ all-providers = [
     "provider-vertex",
     "provider-xai",
 ]
-provider-openai = ["dep:oms-model-catalog", "dep:oms-provider-openai"]
+provider-openai = [
+    "dep:oms-model-catalog",
+    "dep:oms-provider-openai",
+    "oms-model-catalog/provider-building",
+]
 provider-anthropic = ["dep:oms-provider-anthropic"]
 provider-google = ["dep:oms-provider-google"]
 provider-bedrock = ["dep:oms-provider-bedrock"]
-provider-ollama = ["dep:oms-provider-ollama"]
+provider-ollama = ["dep:oms-model-catalog", "dep:oms-provider-ollama"]
 provider-azure = ["dep:oms-provider-azure"]
 provider-vertex = ["dep:oms-provider-vertex"]
-provider-openrouter = ["dep:oms-provider-openrouter"]
+provider-openrouter = ["dep:oms-model-catalog", "dep:oms-provider-openrouter"]
 provider-xai = ["dep:oms-provider-xai"]
 provider-copilot = ["auth", "dep:oms-provider-copilot"]
 
@@ -158,7 +162,7 @@ oms-runtime = { path = "../oms-engine/crates/oms-runtime" }
 oms-admin = { path = "../oms-engine/crates/oms-admin" }
 
 # Optional Providers (1 independent repo per provider)
-oms-model-catalog = { path = "../oms-engine/crates/oms-model-catalog", optional = true }
+oms-model-catalog = { path = "../oms-engine/crates/oms-model-catalog", optional = true, default-features = false }
 oms-provider-openai = { path = "../oms-provider-openai", optional = true }
 oms-provider-anthropic = { path = "../oms-provider-anthropic", optional = true }
 oms-provider-google = { path = "../oms-provider-google", optional = true }
