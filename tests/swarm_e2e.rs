@@ -566,7 +566,11 @@ fn problems_at_the_end_of_a_subagent_are_reported() {
                 (None, 0) => add("Scout", "Look."),
                 (None, 1) => wait_for("Scout"),
                 (None, 2) => Reply::call("swarm", json!({"op": "kill", "member": "Scout"})),
-                (None, count) if count < 14 && !has_read(request, NOTICE) => wait_a_bit(),
+                // Windows needs two seconds to refuse a connection, and nobody is left to wait for.
+                (None, count) if count < 14 && !has_read(request, NOTICE) => {
+                    std::thread::sleep(Duration::from_secs(1));
+                    wait_a_bit()
+                }
                 (None, _) => Reply::Text(has_read(request, NOTICE).to_string()),
             },
         );
