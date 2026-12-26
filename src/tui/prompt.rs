@@ -1,4 +1,4 @@
-//! Runs one user prompt as a turn.
+//! Runs one user prompt as a turn, or the last turn again.
 
 use std::{
     future::pending,
@@ -37,12 +37,88 @@ async fn wait_for_turn_cancel(
     pending::<()>().await;
 }
 
+/// How the runtime begins the error for a retry in a session without a prompt.
+const NOTHING_TO_RETRY: &str = "cannot retry_last_turn";
+
+/// What the model works on in a turn.
+pub(super) enum TurnInput {
+    Prompt(String),
+    /// What the last turn worked on.
+    Retry,
+}
+
+/// Why the last turn does not run again as it was.
+enum RefusedRetry {
+    /// The session has no prompt, for example because the first one was never stored.
+    NoTurn,
+    /// The turn may have changed something already.
+    Unsafe { reason: String, prompt: String },
+}
+
+/// Run one turn. Returns whether the program is ending.
+pub(super) async fn handle_turn(
+    state: &mut TuiWorkerState,
+    input: TurnInput,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    const CODE: &str = "RETRY";
+    let Err(refused) = run_turn(state, input, shutdown_rx).await else {
+        return *shutdown_rx.borrow();
+    };
+    let stored = match refused {
+        RefusedRetry::NoTurn => None,
+        RefusedRetry::Unsafe { reason, prompt } => {
+            let text = format!(
+                "The last turn cannot be repeated as it was: {}. Its prompt runs again as a new turn.",
+                state.redact(&reason)
+            );
+            state.ui.info(CODE, text).await;
+            Some(prompt)
+        }
+    };
+    // Behind the stored prompt there can be messages of other agents, which the model has read.
+    let Some(prompt) = state.last_user_prompt.clone().or(stored) else {
+        let text = "There is no previous prompt in this session to retry.";
+        state.ui.info(CODE, text).await;
+        return *shutdown_rx.borrow();
+    };
+    handle_user_prompt(state, prompt, shutdown_rx).await
+}
+
 /// Run one prompt. Returns whether the program is ending.
 pub(super) async fn handle_user_prompt(
     state: &mut TuiWorkerState,
     prompt: String,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> bool {
+    // Only a retry can be refused.
+    run_turn(state, TurnInput::Prompt(prompt), shutdown_rx)
+        .await
+        .ok();
+    *shutdown_rx.borrow()
+}
+
+/// The runtime refuses a retry before it starts a turn, so the interface has not seen one.
+fn refusal(error: &RuntimeError) -> Option<RefusedRetry> {
+    match error {
+        RuntimeError::RetryRefused { reason, prompt } => Some(RefusedRetry::Unsafe {
+            reason: reason.clone(),
+            prompt: prompt.clone(),
+        }),
+        RuntimeError::InvalidArgument(reason) if reason.starts_with(NOTHING_TO_RETRY) => {
+            Some(RefusedRetry::NoTurn)
+        }
+        _ => None,
+    }
+}
+
+/// Run a turn and show how it goes. The user can cancel it. An error only says that a retry did not
+/// start, because the interface shows every other one.
+async fn run_turn(
+    state: &mut TuiWorkerState,
+    input: TurnInput,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> Result<(), RefusedRetry> {
     let Some(live) = state.active.as_mut() else {
         let reason = state
             .offline_reason
@@ -62,7 +138,7 @@ pub(super) async fn handle_user_prompt(
                 }))
                 .await;
         }
-        return false;
+        return Ok(());
     };
 
     let started = Instant::now();
@@ -72,7 +148,7 @@ pub(super) async fn handle_user_prompt(
     metrics.reset_for_turn();
 
     // Wire cooperative `CancelSignal` so `Esc` and shutdown cancel cleanly without dropping
-    // `coordinator.run_turn_cancellable` mid-flight across SQLite commits.
+    // the turn mid-flight across SQLite commits.
     let (cancel_tx, cancel_signal) = CancelSignal::channel();
     let mut cancel_shutdown_rx = shutdown_rx.clone();
     let mut turn_cancel_rx = state.turn_cancel_rx.clone();
@@ -87,8 +163,19 @@ pub(super) async fn handle_user_prompt(
         cancel_tx.send_replace(true);
     });
 
-    let turn_res = live.stack.run_turn(&prompt, cancel_signal).await;
+    let turn_res = match &input {
+        TurnInput::Prompt(prompt) => live.stack.run_turn(prompt, cancel_signal).await,
+        TurnInput::Retry => {
+            let coordinator = &mut live.stack.coordinator;
+            coordinator.retry_last_turn_cancellable(cancel_signal).await
+        }
+    };
     cancel_watcher.abort();
+    if matches!(input, TurnInput::Retry) {
+        if let Some(refused) = turn_res.as_ref().err().and_then(refusal) {
+            return Err(refused);
+        }
+    }
 
     match turn_res {
         Ok(summary) => {
@@ -191,8 +278,7 @@ pub(super) async fn handle_user_prompt(
             }
         }
     }
-
-    *shutdown_rx.borrow()
+    Ok(())
 }
 
 #[cfg(test)]

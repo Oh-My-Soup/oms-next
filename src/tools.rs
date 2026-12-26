@@ -26,14 +26,11 @@ mod ssh_uri;
 mod web;
 #[cfg(any(
     feature = "a2a",
-    feature = "async-jobs",
     feature = "mesh",
-    feature = "middleware-advanced",
     feature = "tool-ast",
     feature = "tool-board",
     feature = "tool-browser",
     feature = "tool-dap",
-    feature = "tool-desktop",
     feature = "tool-docs",
     feature = "tool-edit",
     feature = "tool-eval",
@@ -71,10 +68,8 @@ pub(crate) use self::{
 pub(crate) use self::{board_identity::BoardIdentity, signed_board::sign_board};
 
 /// Names of the tools that the packs below can register.
-pub(crate) const BUILT_IN_TOOL_IDS: [&str; 44] = [
+pub(crate) const BUILT_IN_TOOL_IDS: [&str; 32] = [
     "a2a",
-    "advise",
-    "ask",
     "ast_edit",
     "ast_grep",
     "beads",
@@ -82,8 +77,6 @@ pub(crate) const BUILT_IN_TOOL_IDS: [&str; 44] = [
     "browser",
     "browser_evaluate",
     "debug",
-    "desktop",
-    "desktop_observe",
     "disasm",
     "edit",
     "eval",
@@ -92,29 +85,21 @@ pub(crate) const BUILT_IN_TOOL_IDS: [&str; 44] = [
     "github",
     "gitlab",
     "glob",
-    "goal",
     "grep",
-    "learn",
     "list_dir",
     "lsp",
-    "manage_skill",
     "mesh",
-    "notes",
     "read_archive",
+    "read_document",
     "read_file",
     "read_json",
     "read_media_meta",
-    "read_pdf",
     "read_sqlite",
     "shell",
     "ssh",
     "swarm",
     "todo",
     "tree",
-    "vibe_assign",
-    "vibe_review",
-    "vibe_status",
-    "wait",
     "web_search",
 ];
 
@@ -129,7 +114,7 @@ pub struct ToolPackInfo {
     pub description: &'static str,
 }
 
-/// Complete catalog of all 21 opt-in tool packs with compile-time presence flags.
+/// Complete catalog of all 19 opt-in tool packs with compile-time presence flags.
 pub fn all_tool_infos() -> Vec<ToolPackInfo> {
     vec![
         ToolPackInfo {
@@ -203,13 +188,6 @@ pub fn all_tool_infos() -> Vec<ToolPackInfo> {
             description: "Origin-gated headless CDP browser automation",
         },
         ToolPackInfo {
-            short_name: "desktop",
-            feature: "tool-desktop",
-            store_module_id: Some("oms/tool-desktop"),
-            compiled: cfg!(feature = "tool-desktop"),
-            description: "Coordinate-safe desktop observation & gated computer use",
-        },
-        ToolPackInfo {
             short_name: "web",
             feature: "tool-web",
             store_module_id: Some("oms/tool-web"),
@@ -242,7 +220,7 @@ pub fn all_tool_infos() -> Vec<ToolPackInfo> {
             feature: "tool-docs",
             store_module_id: Some("oms/tool-docs"),
             compiled: cfg!(feature = "tool-docs"),
-            description: "Bounded PDF/Office, archive, SQLite, JSON/YAML/TOML & media metadata readers",
+            description: "Bounded Office, archive, SQLite, JSON/YAML/TOML & media metadata readers",
         },
         ToolPackInfo {
             short_name: "eval",
@@ -256,14 +234,7 @@ pub fn all_tool_infos() -> Vec<ToolPackInfo> {
             feature: "tool-interact",
             store_module_id: Some("oms/tool-interact"),
             compiled: cfg!(feature = "tool-interact"),
-            description: "R16-isolated `ask` forms, session `todo` checklists & `notes`",
-        },
-        ToolPackInfo {
-            short_name: "async-jobs",
-            feature: "async-jobs",
-            store_module_id: Some("oms/async-jobs"),
-            compiled: cfg!(feature = "async-jobs"),
-            description: "Cross-turn async job manager, unified `wait` tool, widgets & scheduler",
+            description: "Session `todo` checklists",
         },
         ToolPackInfo {
             short_name: "a2a",
@@ -306,7 +277,6 @@ fn normalize_tool_pack_name(raw: &str) -> Option<&'static str> {
         "re-disasm" | "disasm" | "tool-re-disasm" | "oms/tool-re-disasm" => Some("re-disasm"),
         "ssh" | "tool-ssh" | "oms/tool-ssh" => Some("ssh"),
         "browser" | "tool-browser" | "oms/tool-browser" => Some("browser"),
-        "desktop" | "tool-desktop" | "oms/tool-desktop" => Some("desktop"),
         "web" | "fetch" | "web-search" | "web_search" | "tool-web" | "oms/tool-web" => Some("web"),
         "git" | "commit" | "tool-git" | "oms/tool-git" => Some("git"),
         "forge" | "github" | "gitlab" | "tool-forge" | "oms/tool-forge" => Some("forge"),
@@ -315,14 +285,8 @@ fn normalize_tool_pack_name(raw: &str) -> Option<&'static str> {
         }
         "docs" | "markit" | "tool-docs" | "oms/tool-docs" => Some("docs"),
         "eval" | "tool-eval" | "oms/tool-eval" => Some("eval"),
-        "interact" | "ask" | "todo" | "notes" | "tool-interact" | "oms/tool-interact" => {
-            Some("interact")
-        }
-        "async-jobs" | "jobs" | "wait" | "scheduler" | "oms/async-jobs" => Some("async-jobs"),
+        "interact" | "todo" | "tool-interact" | "oms/tool-interact" => Some("interact"),
         "a2a" | "agent2agent" | "oms-a2a" => Some("a2a"),
-        "middleware-advanced" | "advisor" | "autolearn" | "vibe" | "oms-middleware-advanced" => {
-            Some("middleware-advanced")
-        }
         "mesh" | "swarm" | "oms-mesh" => Some("mesh"),
         _ => None,
     }
@@ -333,13 +297,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_tool_infos_lists_twenty_one_packs() {
+    fn all_tool_infos_lists_nineteen_packs() {
         let infos = all_tool_infos();
-        assert_eq!(infos.len(), 21);
+        assert_eq!(infos.len(), 19);
         assert!(infos.iter().any(|info| info.short_name == "files"));
         assert!(infos.iter().any(|info| info.short_name == "edit"));
         assert!(infos.iter().any(|info| info.short_name == "board"));
-        assert!(infos.iter().any(|info| info.short_name == "desktop"));
         assert!(infos.iter().any(|info| info.short_name == "web"));
         assert!(infos.iter().any(|info| info.short_name == "git"));
         assert!(infos.iter().any(|info| info.short_name == "forge"));
@@ -347,7 +310,6 @@ mod tests {
         assert!(infos.iter().any(|info| info.short_name == "docs"));
         assert!(infos.iter().any(|info| info.short_name == "eval"));
         assert!(infos.iter().any(|info| info.short_name == "interact"));
-        assert!(infos.iter().any(|info| info.short_name == "async-jobs"));
         assert!(infos.iter().any(|info| info.short_name == "a2a"));
     }
 
@@ -366,10 +328,6 @@ mod tests {
             oms_tool_browser::BROWSER_EVALUATE_TOOL_ID,
             #[cfg(feature = "tool-dap")]
             oms_tool_dap::DAP_TOOL_ID,
-            #[cfg(feature = "tool-desktop")]
-            oms_tool_desktop::DESKTOP_OBSERVE_TOOL_ID,
-            #[cfg(feature = "tool-desktop")]
-            oms_tool_desktop::DESKTOP_TOOL_ID,
             #[cfg(feature = "tool-edit")]
             oms_tool_edit::EDIT_TOOL_ID,
             #[cfg(feature = "tool-files")]
@@ -401,7 +359,7 @@ mod tests {
             #[cfg(feature = "tool-docs")]
             oms_tool_docs::READ_ARCHIVE_TOOL_ID,
             #[cfg(feature = "tool-docs")]
-            oms_tool_docs::READ_PDF_TOOL_ID,
+            oms_tool_docs::READ_DOCUMENT_TOOL_ID,
             #[cfg(feature = "tool-docs")]
             oms_tool_docs::READ_SQLITE_TOOL_ID,
             #[cfg(feature = "tool-docs")]
@@ -411,25 +369,7 @@ mod tests {
             #[cfg(feature = "tool-eval")]
             oms_tool_eval::EVAL_TOOL_ID,
             #[cfg(feature = "tool-interact")]
-            oms_tool_interact::ASK_TOOL_ID,
-            #[cfg(feature = "tool-interact")]
             oms_tool_interact::TODO_TOOL_ID,
-            #[cfg(feature = "tool-interact")]
-            oms_tool_interact::NOTES_TOOL_ID,
-            #[cfg(feature = "async-jobs")]
-            oms_async_jobs::WAIT_TOOL_ID,
-            #[cfg(feature = "middleware-advanced")]
-            oms_middleware_advanced::ADVISE_TOOL_ID,
-            #[cfg(feature = "middleware-advanced")]
-            oms_middleware_advanced::LEARN_TOOL_ID,
-            #[cfg(feature = "middleware-advanced")]
-            oms_middleware_advanced::MANAGE_SKILL_TOOL_ID,
-            #[cfg(feature = "middleware-advanced")]
-            oms_middleware_advanced::VIBE_ASSIGN_TOOL_ID,
-            #[cfg(feature = "middleware-advanced")]
-            oms_middleware_advanced::VIBE_STATUS_TOOL_ID,
-            #[cfg(feature = "middleware-advanced")]
-            oms_middleware_advanced::VIBE_REVIEW_TOOL_ID,
         ];
         for name in compiled {
             assert!(BUILT_IN_TOOL_IDS.contains(name), "{name}");
@@ -445,23 +385,6 @@ mod tests {
                 .find(|entry| entry.feature == info.feature)
                 .unwrap();
             assert_eq!(info.store_module_id, module.store_module_id);
-        }
-    }
-
-    #[test]
-    fn middleware_advanced_pack_aliases_normalize_cleanly() {
-        for alias in [
-            "middleware-advanced",
-            "advisor",
-            "autolearn",
-            "vibe",
-            "oms-middleware-advanced",
-        ] {
-            assert_eq!(
-                normalize_tool_pack_name(alias),
-                Some("middleware-advanced"),
-                "alias `{alias}` should resolve to middleware-advanced"
-            );
         }
     }
 }

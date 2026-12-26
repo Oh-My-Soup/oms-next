@@ -25,11 +25,11 @@ jobs:
     with:
       each-feature: true
       siblings: >-
-        oms-a2a oms-async-jobs oms-auth oms-context-discovery oms-contracts oms-engine oms-platform
+        oms-a2a oms-auth oms-context-discovery oms-contracts oms-engine oms-platform
         oms-secrets oms-session-ops oms-stats oms-store-dev oms-worktree
         oms-frontend-acp oms-frontend-rpc oms-frontend-tui
         oms-mesh
-        oms-memory-mnemopi oms-middleware-advanced oms-middleware-core oms-observer-observational
+        oms-memory-mnemopi oms-middleware-core oms-observer-observational
         oms-provider-anthropic oms-provider-azure oms-provider-bedrock oms-provider-copilot
         oms-provider-google oms-provider-ollama oms-provider-openai oms-provider-openrouter
         oms-provider-vertex oms-provider-xai

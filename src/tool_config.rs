@@ -418,6 +418,15 @@ impl GuardedBrowserTool {
         }
     }
 
+    /// Gives the model the images of screenshots, which `recorder` stores.
+    pub(crate) fn with_image_recorder(
+        mut self,
+        recorder: oms_tool_browser::ImageBlobRecorder,
+    ) -> Self {
+        self.inner = self.inner.with_image_blob_recorder(recorder);
+        self
+    }
+
     pub(crate) fn supervisor(
         &self,
     ) -> &Arc<tokio::sync::Mutex<oms_tool_browser::BrowserSupervisor>> {

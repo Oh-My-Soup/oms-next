@@ -187,7 +187,6 @@ struct ToolRulesReport {
 #[derive(Debug, Serialize)]
 struct MiddlewareSlotReport {
     compiled: bool,
-    advanced_compiled: bool,
     mode: &'static str,
 }
 
@@ -208,7 +207,6 @@ struct ExtensionsReport {
     secrets_compiled: bool,
     stats_compiled: bool,
     session_ops_compiled: bool,
-    async_jobs_compiled: bool,
     a2a_compiled: bool,
 }
 
@@ -290,7 +288,7 @@ fn verus_kernel_statuses() -> VerusSummary {
             linked: true,
             integrated: true,
             required_feature: None,
-            runtime_consumer: "oms-runtime (compaction), oms-tool-desktop (coords)",
+            runtime_consumer: "oms-runtime (compaction)",
             role: "minimal compaction stages, safe transcript cuts & coordinate scaling",
         },
         VerusKernelStatus {
@@ -481,7 +479,6 @@ pub fn run_doctor(
 
     let middleware = MiddlewareSlotReport {
         compiled: cfg!(feature = "middleware-core"),
-        advanced_compiled: cfg!(feature = "middleware-advanced"),
         mode: cfg.mode.as_str(),
     };
 
@@ -496,7 +493,6 @@ pub fn run_doctor(
         secrets_compiled: cfg!(feature = "secrets"),
         stats_compiled: cfg!(feature = "stats"),
         session_ops_compiled: cfg!(feature = "session-ops"),
-        async_jobs_compiled: cfg!(feature = "async-jobs"),
         a2a_compiled: cfg!(feature = "a2a"),
     };
 
@@ -691,23 +687,21 @@ pub fn run_doctor(
         println!("               : session #{}: {losses}", losses.session_id);
     }
     println!(
-        "  {} middleware : core={}  advanced={}  mode={}",
-        if report.middleware.compiled || report.middleware.advanced_compiled {
+        "  {} middleware : core={}  mode={}",
+        if report.middleware.compiled {
             "✓"
         } else {
             "○"
         },
         report.middleware.compiled,
-        report.middleware.advanced_compiled,
         report.middleware.mode
     );
     println!(
-        "  {} extensions : worktree={}  secrets={}  stats={}  session_ops={}  async_jobs={}  a2a={}",
+        "  {} extensions : worktree={}  secrets={}  stats={}  session_ops={}  a2a={}",
         if report.extensions.worktree_compiled
             || report.extensions.secrets_compiled
             || report.extensions.stats_compiled
             || report.extensions.session_ops_compiled
-            || report.extensions.async_jobs_compiled
             || report.extensions.a2a_compiled
         {
             "✓"
@@ -718,7 +712,6 @@ pub fn run_doctor(
         report.extensions.secrets_compiled,
         report.extensions.stats_compiled,
         report.extensions.session_ops_compiled,
-        report.extensions.async_jobs_compiled,
         report.extensions.a2a_compiled
     );
     println!(

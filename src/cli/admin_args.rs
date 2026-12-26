@@ -389,7 +389,7 @@ pub(crate) struct GcArgs {
     #[arg(long)]
     pub(crate) strip_replays: bool,
     /// Delete unpinned, unleased sessions older than this many days.
-    #[arg(long, alias = "archive-older-than-days")]
+    #[arg(long)]
     pub(crate) delete_older_than_days: Option<u64>,
     /// Run `PRAGMA wal_checkpoint(TRUNCATE)` after committing GC mutations.
     #[arg(long)]

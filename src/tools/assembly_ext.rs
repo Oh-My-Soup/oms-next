@@ -14,20 +14,18 @@ use std::path::Path;
     feature = "tool-forge",
     feature = "tool-git",
     feature = "tool-interact",
-    feature = "tool-ast",
-    feature = "async-jobs",
-    feature = "middleware-advanced"
+    feature = "tool-ast"
 ))]
 use std::sync::Arc;
 
 use oms_contracts::AuthorizationDomain;
-#[cfg(feature = "tool-files")]
-use oms_contracts::{ContentDigest, SessionId};
+#[cfg(any(feature = "tool-browser", feature = "tool-files"))]
+use oms_contracts::{BlobRef, ContentDigest, SessionId};
 use oms_runtime::ToolRegistry;
-#[cfg(feature = "tool-files")]
+#[cfg(any(feature = "tool-browser", feature = "tool-files"))]
 use oms_sdk::SdkError;
 use oms_security_runtime::{LiveEpochFence, StreamingLiteralRedactor};
-#[cfg(feature = "tool-files")]
+#[cfg(any(feature = "tool-browser", feature = "tool-files"))]
 use oms_storage_sqlite::{SqliteSessionStore, session_blob_scope};
 
 use super::assembly::Adapt;
@@ -39,9 +37,7 @@ use super::assembly::Adapt;
     feature = "tool-forge",
     feature = "tool-git",
     feature = "tool-interact",
-    feature = "tool-ast",
-    feature = "async-jobs",
-    feature = "middleware-advanced"
+    feature = "tool-ast"
 ))]
 use super::assembly::register;
 #[cfg(all(feature = "tool-files", feature = "tool-ssh"))]
@@ -58,9 +54,7 @@ use crate::config::OmsResult;
         feature = "tool-ast",
         feature = "tool-docs",
         feature = "tool-eval",
-        feature = "tool-interact",
-        feature = "async-jobs",
-        feature = "middleware-advanced"
+        feature = "tool-interact"
     )),
     expect(unused_variables, reason = "no extension tool packs compiled")
 )]
@@ -83,7 +77,7 @@ pub(super) fn append_planned_ext_tool_ids(pack: &str, ids: &mut BTreeSet<String>
         #[cfg(feature = "tool-docs")]
         "docs" => {
             ids.insert(oms_tool_docs::READ_ARCHIVE_TOOL_ID.to_owned());
-            ids.insert(oms_tool_docs::READ_PDF_TOOL_ID.to_owned());
+            ids.insert(oms_tool_docs::READ_DOCUMENT_TOOL_ID.to_owned());
             ids.insert(oms_tool_docs::READ_SQLITE_TOOL_ID.to_owned());
             ids.insert(oms_tool_docs::READ_JSON_TOOL_ID.to_owned());
             ids.insert(oms_tool_docs::READ_MEDIA_META_TOOL_ID.to_owned());
@@ -94,28 +88,33 @@ pub(super) fn append_planned_ext_tool_ids(pack: &str, ids: &mut BTreeSet<String>
         }
         #[cfg(feature = "tool-interact")]
         "interact" => {
-            ids.insert(oms_tool_interact::ASK_TOOL_ID.to_owned());
             ids.insert(oms_tool_interact::TODO_TOOL_ID.to_owned());
-            ids.insert(oms_tool_interact::NOTES_TOOL_ID.to_owned());
-        }
-        #[cfg(feature = "async-jobs")]
-        "async-jobs" => {
-            ids.insert(oms_async_jobs::WAIT_TOOL_ID.to_owned());
         }
         #[cfg(feature = "a2a")]
         "a2a" => {
             ids.insert(oms_a2a::tool::A2A_TOOL_NAME.to_owned());
         }
-        #[cfg(feature = "middleware-advanced")]
-        "middleware-advanced" => {
-            ids.insert(oms_middleware_advanced::ADVISE_TOOL_ID.to_owned());
-            ids.insert(oms_middleware_advanced::LEARN_TOOL_ID.to_owned());
-            ids.insert(oms_middleware_advanced::MANAGE_SKILL_TOOL_ID.to_owned());
-            for id in oms_middleware_advanced::VIBE_DIRECTOR_TOOL_IDS {
-                ids.insert((*id).to_owned());
-            }
-        }
         _ => {}
+    }
+}
+
+/// Stores the images in results of tools with the session, where the provider looks for them.
+#[cfg(any(feature = "tool-browser", feature = "tool-files"))]
+pub(super) fn image_recorder(
+    session_store: &SqliteSessionStore,
+    session_id: SessionId,
+) -> impl Fn(&BlobRef, &str, &[u8]) -> Result<(), SdkError> + Send + Sync + use<> {
+    let store = session_store.clone();
+    let scope = session_blob_scope(session_id);
+    move |expected_ref, _media_type, bytes| {
+        let digest = ContentDigest::sha256_of(bytes);
+        let stored_ref = store.store_blob_scoped(&scope, &digest, bytes)?;
+        if &stored_ref != expected_ref {
+            return Err(SdkError::InvalidArgument(format!(
+                "stored image blob ref `{stored_ref}` did not match expected `{expected_ref}`"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -145,20 +144,6 @@ pub(super) fn register_files_pack(
 ) -> OmsResult<()> {
     use oms_sdk::Tool;
 
-    let img_store = ctx.session_store.clone();
-    let img_scope = session_blob_scope(ctx.session_id);
-    let image_recorder: oms_tool_files::ImageBlobRecorder =
-        Arc::new(move |expected_ref, _media_type, bytes| {
-            let digest = ContentDigest::sha256_of(bytes);
-            let stored_ref = img_store.store_blob_scoped(&img_scope, &digest, bytes)?;
-            if &stored_ref != expected_ref {
-                return Err(SdkError::InvalidArgument(format!(
-                    "stored image blob ref `{stored_ref}` did not match expected `{expected_ref}`"
-                )));
-            }
-            Ok(())
-        });
-
     #[cfg(feature = "tool-edit")]
     let read_observer = ctx.edit_requested.then(|| {
         let reads = ctx.edit_store.clone();
@@ -169,8 +154,8 @@ pub(super) fn register_files_pack(
         ) as oms_tool_files::ReadFileObserver
     });
 
-    let read_builder =
-        oms_tool_files::ObservableReadFileTool::new().with_image_blob_recorder(image_recorder);
+    let read_builder = oms_tool_files::ObservableReadFileTool::new()
+        .with_image_blob_recorder(Arc::new(image_recorder(ctx.session_store, ctx.session_id)));
     #[cfg(feature = "tool-edit")]
     let read_builder = if let Some(observer) = read_observer {
         read_builder
@@ -252,7 +237,7 @@ pub(super) struct ExtensionPackContext<'a> {
 }
 
 /// Register one of the opt-in extension tool packs (`a2a`, `git`, `forge`, `ast`, `docs`, `eval`,
-/// `interact`, `async-jobs`, `middleware-advanced`).
+/// `interact`).
 #[cfg_attr(
     not(any(
         feature = "a2a",
@@ -261,9 +246,7 @@ pub(super) struct ExtensionPackContext<'a> {
         feature = "tool-ast",
         feature = "tool-docs",
         feature = "tool-eval",
-        feature = "tool-interact",
-        feature = "async-jobs",
-        feature = "middleware-advanced"
+        feature = "tool-interact"
     )),
     expect(
         clippy::unnecessary_wraps,
@@ -344,8 +327,8 @@ pub(super) fn register_extension_pack(
             register(
                 registry,
                 adapt,
-                oms_tool_docs::READ_PDF_TOOL_ID,
-                Arc::new(oms_tool_docs::ReadPdfTool::new()),
+                oms_tool_docs::READ_DOCUMENT_TOOL_ID,
+                Arc::new(oms_tool_docs::ReadDocumentTool::new()),
             )?;
             register(
                 registry,
@@ -376,27 +359,7 @@ pub(super) fn register_extension_pack(
         }
         #[cfg(feature = "tool-interact")]
         "interact" => {
-            register_interact_tools(registry, adapt, data_dir, skipped_notices)?;
-        }
-        #[cfg(feature = "async-jobs")]
-        "async-jobs" => {
-            let manager = oms_async_jobs::AsyncJobManager::new(
-                oms_async_jobs::AsyncJobManagerConfig::default(),
-            )
-            .map_err(|error| format!("failed initializing async job manager: {error}"))?;
-            let wait_tool =
-                oms_async_jobs::WaitTool::new(manager, oms_async_jobs::WaitToolConfig::default())
-                    .map_err(|error| format!("failed initializing wait tool: {error}"))?;
-            register(
-                registry,
-                adapt,
-                oms_async_jobs::WAIT_TOOL_ID,
-                Arc::new(wait_tool),
-            )?;
-        }
-        #[cfg(feature = "middleware-advanced")]
-        "middleware-advanced" => {
-            register_advanced_middleware_tools(registry, adapt, data_dir, skipped_notices)?;
+            register_todo_tool(registry, adapt, data_dir, skipped_notices)?;
         }
         _ => {}
     }
@@ -509,20 +472,18 @@ fn non_empty_env(name: &str) -> Option<String> {
         .filter(|val| !val.is_empty())
 }
 
+/// The other two tools of the crate stay out. `ask` needs a frontend that shows its questions, and
+/// `notes` would keep its notes apart from those of `/notes`, which the engine puts in the prompt.
 #[cfg(feature = "tool-interact")]
-fn register_interact_tools(
+fn register_todo_tool(
     registry: &mut ToolRegistry,
     adapt: Adapt<'_>,
     data_dir: &Path,
     skipped_notices: &mut Vec<String>,
 ) -> OmsResult<()> {
     use oms_tool_interact::{
-        ASK_TOOL_ID, AskTool, ConfinedFileNotesBackend, ConfinedFileTodoStore,
-        InMemoryNotesBackend, InMemoryTodoStore, NOTES_TOOL_ID, NotesTool, SessionNotesBackend,
-        TODO_TOOL_ID, TodoStore, TodoTool,
+        ConfinedFileTodoStore, InMemoryTodoStore, TODO_TOOL_ID, TodoStore, TodoTool,
     };
-
-    register(registry, adapt, ASK_TOOL_ID, Arc::new(AskTool::headless()))?;
 
     let todos_dir = data_dir.join("todos");
     let todo_store: Arc<dyn TodoStore> = if let Some(store) =
@@ -543,105 +504,5 @@ fn register_interact_tools(
         adapt,
         TODO_TOOL_ID,
         Arc::new(TodoTool::new(todo_store)),
-    )?;
-
-    let notes_dir = data_dir.join("notes");
-    let notes_backend: Arc<dyn SessionNotesBackend> = if let Some(store) =
-        oms_platform_user::private::create_dir_all(&notes_dir)
-            .ok()
-            .and_then(|()| ConfinedFileNotesBackend::open(&notes_dir).ok())
-    {
-        Arc::new(store)
-    } else {
-        skipped_notices.push(
-            "Interactive `notes` tool fell back to in-memory store (private `notes/` unavailable)."
-                .to_owned(),
-        );
-        Arc::new(InMemoryNotesBackend::new())
-    };
-    register(
-        registry,
-        adapt,
-        NOTES_TOOL_ID,
-        Arc::new(NotesTool::new(notes_backend)),
-    )?;
-    Ok(())
-}
-
-#[cfg(feature = "middleware-advanced")]
-fn register_advanced_middleware_tools(
-    registry: &mut ToolRegistry,
-    adapt: Adapt<'_>,
-    data_dir: &Path,
-    skipped_notices: &mut Vec<String>,
-) -> OmsResult<()> {
-    use oms_contracts::{
-        ArtifactDigest, ModuleId, ModuleIdentity, ModuleTransport, PublisherId, StoreTrustRootId,
-    };
-    use oms_middleware_advanced::{
-        ADVISE_TOOL_ID, ADVISOR_DEFAULT_BUDGET_PER_UPDATE, ADVISOR_DEFAULT_HISTORY_CAPACITY,
-        AdviseTool, AdvisorEmissionGuard, AutolearnConfig, AutolearnManager, InMemoryLessonStore,
-        InMemoryWorkerMesh, LEARN_TOOL_ID, LearnTool, MANAGE_SKILL_TOOL_ID, ManageSkillTool,
-        VibeDirector, VibeDirectorConfig, create_vibe_tools,
-    };
-
-    let guard = AdvisorEmissionGuard::new(
-        ADVISOR_DEFAULT_HISTORY_CAPACITY,
-        ADVISOR_DEFAULT_BUDGET_PER_UPDATE,
-    );
-    register(
-        registry,
-        adapt,
-        ADVISE_TOOL_ID,
-        Arc::new(AdviseTool::new(None, guard)),
-    )?;
-
-    let skills_dir = data_dir.join("managed-skills");
-    match AutolearnManager::open_dir(&skills_dir, AutolearnConfig::default()) {
-        Ok(manager) => {
-            let mgr = Arc::new(manager);
-            let lessons = Arc::new(InMemoryLessonStore::default());
-            register(
-                registry,
-                adapt,
-                LEARN_TOOL_ID,
-                Arc::new(LearnTool::new(Arc::clone(&mgr), lessons, None)),
-            )?;
-            register(
-                registry,
-                adapt,
-                MANAGE_SKILL_TOOL_ID,
-                Arc::new(ManageSkillTool::new(mgr, None)),
-            )?;
-        }
-        Err(error) => skipped_notices.push(format!(
-            "Skipped `learn`/`manage_skill` tools (`managed-skills` root unavailable): {error}"
-        )),
-    }
-
-    let identity = ModuleIdentity {
-        store_trust_root_id: StoreTrustRootId::new("local-builtin")
-            .map_err(|error| format!("invalid vibe trust root: {error}"))?,
-        publisher_id: PublisherId::new("oms-dev")
-            .map_err(|error| format!("invalid vibe publisher: {error}"))?,
-        module_id: ModuleId::new("oms/middleware-advanced")
-            .map_err(|error| format!("invalid vibe module id: {error}"))?,
-        version: semver::Version::new(0, 1, 0),
-        target_triple: oms_store::current_target_triple(),
-        transport: ModuleTransport::StaticRust,
-        artifact_digest: ArtifactDigest::sha256_of(b"oms/middleware-advanced:0.1.0"),
-    };
-    let director = Arc::new(
-        VibeDirector::new(
-            identity,
-            Arc::new(InMemoryWorkerMesh::default()),
-            VibeDirectorConfig::default(),
-        )
-        .map_err(|error| format!("failed initializing vibe director: {error}"))?,
-    );
-    for tool in create_vibe_tools(director) {
-        let name = tool.descriptor().tool_id;
-        register(registry, adapt, &name, tool)?;
-    }
-    Ok(())
+    )
 }

@@ -1,11 +1,10 @@
-//! Opt-in CLI runners for `worktree`/`wt`, `commit`, `jobs`, `schedule`, and `ttsr`.
+//! Opt-in CLI runners for `worktree`/`wt`, `commit`, and `ttsr`.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
     any(
         feature = "worktree",
         feature = "tool-git",
-        feature = "async-jobs",
         feature = "middleware-core"
     ),
     expect(clippy::print_stdout, reason = "command line output")
@@ -16,7 +15,6 @@ use std::path::Path;
 #[cfg(any(
     feature = "worktree",
     feature = "tool-git",
-    feature = "async-jobs",
     feature = "middleware-core"
 ))]
 use oms_admin::json_output::print_json;
@@ -25,7 +23,6 @@ use crate::config::OmsResult;
 #[cfg(not(all(
     feature = "worktree",
     feature = "tool-git",
-    feature = "async-jobs",
     feature = "middleware-core"
 )))]
 use crate::modules::format_enable_hint;
@@ -45,14 +42,8 @@ pub enum WorktreeAction {
     Clear {
         all: bool,
         dry_run: bool,
+        force: bool,
     },
-}
-
-/// Action for `oms-next schedule`.
-#[derive(Debug, Clone)]
-pub enum ScheduleAction {
-    List { session_id: Option<u64> },
-    Cancel { id: String },
 }
 
 /// Action for `oms-next ttsr`.
@@ -74,8 +65,8 @@ pub async fn run_worktree_cmd(
     json_out: bool,
 ) -> OmsResult<()> {
     use oms_worktree::{
-        AddWorktreeRequest, BranchName, ClearWorktreesOptions, RemoveWorktreeRequest,
-        WorktreeConfig, WorktreeId, WorktreeManager,
+        AddWorktreeRequest, BranchName, ClearWorktreesRequest, RemoveWorktreeRequest,
+        WorktreeCheckoutMode, WorktreeConfig, WorktreeError, WorktreeId, WorktreeManager,
     };
 
     let root = data_dir.join("worktrees");
@@ -118,10 +109,17 @@ pub async fn run_worktree_cmd(
         WorktreeAction::Add { branch } => {
             let branch_name = BranchName::parse(&branch)
                 .map_err(|error| format!("invalid branch name `{branch}`: {error}"))?;
-            let created = manager
-                .add(AddWorktreeRequest::for_branch(workspace, branch_name))
-                .await
-                .map_err(|error| format!("failed creating worktree: {error}"))?;
+            let mut request = AddWorktreeRequest::for_branch(workspace, branch_name.clone());
+            let added = match manager.add(request.clone()).await {
+                Err(WorktreeError::BranchAlreadyExists { .. }) => {
+                    request.checkout_mode = WorktreeCheckoutMode::ExistingBranch {
+                        branch: branch_name,
+                    };
+                    manager.add(request).await
+                }
+                added => added,
+            };
+            let created = added.map_err(|error| format!("failed creating worktree: {error}"))?;
             if json_out {
                 return print_json(&created);
             }
@@ -156,25 +154,70 @@ pub async fn run_worktree_cmd(
             );
             Ok(())
         }
-        WorktreeAction::Clear { all, dry_run } => {
+        WorktreeAction::Clear {
+            all,
+            dry_run,
+            force,
+        } => {
             let report = manager
-                .clear(ClearWorktreesOptions {
+                .clear_worktrees(ClearWorktreesRequest {
+                    source_dir: Some(workspace.to_path_buf()),
                     include_live: all,
                     dry_run,
+                    force,
                 })
                 .await
                 .map_err(|error| format!("failed clearing worktrees: {error}"))?;
             if json_out {
                 return print_json(&report);
             }
-            println!(
-                "Worktree clear (dry_run={dry_run}): removed {}, kept {}, failed {}.",
-                report.removed.len(),
-                report.kept.len(),
-                report.failed.len()
-            );
+            print_clear_report(&report, dry_run);
             Ok(())
         }
+    }
+}
+
+#[cfg(feature = "worktree")]
+fn print_clear_report(report: &oms_worktree::ClearWorktreesReport, dry_run: bool) {
+    if dry_run {
+        println!(
+            "Would remove {} worktree(s), and keep {}. Nothing was changed.",
+            report.would_remove.len(),
+            report.kept.len()
+        );
+    } else {
+        println!(
+            "Removed {} worktree(s), kept {}, failed {}.",
+            report.removed.len(),
+            report.kept.len(),
+            report.failed.len()
+        );
+    }
+
+    for id in &report.would_remove {
+        println!("  would remove {id}");
+    }
+    for id in &report.removed {
+        println!("  removed {id}");
+    }
+    for entry in &report.protected {
+        println!(
+            "  kept {} at {}: {}",
+            entry.id,
+            entry.path.display(),
+            entry.reason
+        );
+    }
+    for failure in &report.failed {
+        println!(
+            "  failed {} at {}: {}",
+            failure.id,
+            failure.path.display(),
+            failure.error
+        );
+    }
+    if !report.protected.is_empty() {
+        println!("Use `--force` to remove these too, with the changes in them.");
     }
 }
 
@@ -198,9 +241,7 @@ pub async fn run_commit_cmd(
     json_out: bool,
 ) -> OmsResult<()> {
     use oms_sdk::CancelSignal;
-    use oms_tool_git::{
-        CommitRequest, StatusRequest, VcsBackend, VcsPreference, lint_commit_message,
-    };
+    use oms_tool_git::{CommitRequest, VcsBackend, VcsPreference, lint_commit_message};
 
     let backend = VcsBackend::detect(workspace, VcsPreference::Auto).map_err(|error| {
         format!(
@@ -209,7 +250,10 @@ pub async fn run_commit_cmd(
         )
     })?;
     let status = backend
-        .status(&StatusRequest::default(), CancelSignal::never())
+        .status(
+            &oms_tool_git::StatusRequest::default(),
+            CancelSignal::never(),
+        )
         .await
         .map_err(|error| format!("failed reading VCS status: {error}"))?;
 
@@ -218,7 +262,7 @@ pub async fn run_commit_cmd(
             return print_json(&status);
         }
         println!(
-            "Repository ({}) — staged: {}, unstaged: {}, untracked: {}, conflicted: {}",
+            "Repository ({}): staged: {}, unstaged: {}, untracked: {}, conflicted: {}",
             backend.kind().as_str(),
             status.summary.staged,
             status.summary.unstaged,
@@ -268,17 +312,7 @@ pub async fn run_commit_cmd(
     }
 
     if stage_all {
-        let paths: Vec<oms_tool_git::SafeRepoPath> = status
-            .entries
-            .iter()
-            .filter_map(|entry| oms_tool_git::SafeRepoPath::parse(&entry.path).ok())
-            .collect();
-        if !paths.is_empty() {
-            backend
-                .stage_paths(&paths, CancelSignal::never())
-                .await
-                .map_err(|error| format!("failed staging paths: {error}"))?;
-        }
+        stage_tracked_changes(&backend).await?;
     }
 
     let request = CommitRequest {
@@ -301,6 +335,44 @@ pub async fn run_commit_cmd(
         .as_ref()
         .map_or_else(|| "committed".to_owned(), ToString::to_string);
     println!("Committed {oid_text} ({}).", result.subject);
+    for skipped in &result.skipped {
+        println!("  note: {skipped}");
+    }
+    Ok(())
+}
+
+/// Stage what `git commit -a` stages: all changes of tracked files, but no new files, which can be
+/// secrets such as `.env`.
+#[cfg(feature = "tool-git")]
+async fn stage_tracked_changes(backend: &oms_tool_git::VcsBackend) -> OmsResult<()> {
+    use oms_sdk::CancelSignal;
+    use oms_tool_git::{MAX_PATHS_PER_REQUEST, SafeRepoPath, StatusRequest};
+
+    let request = StatusRequest {
+        include_untracked: false,
+        ..StatusRequest::default()
+    };
+    let status = backend
+        .status(&request, CancelSignal::never())
+        .await
+        .map_err(|error| format!("failed reading VCS status: {error}"))?;
+
+    let paths = status
+        .entries
+        .iter()
+        // Git does not find a path whose removal is staged already.
+        .filter(|entry| !matches!(entry.worktree_status, ' ' | '?' | '!'))
+        .map(|entry| {
+            SafeRepoPath::parse(&entry.path)
+                .map_err(|error| format!("cannot stage `{}`: {error}", entry.path))
+        })
+        .collect::<OmsResult<Vec<_>>>()?;
+    for batch in paths.chunks(MAX_PATHS_PER_REQUEST) {
+        backend
+            .stage_paths(batch, CancelSignal::never())
+            .await
+            .map_err(|error| format!("failed staging paths: {error}"))?;
+    }
     Ok(())
 }
 
@@ -313,118 +385,6 @@ pub async fn run_commit_cmd(
     _json_out: bool,
 ) -> OmsResult<()> {
     Err(format_enable_hint("tool-git", Some("oms/tool-git")))
-}
-
-/// Run `oms-next jobs` reporting durable schedule & async-job host state.
-#[cfg(feature = "async-jobs")]
-pub fn run_jobs_cmd(data_dir: &Path, action: &str, json_out: bool) -> OmsResult<()> {
-    use oms_async_jobs::{ScheduleStore as _, SqliteScheduleStore};
-
-    let db_path = data_dir.join("schedules.sqlite");
-    let count = if db_path.is_file() {
-        let store = SqliteScheduleStore::open(&db_path)
-            .map_err(|error| format!("failed opening `{}`: {error}", db_path.display()))?;
-        store
-            .load_all()
-            .map_err(|error| format!("failed listing schedules: {error}"))?
-            .len()
-    } else {
-        0
-    };
-
-    if json_out {
-        return print_json(&serde_json::json!({
-            "action": action,
-            "async_jobs_compiled": true,
-            "persisted_schedules": count,
-            "schedules_db": db_path.display().to_string(),
-        }));
-    }
-    println!("Async Jobs (`oms-async-jobs`): compiled and active.");
-    println!("  Action:              {action}");
-    println!("  Persisted schedules: {count}");
-    println!("  Live in-session background jobs are managed via the `wait` tool and `/jobs`.");
-    Ok(())
-}
-
-#[cfg(not(feature = "async-jobs"))]
-pub fn run_jobs_cmd(_data_dir: &Path, _action: &str, _json_out: bool) -> OmsResult<()> {
-    Err(format_enable_hint("async-jobs", Some("oms/async-jobs")))
-}
-
-/// Run `oms-next schedule list|cancel` backed by `SqliteScheduleStore`.
-#[cfg(feature = "async-jobs")]
-pub fn run_schedule_cmd(data_dir: &Path, action: ScheduleAction, json_out: bool) -> OmsResult<()> {
-    use oms_async_jobs::{
-        ScheduleId, ScheduleStatus, ScheduleStore as _, SqliteScheduleStore, format_schedule_list,
-    };
-    use oms_contracts::SessionId;
-
-    let db_path = data_dir.join("schedules.sqlite");
-    let store = SqliteScheduleStore::open(&db_path)
-        .map_err(|error| format!("failed opening `{}`: {error}", db_path.display()))?;
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .and_then(|dur| u64::try_from(dur.as_millis()).ok())
-        .unwrap_or(0);
-
-    match action {
-        ScheduleAction::List { session_id } => {
-            let records = match session_id {
-                Some(sid) => store.list_for_session(SessionId::new(sid), true),
-                None => store.load_all(),
-            }
-            .map_err(|error| format!("failed listing schedules: {error}"))?;
-            if json_out {
-                return print_json(&records);
-            }
-            if records.is_empty() {
-                println!("No persisted schedules found.");
-            } else {
-                println!("{}", format_schedule_list(&records, now_ms));
-            }
-            Ok(())
-        }
-        ScheduleAction::Cancel { id } => {
-            let sched_id = ScheduleId::new(&id)
-                .map_err(|error| format!("invalid schedule id `{id}`: {error}"))?;
-            let cancelled = if let Some(mut record) = store
-                .get(&sched_id)
-                .map_err(|error| format!("failed loading schedule `{id}`: {error}"))?
-            {
-                record.status = ScheduleStatus::Cancelled;
-                record.updated_at_unix_ms = now_ms;
-                store
-                    .update(record)
-                    .map_err(|error| format!("failed cancelling schedule `{id}`: {error}"))?;
-                true
-            } else {
-                false
-            };
-            if json_out {
-                return print_json(&serde_json::json!({
-                    "id": id,
-                    "cancelled": cancelled,
-                }));
-            }
-            if cancelled {
-                println!("Cancelled schedule `{id}`.");
-            } else {
-                println!("Schedule `{id}` not found.");
-            }
-            Ok(())
-        }
-    }
-}
-
-#[cfg(not(feature = "async-jobs"))]
-pub fn run_schedule_cmd(
-    _data_dir: &Path,
-    _action: ScheduleAction,
-    _json_out: bool,
-) -> OmsResult<()> {
-    Err(format_enable_hint("async-jobs", Some("oms/async-jobs")))
 }
 
 /// Run `oms-next ttsr list|test` backed by `oms_middleware_core::TtsrRuleEngine`.

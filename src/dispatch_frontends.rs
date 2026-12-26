@@ -1,13 +1,12 @@
 //! Interactive and protocol frontend dispatchers (`tui`, `acp`, `rpc`, and headless bare default).
 
-#[cfg(feature = "frontend-tui")]
-use std::num::NonZeroU64;
-use std::path::{Path, PathBuf};
+use std::{
+    num::NonZeroU64,
+    path::{Path, PathBuf},
+};
 
 #[cfg(feature = "frontend-tui")]
 use oms_contracts::SessionId;
-#[cfg(any(feature = "frontend-acp", feature = "frontend-rpc"))]
-use oms_next::runtime_stack::GoalLaunchBudget;
 #[cfg(feature = "frontend-tui")]
 use oms_next::tui::{FirstSession, TuiLaunch};
 #[cfg(any(
@@ -21,19 +20,19 @@ use oms_next::{
 };
 use oms_next::{
     config::{OmsNextConfig, OmsResult, default_data_dir},
-    profiles::profile_data_dir,
+    profiles::{infer_profile_for_session, profile_data_dir},
 };
 #[cfg(feature = "frontend-tui")]
-use oms_next::{
-    model_presets::apply_preset_to_launch, profiles::infer_profile_for_session,
-    session_resume::SessionRequest,
-};
+use oms_next::{model_presets::apply_preset_to_launch, session_resume::SessionRequest};
 
-use crate::cli::{AcpArgs, RpcArgs, TuiArgs};
 #[cfg(feature = "frontend-tui")]
 use crate::{
-    approval_mode_override, build_goal_budget, parse_optional_effort, parse_optional_observer,
-    print_note, resolve_mode_override, session_by_id,
+    approval_mode_override, parse_optional_effort, parse_optional_mode, parse_optional_observer,
+    session_by_id,
+};
+use crate::{
+    cli::{AcpArgs, RpcArgs, TuiArgs},
+    print_note,
 };
 #[cfg(any(
     feature = "frontend-tui",
@@ -64,6 +63,37 @@ pub(crate) fn safe_data_dir_for_workspace(
     default_data_dir()
 }
 
+/// Like [`safe_data_dir_for_workspace`], for a command that opens the session `session_id`. If
+/// nobody chose a directory and only one profile has that session, it is the directory of that
+/// profile.
+pub(crate) fn data_dir_for_session(
+    explicit: Option<PathBuf>,
+    cfg: &OmsNextConfig,
+    config_path: Option<&Path>,
+    workspace: &Path,
+    profile: Option<&str>,
+    session_id: Option<NonZeroU64>,
+) -> OmsResult<PathBuf> {
+    // Session IDs start at 1 in every directory, so a profile often has another session with the
+    // same ID as one in a chosen directory.
+    let is_chosen = explicit.is_some()
+        || profile.is_some()
+        || cfg
+            .safe_configured_data_dir(config_path, workspace)
+            .is_some();
+    let inferred = session_id
+        .filter(|_| !is_chosen)
+        .and_then(|id| Some((id, infer_profile_for_session(id.get())?)));
+    let Some((id, (name, dir))) = inferred else {
+        return safe_data_dir_for_workspace(explicit, cfg, config_path, workspace, profile);
+    };
+
+    print_note(Some(&format!(
+        "inferred runtime profile `{name}` for session #{id}"
+    )));
+    Ok(dir)
+}
+
 #[cfg(feature = "frontend-tui")]
 fn build_launch_options_from_tui(
     args: &TuiArgs,
@@ -73,23 +103,14 @@ fn build_launch_options_from_tui(
 ) -> OmsResult<RuntimeLaunchOptions> {
     let explicit_data_dir = args.data_dir.is_some();
     let workspace = args.workspace.clone().unwrap_or_else(default_workspace);
-    let mut data_dir =
-        safe_data_dir_for_workspace(args.data_dir.clone(), cfg, config_path, &workspace, profile)?;
-    if !explicit_data_dir && profile.is_none() {
-        let resume_id = args
-            .resume
-            .and_then(|inner| inner)
-            .or(args.session_id)
-            .map(NonZeroU64::get);
-        if let Some(sid) = resume_id {
-            if let Some((inferred_profile, inferred_dir)) = infer_profile_for_session(sid) {
-                print_note(Some(&format!(
-                    "inferred runtime profile `{inferred_profile}` for session #{sid}"
-                )));
-                data_dir = inferred_dir;
-            }
-        }
-    }
+    let data_dir = data_dir_for_session(
+        args.data_dir.clone(),
+        cfg,
+        config_path,
+        &workspace,
+        profile,
+        args.resume.flatten().or(args.session_id),
+    )?;
     let mut opts = RuntimeLaunchOptions {
         workspace,
         data_dir,
@@ -104,18 +125,9 @@ fn build_launch_options_from_tui(
         tools_override: args.tools.as_deref().map(ToolPackPreset::parse),
         memory_override: parse_optional_memory(args.memory.as_deref())?,
         observer_override: parse_optional_observer(args.observer.as_deref())?,
-        mode_override: resolve_mode_override(
-            args.mode.as_deref(),
-            args.goal.as_deref(),
-            args.prewalk,
-        )?,
+        mode_override: parse_optional_mode(args.mode.as_deref())?,
         routing: Routing::default(),
-        goal_override: args.goal.clone(),
-        goal_budget: build_goal_budget(
-            args.max_time.as_deref(),
-            args.warn_cost.as_deref(),
-            args.max_cost.as_deref(),
-        )?,
+        goal_override: None,
         explicit_store_modules: args.modules.clone(),
         auto_approve: args.auto_approve,
         approval_mode_override: approval_mode_override(args.yolo),
@@ -173,7 +185,6 @@ fn build_launch_options_from_acp(
         observer_override: None,
         mode_override: None,
         goal_override: None,
-        goal_budget: GoalLaunchBudget::default(),
         explicit_store_modules: Vec::new(),
         auto_approve: args.auto_approve,
         approval_mode_override: None,
@@ -211,7 +222,6 @@ fn build_launch_options_from_rpc(
         observer_override: None,
         mode_override: None,
         goal_override: None,
-        goal_budget: GoalLaunchBudget::default(),
         explicit_store_modules: Vec::new(),
         auto_approve: args.auto_approve,
         approval_mode_override: None,

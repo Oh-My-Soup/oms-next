@@ -14,6 +14,7 @@ use std::{
     num::NonZeroU64,
     path::{Path, PathBuf},
     process::ExitCode,
+    thread,
     time::Duration,
 };
 
@@ -45,17 +46,14 @@ use oms_next::{
     },
     ops::run_single_turn,
     profiles::{
-        ShellKind, infer_profile_for_session, list_profiles, profile_config_path,
-        render_profile_alias_script, resolve_active_profile_name,
+        ShellKind, list_profiles, profile_config_path, render_profile_alias_script,
+        resolve_active_profile_name,
     },
     provider_listing::{run_bedrock_models_cmd, run_providers_cmd},
     providers::Routing,
-    runtime_stack::{
-        GoalLaunchBudget, RuntimeLaunchOptions, parse_duration_ms_flag, parse_usd_micros_flag,
-    },
+    runtime_stack::RuntimeLaunchOptions,
     session_resume::{SessionRequest, choose_session},
     tool_listing::run_tools_cmd,
-    usage_cli::run_usage_cmd,
 };
 use oms_platform_user::{canonicalize, user_name};
 
@@ -70,16 +68,21 @@ use self::{
     },
     dispatch_ext::{
         dispatch_a2a, dispatch_anonymize, dispatch_archive, dispatch_commit, dispatch_export_html,
-        dispatch_import, dispatch_jobs, dispatch_schedule, dispatch_secrets, dispatch_service,
-        dispatch_skills, dispatch_stats, dispatch_toks, dispatch_ttsr, dispatch_update,
-        dispatch_worktree,
+        dispatch_import, dispatch_secrets, dispatch_service, dispatch_toks, dispatch_ttsr,
+        dispatch_update, dispatch_worktree,
     },
-    dispatch_frontends::{dispatch_acp, dispatch_bare_default, dispatch_rpc, dispatch_tui},
+    dispatch_frontends::{
+        data_dir_for_session, dispatch_acp, dispatch_bare_default, dispatch_rpc, dispatch_tui,
+    },
 };
 
 /// Longest wait for tasks and blocked calls after a command ended. Dropped tool tasks kill their
 /// child processes in this time.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Stack of each thread that runs the program. The main thread of a Windows program has 1 MiB, which
+/// is too little to parse the command line in a debug build with all modules.
+const PROGRAM_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 pub(crate) fn default_workspace() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
@@ -145,10 +148,10 @@ pub(crate) fn parse_optional_observer(raw: Option<&str>) -> OmsResult<Option<Obs
     }
 }
 
-fn parse_optional_mode(raw: Option<&str>) -> OmsResult<Option<ExecutionModeChoice>> {
+pub(crate) fn parse_optional_mode(raw: Option<&str>) -> OmsResult<Option<ExecutionModeChoice>> {
     match raw {
         Some(value) => ExecutionModeChoice::parse(value).map(Some).ok_or_else(|| {
-            format!("invalid --mode `{value}` (expected `normal`, `plan`, `explore`, `goal`, or `prewalk`)")
+            format!("invalid --mode `{value}` (expected `normal`, `plan`, or `explore`)")
         }),
         None => Ok(None),
     }
@@ -208,38 +211,6 @@ pub(crate) fn approval_mode_override(yolo: bool) -> Option<ApprovalModeChoice> {
     yolo.then_some(ApprovalModeChoice::Yolo)
 }
 
-pub(crate) fn build_goal_budget(
-    max_time: Option<&str>,
-    warn_cost: Option<&str>,
-    max_cost: Option<&str>,
-) -> OmsResult<GoalLaunchBudget> {
-    let max_wall_clock_ms = max_time.map(parse_duration_ms_flag).transpose()?;
-    let warn_cost_micros_usd = warn_cost.map(parse_usd_micros_flag).transpose()?;
-    let max_cost_micros_usd = max_cost.map(parse_usd_micros_flag).transpose()?;
-    Ok(GoalLaunchBudget {
-        max_wall_clock_ms,
-        warn_cost_micros_usd,
-        max_cost_micros_usd,
-    })
-}
-
-pub(crate) fn resolve_mode_override(
-    mode: Option<&str>,
-    goal: Option<&str>,
-    prewalk: bool,
-) -> OmsResult<Option<ExecutionModeChoice>> {
-    if let Some(explicit) = parse_optional_mode(mode)? {
-        return Ok(Some(explicit));
-    }
-    if prewalk {
-        return Ok(Some(ExecutionModeChoice::Prewalk));
-    }
-    if goal.is_some_and(|text| !text.trim().is_empty()) {
-        return Ok(Some(ExecutionModeChoice::Goal));
-    }
-    Ok(None)
-}
-
 pub(crate) fn session_by_id(id: Option<NonZeroU64>) -> SessionRequest {
     id.map_or(SessionRequest::New, |id| {
         SessionRequest::OpenOrCreate(SessionId::new(id.get()))
@@ -254,18 +225,14 @@ fn build_launch_options_from_run(
 ) -> OmsResult<RuntimeLaunchOptions> {
     let explicit_data_dir = args.data_dir.is_some();
     let workspace = args.workspace.clone().unwrap_or_else(default_workspace);
-    let mut data_dir =
-        safe_data_dir_for_workspace(args.data_dir.clone(), cfg, config_path, &workspace, profile)?;
-    if !explicit_data_dir && profile.is_none() {
-        if let Some(sid) = args.session_id.map(NonZeroU64::get) {
-            if let Some((inferred_profile, inferred_dir)) = infer_profile_for_session(sid) {
-                print_note(Some(&format!(
-                    "inferred runtime profile `{inferred_profile}` for session #{sid}"
-                )));
-                data_dir = inferred_dir;
-            }
-        }
-    }
+    let data_dir = data_dir_for_session(
+        args.data_dir.clone(),
+        cfg,
+        config_path,
+        &workspace,
+        profile,
+        args.session_id,
+    )?;
     let mut opts = RuntimeLaunchOptions {
         workspace,
         data_dir,
@@ -280,18 +247,9 @@ fn build_launch_options_from_run(
         tools_override: args.tools.as_deref().map(ToolPackPreset::parse),
         memory_override: parse_optional_memory(args.memory.as_deref())?,
         observer_override: parse_optional_observer(args.observer.as_deref())?,
-        mode_override: resolve_mode_override(
-            args.mode.as_deref(),
-            args.goal.as_deref(),
-            args.prewalk,
-        )?,
+        mode_override: parse_optional_mode(args.mode.as_deref())?,
         routing: Routing::default(),
-        goal_override: args.goal.clone(),
-        goal_budget: build_goal_budget(
-            args.max_time.as_deref(),
-            args.warn_cost.as_deref(),
-            args.max_cost.as_deref(),
-        )?,
+        goal_override: None,
         explicit_store_modules: args.modules.clone(),
         auto_approve: args.auto_approve,
         approval_mode_override: approval_mode_override(args.yolo),
@@ -313,9 +271,27 @@ pub(crate) fn print_note(note: Option<&str>) {
 }
 
 fn main() -> ExitCode {
+    let program = thread::Builder::new()
+        .name("main".to_owned())
+        .stack_size(PROGRAM_STACK_BYTES)
+        .spawn(run_program);
+    let program = match program {
+        Ok(program) => program,
+        Err(err) => {
+            print_to_stderr(&format!("error: failed to start the program: {err}"));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // The message of a panic is already on stderr, and 101 is the exit code that Rust gives it.
+    program.join().unwrap_or(ExitCode::from(101))
+}
+
+fn run_program() -> ExitCode {
     let cli = Cli::from_command_line();
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_stack_size(PROGRAM_STACK_BYTES)
         .build()
     {
         Ok(rt) => rt,
@@ -751,17 +727,6 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             let cmd = Cli::command();
             run_dynamic_complete_cmd(&cmd, &cfg, &words)
         }
-        Some(Commands::Usage { data_dir, provider }) => {
-            let workspace = default_workspace();
-            let dir = safe_data_dir_for_workspace(
-                data_dir,
-                &cfg,
-                config_override.as_deref(),
-                &workspace,
-                active_profile.as_deref(),
-            )?;
-            run_usage_cmd(&dir, provider.as_deref(), json_out)
-        }
         Some(Commands::Worktree(args)) => {
             dispatch_worktree(
                 args,
@@ -773,28 +738,7 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
             .await
         }
         Some(Commands::Commit(args)) => dispatch_commit(args, json_out).await,
-        Some(Commands::Jobs(args)) => dispatch_jobs(
-            args,
-            &cfg,
-            config_override.as_deref(),
-            active_profile.as_deref(),
-            json_out,
-        ),
-        Some(Commands::Schedule(args)) => dispatch_schedule(
-            args,
-            &cfg,
-            config_override.as_deref(),
-            active_profile.as_deref(),
-            json_out,
-        ),
         Some(Commands::Secrets(args)) => dispatch_secrets(
-            args,
-            &cfg,
-            config_override.as_deref(),
-            active_profile.as_deref(),
-            json_out,
-        ),
-        Some(Commands::Stats(args)) => dispatch_stats(
             args,
             &cfg,
             config_override.as_deref(),
@@ -827,13 +771,6 @@ async fn dispatch(cli: Cli) -> OmsResult<()> {
         ),
         Some(Commands::Service(args)) => dispatch_service(args, json_out),
         Some(Commands::Update(args)) => dispatch_update(args, json_out).await,
-        Some(Commands::Skills(args)) => dispatch_skills(
-            args,
-            &cfg,
-            config_override.as_deref(),
-            active_profile.as_deref(),
-            json_out,
-        ),
         Some(Commands::A2a(args)) => dispatch_a2a(args).await,
     }
 }

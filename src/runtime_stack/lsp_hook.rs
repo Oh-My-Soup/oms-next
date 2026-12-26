@@ -52,6 +52,15 @@ impl PostEditDiagnosticsHook for LiveLspDiagnosticsHook {
             let Ok(granted) = self.lsp_tool.invocation_capabilities(&args) else {
                 continue;
             };
+            // Only a server that already runs is asked. Starting one needs an approval of its own,
+            // which the approval of the edit does not include.
+            let starts_a_server = granted
+                .iter()
+                .any(|capability| !matches!(capability, CapabilitySpec::FsRead { .. }));
+            if starts_a_server {
+                continue;
+            }
+
             let invocation = ToolInvocation {
                 logical_call_id: target.logical_call_id,
                 tool_id: "lsp".to_owned(),
@@ -64,6 +73,7 @@ impl PostEditDiagnosticsHook for LiveLspDiagnosticsHook {
             };
             let ctx = ToolExecutionContext {
                 host_caps: Arc::clone(&self.host_caps),
+                // The edit drops this call when it is cancelled, which the tool allows at any time.
                 cancel: CancelSignal::never(),
                 progress: ProgressReporter::noop(target.logical_call_id),
                 earlier_settled: EarlierSettled::hidden(),
@@ -183,15 +193,17 @@ impl Tool for PostEditWritethroughTool {
         invocation: ToolInvocation,
         ctx: ToolExecutionContext,
     ) -> Result<ToolOutput, SdkError> {
+        let mut cancel = ctx.cancel.clone();
         let output = self.inner.execute(invocation.clone(), ctx).await?;
-        if !output.is_error {
-            if let Some(middleware) = self.middleware.get() {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "post-edit LSP writethrough is fail-open and never fails an already-committed edit"
-                )]
-                let _ = middleware.after_tool_completed(&invocation, &output).await;
-            }
+        let Some(middleware) = self.middleware.get().filter(|_| !output.is_error) else {
+            return Ok(output);
+        };
+
+        // The edit is on disk now, so neither a cancel nor a failed query changes its result.
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {}
+            _ = middleware.after_tool_completed(&invocation, &output) => {}
         }
         Ok(output)
     }
@@ -199,6 +211,10 @@ impl Tool for PostEditWritethroughTool {
 
 #[cfg(test)]
 mod tests {
+    use oms_contracts::{BranchId, LogicalCallId, SessionId, TurnId};
+    use oms_security_runtime::{ConfinedFsCapBroker, LiveEpochFence};
+    use oms_tool_lsp::{LanguageServer, LspExecutionMode, LspToolConfig};
+
     use super::*;
 
     #[test]
@@ -207,5 +223,71 @@ mod tests {
         assert!(cfg.edit_tool_ids.contains("ast_edit"));
         assert!(cfg.edit_tool_ids.contains("edit"));
         assert!(cfg.edit_tool_ids.contains("write_file"));
+    }
+
+    /// The approval of an edit does not include running a program without a sandbox.
+    #[tokio::test]
+    async fn an_edit_never_starts_a_language_server() {
+        let dir = std::env::temp_dir().join(format!("oms-next-lsp-hook-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.rs"), "fn main() {}\n").unwrap();
+        let marker = dir.join("started");
+        let (program, args) = if cfg!(windows) {
+            let root = std::env::var("SystemRoot").unwrap();
+            (
+                format!("{root}\\System32\\cmd.exe"),
+                vec!["/C".to_owned(), "type nul > started".to_owned()],
+            )
+        } else {
+            (
+                "/bin/sh".to_owned(),
+                vec!["-c".to_owned(), ": > started".to_owned()],
+            )
+        };
+        let config = LspToolConfig::new(&dir).with_language_server(LanguageServer {
+            program: program.into(),
+            args,
+            languages: vec!["rust".to_owned()],
+            execution_mode: LspExecutionMode::CleanEnvProcess,
+            env: None,
+        });
+        let lsp_tool = Arc::new(LspTool::new(config));
+        let host_caps = Arc::new(ConfinedFsCapBroker::new(LiveEpochFence::initial()));
+        let hook = LiveLspDiagnosticsHook::new(Arc::clone(&lsp_tool), host_caps.clone());
+
+        let target = PostEditFileTarget {
+            session_id: SessionId::new(1),
+            branch_id: BranchId::initial(),
+            turn_id: TurnId::new(1),
+            logical_call_id: LogicalCallId::new(1),
+            tool_id: "edit".to_owned(),
+            path: "main.rs".to_owned(),
+        };
+        assert_eq!(hook.on_files_edited(&[target]).await.unwrap(), []);
+        assert!(!marker.exists());
+
+        // A call of the tool itself starts the server, so the hook had something to start.
+        let arguments = json!({"op": "diagnostics", "file": "main.rs"});
+        let invocation = ToolInvocation {
+            logical_call_id: LogicalCallId::new(2),
+            tool_id: "lsp".to_owned(),
+            granted_capabilities: lsp_tool.invocation_capabilities(&arguments).unwrap(),
+            arguments_json: arguments,
+            binding: None,
+            session_id: SessionId::new(1),
+            branch_id: BranchId::initial(),
+            turn_id: TurnId::new(1),
+        };
+        let ctx = ToolExecutionContext {
+            host_caps,
+            cancel: CancelSignal::never(),
+            progress: ProgressReporter::noop(LogicalCallId::new(2)),
+            earlier_settled: EarlierSettled::hidden(),
+        };
+        let answer = lsp_tool.execute(invocation, ctx).await;
+        assert!(answer.is_err() || answer.is_ok_and(|output| output.is_error));
+        assert!(marker.exists());
+        lsp_tool.shutdown_all().await;
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

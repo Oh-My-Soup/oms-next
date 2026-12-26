@@ -1,5 +1,5 @@
-//! Integration tests for profiles, completions, usage, and opt-in extension CLI subcommands
-//! across both lean default and `--all-features` builds.
+//! Integration tests for profiles, completions, and opt-in extension CLI subcommands across both
+//! lean default and `--all-features` builds.
 
 #![forbid(unsafe_code)]
 
@@ -52,23 +52,7 @@ fn completions_and_profile_alias_emit_valid_shell_scripts() {
 }
 
 #[test]
-fn usage_and_dynamic_complete_succeed_in_both_lean_and_full_builds() {
-    let dir = std::env::temp_dir().join(format!("oms-ext-cli-usage-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-
-    let usage = Command::new(oms_bin())
-        .args(["--json", "usage", "--data-dir"])
-        .arg(&dir)
-        .output()
-        .expect("usage command should execute");
-    assert!(
-        usage.status.success(),
-        "usage failed: {}",
-        String::from_utf8_lossy(&usage.stderr)
-    );
-    let payload: serde_json::Value = serde_json::from_slice(&usage.stdout).unwrap();
-    assert!(payload.is_object(), "{payload}");
-
+fn dynamic_complete_succeeds_in_both_lean_and_full_builds() {
     let complete = Command::new(oms_bin())
         .args(["__complete", "--", "run", "--mo"])
         .output()
@@ -76,8 +60,6 @@ fn usage_and_dynamic_complete_succeed_in_both_lean_and_full_builds() {
     assert!(complete.status.success());
     let candidates = String::from_utf8_lossy(&complete.stdout);
     assert!(candidates.contains("--model"), "{candidates}");
-
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -147,17 +129,18 @@ fn extension_subcommands_either_run_cleanly_or_report_opt_in_enable_hint() {
             .args(["service", "generate"])
             .output()
             .expect("native service generate should execute");
+        let native_stdout = String::from_utf8_lossy(&native.stdout);
+        let native_stderr = String::from_utf8_lossy(&native.stderr);
+        #[cfg(windows)]
+        assert_names_the_current_user(&native_stdout, &native_stderr);
+        #[cfg(not(windows))]
         assert!(
             native.status.success(),
-            "native service generate failed: {}",
-            String::from_utf8_lossy(&native.stderr)
+            "native service generate failed: {native_stderr}"
         );
-        let native_stdout = String::from_utf8_lossy(&native.stdout);
         #[cfg(target_os = "macos")]
         assert!(native_stdout.contains("<plist"), "{native_stdout}");
-        #[cfg(target_os = "windows")]
-        assert!(native_stdout.contains("<service>"), "{native_stdout}");
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         assert!(native_stdout.contains("[Unit]"), "{native_stdout}");
     } else {
         assert!(!service.status.success());
@@ -241,25 +224,6 @@ fn extension_subcommands_either_run_cleanly_or_report_opt_in_enable_hint() {
         assert!(stderr.contains("worktree"), "{stderr}");
     }
 
-    // `skills list`: works under `session-ops`, emits enable hint in lean builds.
-    let skills = Command::new(oms_bin())
-        .args(["--json", "skills", "--data-dir"])
-        .arg(&data_dir)
-        .arg("list")
-        .output()
-        .expect("skills list should execute");
-    if cfg!(feature = "session-ops") {
-        assert!(
-            skills.status.success(),
-            "skills list failed: {}",
-            String::from_utf8_lossy(&skills.stderr)
-        );
-    } else {
-        assert!(!skills.status.success());
-        let stderr = String::from_utf8_lossy(&skills.stderr);
-        assert!(stderr.contains("session-ops"), "{stderr}");
-    }
-
     // `a2a --help`: works under `a2a`, emits enable hint in lean builds.
     let a2a = Command::new(oms_bin())
         .args(["a2a", "--help"])
@@ -272,8 +236,15 @@ fn extension_subcommands_either_run_cleanly_or_report_opt_in_enable_hint() {
             String::from_utf8_lossy(&a2a.stderr)
         );
         let stdout = String::from_utf8_lossy(&a2a.stdout);
+        assert!(stdout.contains("Usage: oms-next a2a "), "{stdout}");
         assert!(stdout.contains("discover"), "{stdout}");
-        assert!(stdout.contains("bridge"), "{stdout}");
+        // Both only echoed what they got.
+        let offers = |name: &str| {
+            stdout
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(name))
+        };
+        assert!(!offers("serve") && !offers("bridge"), "{stdout}");
     } else {
         assert!(!a2a.status.success());
         let stderr = String::from_utf8_lossy(&a2a.stderr);
@@ -283,8 +254,23 @@ fn extension_subcommands_either_run_cleanly_or_report_opt_in_enable_hint() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The rights in the service file go to the user who generates it. A system account, which runs some
+/// build machines, gets none.
+#[cfg(windows)]
+fn assert_names_the_current_user(stdout: &str, stderr: &str) {
+    let sid = oms_platform_user::windows::Sid::current_user()
+        .unwrap()
+        .to_string();
+    if sid.starts_with("S-1-5-21-") {
+        assert!(stdout.contains("<service>"), "{stdout}{stderr}");
+        assert!(stdout.contains(&format!(";;;{sid})")), "{stdout}");
+    } else {
+        assert!(stderr.contains("SID"), "{stderr}");
+    }
+}
+
 #[test]
-fn admin_and_usage_commands_ignore_workspace_resident_config_data_dir() {
+fn admin_commands_ignore_workspace_resident_config_data_dir() {
     let dir = std::env::temp_dir().join(format!("oms-ext-cli-admin-guard-{}", std::process::id()));
     if dir.exists() {
         std::fs::remove_dir_all(&dir).unwrap();
@@ -303,7 +289,6 @@ fn admin_and_usage_commands_ignore_workspace_resident_config_data_dir() {
     .unwrap();
 
     for subcmd in [
-        &["--json", "usage"][..],
         &["--json", "auth", "status"][..],
         &["--json", "session", "list"][..],
         &["--json", "gc"][..],

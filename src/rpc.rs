@@ -25,7 +25,7 @@ use std::{
 
 use oms_contracts::{EffortPolicy, ModelPresetName, RunId, SessionId, ThinkingEffort, TurnId};
 use oms_frontend_rpc::{
-    RpcContext, RpcError, RpcExecutionMode, RpcServer, RpcTodoItem, StreamingBehavior,
+    RpcContext, RpcError, RpcErrorCode, RpcExecutionMode, RpcServer, RpcTodoItem, StreamingBehavior,
 };
 use oms_runtime::{AutoApproveTrustedChannel, RuntimeError, TurnSummary};
 use oms_sdk::{CancelSignal, TrustedApprovalChannel};
@@ -47,17 +47,15 @@ use crate::{
 
 const TURN_END_LIMIT: Duration = Duration::from_secs(2);
 const TOOLS_END_LIMIT: Duration = Duration::from_secs(1);
-const MAX_QUEUED_STEERING: usize = 64;
 const MAX_QUEUED_FOLLOW_UPS: usize = 64;
 
-/// Lock-free / non-blocking session metadata kept outside the turn mutex so `abort`, `steer`,
-/// `follow_up`, and `session.info` never block behind an active turn.
+/// Lock-free / non-blocking session metadata kept outside the turn mutex so `abort`, `follow_up`,
+/// and `session.info` never block behind an active turn.
 struct RpcSessionMeta {
     session_id: SessionId,
     branch_id: AtomicU64,
     lease_epoch: AtomicU64,
     cancel_slot: StdMutex<Option<watch::Sender<bool>>>,
-    steering: StdMutex<VecDeque<String>>,
     follow_ups: StdMutex<VecDeque<String>>,
     last_run_id: AtomicU64,
     last_turn_id: AtomicU64,
@@ -90,19 +88,6 @@ impl RpcSessionMeta {
         slot.is_some()
     }
 
-    fn enqueue_steering(&self, text: &str) -> Result<(), RpcError> {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return Err(RpcError::invalid_params("steering text must not be empty"));
-        }
-        let mut queue = self.steering.lock().unwrap_or_else(PoisonError::into_inner);
-        if queue.len() >= MAX_QUEUED_STEERING {
-            return Err(RpcError::limit_exceeded("steering queue capacity reached"));
-        }
-        queue.push_back(trimmed.to_owned());
-        Ok(())
-    }
-
     fn enqueue_follow_up(&self, text: &str) -> Result<usize, RpcError> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -119,34 +104,32 @@ impl RpcSessionMeta {
         Ok(queue.len())
     }
 
-    /// Atomically inspect `cancel_slot` and enqueue a streaming `steer` or `follow_up` prompt
-    /// while holding `cancel_slot` (strict lock order: `cancel_slot` -> queue), closing the
-    /// TOCTOU window with [`Self::pop_follow_up_or_clear_streaming`].
+    /// Atomically inspect `cancel_slot` and enqueue a prompt behind the running turn while holding
+    /// `cancel_slot` (strict lock order: `cancel_slot` -> queue), closing the TOCTOU window with
+    /// [`Self::pop_follow_up_or_clear_streaming`]. Returns the length of the queue, or `None` if no
+    /// turn is running.
     fn try_enqueue_streaming_prompt(
         &self,
         behavior: Option<StreamingBehavior>,
         text: &str,
-        sid: SessionId,
-    ) -> Result<bool, RpcError> {
+    ) -> Result<Option<usize>, RpcError> {
         let slot = self
             .cancel_slot
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if slot.is_none() {
-            return Ok(false);
+            return Ok(None);
         }
         match behavior {
-            Some(StreamingBehavior::Steer) => {
-                self.enqueue_steering(text)?;
-                Ok(true)
-            }
-            Some(StreamingBehavior::FollowUp) => {
-                self.enqueue_follow_up(text)?;
-                Ok(true)
-            }
+            // The engine reads no input during a turn.
+            Some(StreamingBehavior::Steer) => Err(RpcError::protocol(
+                RpcErrorCode::NotSupported,
+                "a running turn cannot be steered; use `follow_up`, or `abort` it first",
+            )),
+            Some(StreamingBehavior::FollowUp) => self.enqueue_follow_up(text).map(Some),
             None => Err(RpcError::session_busy(format!(
-                "session #{} already has an active turn; specify `streaming_behavior` (`steer` or `follow_up`)",
-                sid.as_u64()
+                "session #{} already has an active turn; specify `streaming_behavior` `follow_up`",
+                self.session_id.as_u64()
             ))),
         }
     }
@@ -171,27 +154,62 @@ impl RpcSessionMeta {
         }
     }
 
-    fn drain_steering_prefix(&self, prompt: String) -> String {
-        let mut notes = Vec::new();
-        {
-            let mut queue = self.steering.lock().unwrap_or_else(PoisonError::into_inner);
-            while let Some(item) = queue.pop_front() {
-                notes.push(format!("[steering] {item}"));
-            }
+    fn set_preset(&self, preset: Option<ModelPresetName>) {
+        *self
+            .active_preset
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = preset;
+    }
+
+    /// Take over what the client gave the session from the runtime that this one replaces.
+    fn take_over(&self, old: &Self) {
+        self.take_follow_ups(old);
+        for (new, old) in [
+            (&self.last_run_id, &old.last_run_id),
+            (&self.last_turn_id, &old.last_turn_id),
+        ] {
+            new.store(old.load(Ordering::Acquire), Ordering::Release);
         }
-        if notes.is_empty() {
-            prompt
-        } else if prompt.is_empty() {
-            notes.join("\n")
-        } else {
-            format!("{}\n\n{prompt}", notes.join("\n"))
-        }
+        self.retry_attempts.store(
+            old.retry_attempts.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        self.pinned
+            .store(old.pinned.load(Ordering::Acquire), Ordering::Release);
+        self.active_preset
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone_from(
+                &old.active_preset
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+        self.todos
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone_from(&old.todos.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// Move the follow-ups that wait in `old` behind those of this session.
+    fn take_follow_ups(&self, old: &Self) {
+        let mut waiting = std::mem::take(
+            &mut *old
+                .follow_ups
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        self.follow_ups
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .append(&mut waiting);
     }
 }
 
 struct LiveRpcSession {
     meta: Arc<RpcSessionMeta>,
     stack: Mutex<Option<ActiveRuntimeStack>>,
+    /// What the session was built from, with the settings of its workspace.
+    cfg: OmsNextConfig,
     launch_opts: RuntimeLaunchOptions,
 }
 
@@ -204,6 +222,8 @@ pub(crate) struct LiveRpcHost {
     sessions: Mutex<BTreeMap<SessionId, Arc<LiveRpcSession>>>,
     active_session: Mutex<Option<SessionId>>,
     fork_lock: Mutex<()>,
+    /// Held while a session is opened, changed, or deleted, so that no request undoes another.
+    change_lock: Mutex<()>,
 }
 
 impl LiveRpcHost {
@@ -220,6 +240,7 @@ impl LiveRpcHost {
             sessions: Mutex::new(BTreeMap::new()),
             active_session: Mutex::new(None),
             fork_lock: Mutex::new(()),
+            change_lock: Mutex::new(()),
         }
     }
 
@@ -286,19 +307,13 @@ impl LiveRpcHost {
         let lease_epoch = stack.coordinator.writer_lease_epoch().as_u64();
         let mode = rpc_mode_from_choice(launch_opts.mode_override.unwrap_or(cfg.mode));
         let model = stack.provider_spec.model_id.clone();
-        let effort = effort_policy_from_str(
-            launch_opts
-                .thinking_effort_override
-                .as_deref()
-                .unwrap_or(&cfg.thinking_effort),
-        );
+        let effort = effort_policy_from_str(&stack.provider_spec.thinking_effort);
 
         let meta = Arc::new(RpcSessionMeta {
             session_id,
             branch_id: AtomicU64::new(branch_id),
             lease_epoch: AtomicU64::new(lease_epoch),
             cancel_slot: StdMutex::new(None),
-            steering: StdMutex::new(VecDeque::new()),
             follow_ups: StdMutex::new(VecDeque::new()),
             last_run_id: AtomicU64::new(0),
             last_turn_id: AtomicU64::new(0),
@@ -315,8 +330,31 @@ impl LiveRpcHost {
         Ok(Arc::new(LiveRpcSession {
             meta,
             stack: Mutex::new(Some(stack)),
+            cfg,
             launch_opts,
         }))
+    }
+
+    /// The open session `requested`, or else the active one. `None` if no session is active.
+    async fn open_session(
+        &self,
+        requested: Option<SessionId>,
+    ) -> Result<Option<Arc<LiveRpcSession>>, RpcError> {
+        let target = match requested {
+            Some(sid) => Some(sid),
+            None => *self.active_session.lock().await,
+        };
+        let Some(sid) = target else {
+            return Ok(None);
+        };
+        let open = self.sessions.lock().await.get(&sid).cloned();
+        if open.is_none() && requested.is_some() {
+            return Err(RpcError::session_not_found(format!(
+                "session #{} is not open",
+                sid.as_u64()
+            )));
+        }
+        Ok(open)
     }
 
     async fn resolve_session(
@@ -325,25 +363,18 @@ impl LiveRpcHost {
         ctx: &RpcContext,
         auto_create: bool,
     ) -> Result<Arc<LiveRpcSession>, RpcError> {
-        let target_id = match requested {
-            Some(sid) => Some(sid),
-            None => *self.active_session.lock().await,
-        };
-        if let Some(sid) = target_id {
-            if let Some(existing) = self.sessions.lock().await.get(&sid).cloned() {
-                return Ok(existing);
-            }
-            if requested.is_some() {
-                return Err(RpcError::session_not_found(format!(
-                    "session #{} is not open",
-                    sid.as_u64()
-                )));
-            }
+        if let Some(open) = self.open_session(requested).await? {
+            return Ok(open);
         }
         if !auto_create {
             return Err(RpcError::session_not_found(
                 "no active RPC session; call `session.new` or `session.resume` first",
             ));
+        }
+        let _changing = self.change_lock.lock().await;
+        // Another prompt may have opened one in the meantime.
+        if let Some(open) = self.open_session(requested).await? {
+            return Ok(open);
         }
         let session = self
             .build_live_session(self.base_opts.clone(), ctx, None)
@@ -354,67 +385,49 @@ impl LiveRpcHost {
         Ok(session)
     }
 
+    /// Restart the runtime of a session with the options that `change` sets. If the new runtime
+    /// does not start, the old one goes on.
+    async fn rebuild_session(
+        &self,
+        requested: Option<SessionId>,
+        ctx: &RpcContext,
+        change: impl FnOnce(&OmsNextConfig, &mut RuntimeLaunchOptions) -> Result<(), RpcError> + Send,
+    ) -> Result<Arc<LiveRpcSession>, RpcError> {
+        // Two changes at once must build on each other, so the options are read under the lock.
+        let _changing = self.change_lock.lock().await;
+        let existing = self.resolve_session(requested, ctx, false).await?;
+        let mut next_opts = existing.launch_opts.clone();
+        next_opts.session_id = Some(existing.meta.session_id.as_u64());
+        next_opts.branch_id = Some(existing.meta.branch_id.load(Ordering::Acquire));
+        next_opts.require_existing_session = true;
+        change(&existing.cfg, &mut next_opts)?;
+        self.replace_session(&existing, next_opts, ctx).await
+    }
+
+    /// Put a runtime with `next_opts` in the place of `existing`. The caller holds `change_lock`.
     async fn replace_session(
         &self,
         existing: &Arc<LiveRpcSession>,
         next_opts: RuntimeLaunchOptions,
         ctx: &RpcContext,
-        mode_override: Option<RpcExecutionMode>,
-        selected_model: Option<String>,
-        effort_override: Option<EffortPolicy>,
     ) -> Result<Arc<LiveRpcSession>, RpcError> {
-        let existing_label = existing
+        let label = existing
             .meta
             .label
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let rebuilt = self
-            .build_live_session(next_opts, ctx, existing_label)
-            .await?;
-        if let Some(mode) = mode_override {
-            *rebuilt
-                .meta
-                .mode
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = mode;
-        }
-        if let Some(model) = selected_model {
-            *rebuilt
-                .meta
-                .model
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = model;
-        }
-        if let Some(effort) = effort_override {
-            *rebuilt
-                .meta
-                .effort
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = effort;
-        }
-        rebuilt.meta.pinned.store(
-            existing.meta.pinned.load(Ordering::Acquire),
-            Ordering::Release,
-        );
-        {
-            let todos = existing
-                .meta
-                .todos
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            *rebuilt
-                .meta
-                .todos
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = todos;
-        }
+        let rebuilt = self.build_live_session(next_opts, ctx, label).await?;
+        rebuilt.meta.take_over(&existing.meta);
+        self.sessions
+            .lock()
+            .await
+            .insert(rebuilt.meta.session_id, Arc::clone(&rebuilt));
 
-        let sid = rebuilt.meta.session_id;
-        self.sessions.lock().await.insert(sid, Arc::clone(&rebuilt));
         existing.meta.cancel_turn();
         close_rpc_session(Arc::clone(existing)).await;
+        // A client can have queued more until the old turn ended.
+        rebuilt.meta.take_follow_ups(&existing.meta);
         Ok(rebuilt)
     }
 }
@@ -477,7 +490,6 @@ async fn execute_single_rpc_turn(
     prompt_text: String,
     ctx: &RpcContext,
 ) -> Result<TurnSummary, RpcError> {
-    let effective_prompt = session.meta.drain_steering_prefix(prompt_text);
     let (cancel_tx, cancel_signal) = CancelSignal::channel();
     *session
         .meta
@@ -493,7 +505,7 @@ async fn execute_single_rpc_turn(
         stack.redactor.clone(),
     ));
 
-    let result = stack.run_turn(&effective_prompt, cancel_signal).await;
+    let result = stack.run_turn(&prompt_text, cancel_signal).await;
     session.meta.lease_epoch.store(
         stack.coordinator.writer_lease_epoch().as_u64(),
         Ordering::Release,
@@ -575,21 +587,23 @@ async fn close_rpc_session(session: Arc<LiveRpcSession>) {
     }
 }
 
-pub(super) const fn rpc_mode_from_choice(choice: ExecutionModeChoice) -> RpcExecutionMode {
+const fn rpc_mode_from_choice(choice: ExecutionModeChoice) -> RpcExecutionMode {
     match choice {
-        ExecutionModeChoice::Plan | ExecutionModeChoice::Prewalk => RpcExecutionMode::Plan,
+        ExecutionModeChoice::Plan => RpcExecutionMode::Plan,
         ExecutionModeChoice::Explore => RpcExecutionMode::ReadOnly,
-        ExecutionModeChoice::Normal | ExecutionModeChoice::Goal => RpcExecutionMode::Default,
+        ExecutionModeChoice::Normal => RpcExecutionMode::Default,
     }
 }
 
-pub(super) const fn choice_from_rpc_mode(mode: RpcExecutionMode) -> ExecutionModeChoice {
+fn choice_from_rpc_mode(mode: RpcExecutionMode) -> Result<ExecutionModeChoice, RpcError> {
     match mode {
-        RpcExecutionMode::Plan => ExecutionModeChoice::Plan,
-        RpcExecutionMode::ReadOnly => ExecutionModeChoice::Explore,
-        RpcExecutionMode::Default | RpcExecutionMode::Fast | RpcExecutionMode::Slow => {
-            ExecutionModeChoice::Normal
-        }
+        RpcExecutionMode::Plan => Ok(ExecutionModeChoice::Plan),
+        RpcExecutionMode::ReadOnly => Ok(ExecutionModeChoice::Explore),
+        RpcExecutionMode::Default => Ok(ExecutionModeChoice::Normal),
+        RpcExecutionMode::Fast | RpcExecutionMode::Slow => Err(RpcError::protocol(
+            RpcErrorCode::NotSupported,
+            "the modes `fast` and `slow` are not supported; use `model.set` or `effort.set`",
+        )),
     }
 }
 

@@ -1235,17 +1235,10 @@ async fn read_file_png_image_is_sent_on_next_provider_request() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
-#[cfg(feature = "middleware-advanced")]
+/// Tools of these names have no engine behind them that would do what they say.
 #[tokio::test]
-async fn middleware_advanced_pack_registers_via_custom_and_full_presets() {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "oms-next-mw-adv-pack-{}-{nanos}",
-        std::process::id()
-    ));
+async fn the_full_pack_has_no_tools_without_a_function_and_no_eval_that_nobody_checks() {
+    let dir = std::env::temp_dir().join(format!("oms-next-full-pack-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let session_store = open_test_session_store(&dir);
     let store = StoreManager::new(
@@ -1254,55 +1247,63 @@ async fn middleware_advanced_pack_registers_via_custom_and_full_presets() {
     );
     let epochs = LiveEpochFence::initial();
     let redactor = test_redactor();
-    let assembled = assemble_tools(
-        &ToolPackPreset::parse("middleware-advanced"),
-        &dir,
-        true,
-        &dir,
-        &session_store,
-        SessionId::new(1),
-        &store,
-        &ExecutionContextScope::UserGlobal,
-        PolicyEpoch::initial(),
-        &AuthorizationDomain::new("test").unwrap(),
-        CapabilitySet::unbounded(),
-        Arc::new(ConfinedFsCapBroker::new(epochs.clone())),
-        &epochs,
-        &redactor,
-        #[cfg(all(feature = "context-discovery", feature = "tool-files"))]
-        None,
-        &[],
-        false,
-        #[cfg(feature = "mesh")]
-        &[],
-        &OmsNextConfig::default(),
-        false,
-        &std::convert::identity,
-    )
-    .await
-    .unwrap();
+    let mut cfg = OmsNextConfig::default();
+    // The servers of the user that runs the tests do not matter here.
+    cfg.mcp.only_mcp = Some(Vec::new());
+    cfg.restricted_paths = vec!["secrets/**".to_owned()];
+    let assemble = async |automatic_approval| {
+        assemble_tools(
+            &ToolPackPreset::Full,
+            &dir,
+            true,
+            &dir,
+            &session_store,
+            SessionId::new(1),
+            &store,
+            &ExecutionContextScope::UserGlobal,
+            PolicyEpoch::initial(),
+            &AuthorizationDomain::new("test").unwrap(),
+            CapabilitySet::unbounded(),
+            Arc::new(ConfinedFsCapBroker::new(epochs.clone())),
+            &epochs,
+            &redactor,
+            #[cfg(all(feature = "context-discovery", feature = "tool-files"))]
+            None,
+            &[],
+            false,
+            #[cfg(feature = "mesh")]
+            &[],
+            &cfg,
+            automatic_approval,
+            &std::convert::identity,
+        )
+        .await
+        .unwrap()
+        .active_tool_ids
+    };
 
-    for expected in [
-        oms_middleware_advanced::ADVISE_TOOL_ID,
-        oms_middleware_advanced::LEARN_TOOL_ID,
-        oms_middleware_advanced::MANAGE_SKILL_TOOL_ID,
-        oms_middleware_advanced::VIBE_ASSIGN_TOOL_ID,
-        oms_middleware_advanced::VIBE_STATUS_TOOL_ID,
-        oms_middleware_advanced::VIBE_REVIEW_TOOL_ID,
+    let asked = assemble(false).await;
+    let unattended = assemble(true).await;
+    for stub in [
+        "advise",
+        "ask",
+        "desktop",
+        "desktop_observe",
+        "goal",
+        "learn",
+        "manage_skill",
+        "notes",
+        "vibe_assign",
+        "vibe_review",
+        "vibe_status",
+        "wait",
     ] {
-        assert!(
-            assembled.active_tool_ids.iter().any(|id| id == expected),
-            "missing `{expected}` in {:?}",
-            assembled.active_tool_ids
-        );
+        assert!(!asked.iter().any(|id| id == stub), "{stub}: {asked:?}");
     }
-    let mut dummy_notices = Vec::new();
-    assert!(
-        requested_tool_packs(&ToolPackPreset::Full, &mut dummy_notices)
-            .contains(&"middleware-advanced")
-    );
+    let has_eval = |tools: &[String]| tools.iter().any(|id| id == "eval");
+    assert_eq!(has_eval(&asked), cfg!(feature = "tool-eval"));
+    assert!(!has_eval(&unattended), "{unattended:?}");
 
-    drop(assembled);
     drop(store);
     drop(session_store);
     fs::remove_dir_all(&dir).unwrap();

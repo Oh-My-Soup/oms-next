@@ -32,13 +32,13 @@ $ProviderFeatures = @(
 )
 $ToolFeatures = @(
     'tool-files', 'tool-edit', 'tool-shell', 'tool-board', 'tool-mcp-bridge', 'tool-lsp',
-    'tool-dap', 'tool-re-disasm', 'tool-ssh', 'tool-browser', 'tool-desktop', 'tool-web',
+    'tool-dap', 'tool-re-disasm', 'tool-ssh', 'tool-browser', 'tool-web',
     'tool-git', 'tool-forge', 'tool-ast', 'tool-docs', 'tool-eval', 'tool-interact',
-    'async-jobs', 'a2a', 'mesh'
+    'a2a', 'mesh'
 )
 $OtherFeatures = @(
     'auth', 'secrets', 'context-discovery', 'memory-mnemopi', 'observer-observational', 'stats',
-    'middleware-core', 'middleware-advanced', 'worktree', 'session-ops',
+    'middleware-core', 'worktree', 'session-ops',
     'frontend-tui', 'frontend-acp', 'frontend-rpc'
 )
 $AllFeatures = $ProviderFeatures + $ToolFeatures + $OtherFeatures
@@ -69,32 +69,18 @@ $Aliases = @{
     'ast-grep'       = 'tool-ast'
     'ast-edit'       = 'tool-ast'
     'markit'         = 'tool-docs'
-    'ask'            = 'tool-interact'
     'todo'           = 'tool-interact'
-    'notes'          = 'tool-interact'
-    'jobs'           = 'async-jobs'
-    'wait'           = 'async-jobs'
-    'scheduler'      = 'async-jobs'
-    'schedule'       = 'async-jobs'
-    'heartbeat'      = 'async-jobs'
-    'oms/async-jobs' = 'async-jobs'
     'agent2agent'    = 'a2a'
     'wt'             = 'worktree'
     'context'        = 'context-discovery'
     'mnemopi'        = 'memory-mnemopi'
     'observational'  = 'observer-observational'
     'toks'           = 'stats'
-    'trace'          = 'stats'
     'middleware'     = 'middleware-core'
-    'advisor'        = 'middleware-advanced'
-    'autolearn'      = 'middleware-advanced'
-    'auto-thinking'  = 'middleware-advanced'
-    'vibe'           = 'middleware-advanced'
     'export-html'    = 'session-ops'
     'anonymize'      = 'session-ops'
     'archive'        = 'session-ops'
     'updater'        = 'session-ops'
-    'skills'         = 'session-ops'
     'tui'            = 'frontend-tui'
     'acp'            = 'frontend-acp'
     'rpc'            = 'frontend-rpc'
@@ -201,17 +187,14 @@ function Read-Selection {
 
     Write-Host ''
     Write-Host '4) Middleware:'
-    if (Read-YesNo '   Enable `middleware-core` (mode gates, Shake, TTSR, loop)?' $false) {
+    if (Read-YesNo '   Enable `middleware-core` (mode gates, Shake, TTSR)?' $false) {
         $picked += 'middleware-core'
-    }
-    if (Read-YesNo '   Enable `middleware-advanced` (auto-thinking, advisor, autolearn, vibe)?' $false) {
-        $picked += 'middleware-advanced'
     }
 
     Write-Host ''
     Write-Host '5) Tools (comma-separated, `none`, or `all-tools`):'
-    Write-Host '   files, edit, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, desktop, web,'
-    Write-Host '   git, forge, ast, docs, eval, interact, async-jobs, a2a, mesh'
+    Write-Host '   files, edit, shell, board, mcp, lsp, dap, re-disasm, ssh, browser, web,'
+    Write-Host '   git, forge, ast, docs, eval, interact, a2a, mesh'
     $picked += Read-Line '   Select tools' 'none'
 
     Write-Host ''
@@ -219,7 +202,7 @@ function Read-Selection {
     if (Read-YesNo '   Enable encrypted `oms-auth` credential store (`auth`)?' $false) {
         $picked += 'auth'
     }
-    if (Read-YesNo '   Enable reversible `oms-secrets` obfuscator and vault (`secrets`)?' $false) {
+    if (Read-YesNo '   Enable `oms-secrets` vault and scanner (`secrets`)?' $false) {
         $picked += 'secrets'
     }
     if (Read-YesNo '   Enable VCS-bounded `oms-context-discovery` (`AGENTS.md`, skills, rules)?' $false) {
@@ -228,10 +211,10 @@ function Read-Selection {
     if (Read-YesNo '   Enable `oms-worktree` managed Git/CoW worktrees (`worktree`)?' $false) {
         $picked += 'worktree'
     }
-    if (Read-YesNo '   Enable `oms-stats` usage rollups, tokenizer and trace (`stats`)?' $false) {
+    if (Read-YesNo '   Enable `oms-stats` token counter (`stats`)?' $false) {
         $picked += 'stats'
     }
-    if (Read-YesNo '   Enable `oms-session-ops` import/export-html/anonymize/archive/skills (`session-ops`)?' $false) {
+    if (Read-YesNo '   Enable `oms-session-ops` import/export-html/anonymize/archive (`session-ops`)?' $false) {
         $picked += 'session-ops'
     }
 

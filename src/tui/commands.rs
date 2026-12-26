@@ -2,13 +2,14 @@
 
 use std::time::Duration;
 
-use oms_contracts::{HostUiRequest, HostUiResponse};
+use oms_contracts::{CompactionMode, HostUiRequest, HostUiResponse};
+use oms_runtime::CompactionRequest;
 use tokio::sync::watch;
 
 use super::{
     APPROVAL_LIMIT, TuiWorkerState,
     actions::{ActionOutcome, send_rewind_entries, send_tree_nodes},
-    commands_extra::{ExtraCommandResult, handle_extra_command},
+    commands_extra::handle_extra_command,
     export::handle_export_command,
     live_stack::LiveStackHandle,
     model_commands::{
@@ -41,7 +42,7 @@ pub(super) fn split_command(command: &str) -> (String, &str) {
     (name.to_ascii_lowercase(), arg.trim())
 }
 
-/// Run one command. Returns whether to continue, run a fallback prompt, or end the program.
+/// Run one command. Returns what the worker does next.
 pub(super) async fn handle_runtime_command(
     state: &mut TuiWorkerState,
     raw_cmd: &str,
@@ -65,10 +66,9 @@ pub(super) async fn handle_runtime_command(
         "/plan" => {
             let next_mode = match state.mode() {
                 ExecutionModeChoice::Plan => ExecutionModeChoice::Normal,
-                ExecutionModeChoice::Normal
-                | ExecutionModeChoice::Explore
-                | ExecutionModeChoice::Goal
-                | ExecutionModeChoice::Prewalk => ExecutionModeChoice::Plan,
+                ExecutionModeChoice::Normal | ExecutionModeChoice::Explore => {
+                    ExecutionModeChoice::Plan
+                }
             };
             Box::pin(switch_mode(state, next_mode, shutdown_rx)).await
         }
@@ -130,7 +130,7 @@ pub(super) async fn handle_runtime_command(
             false
         }
         "/compact" => {
-            handle_compact_command(state).await;
+            compact_context(state, "COMPACT", None).await;
             false
         }
         "/doctor" => {
@@ -141,17 +141,17 @@ pub(super) async fn handle_runtime_command(
             handle_status_command(state).await;
             false
         }
-        _ => match Box::pin(handle_extra_command(state, &name, arg, shutdown_rx)).await {
-            ExtraCommandResult::Handled(ending) => ending,
-            ExtraCommandResult::RunPrompt(prompt) => return ActionOutcome::RunPrompt(prompt),
-            ExtraCommandResult::Unknown => {
-                state
-                    .ui
-                    .warning("CMD", format!("There is no command `{name}`. See `/help`."))
-                    .await;
-                false
+        _ => {
+            let handled = Box::pin(handle_extra_command(state, &name, arg, shutdown_rx)).await;
+            if let Some(outcome) = handled {
+                return outcome;
             }
-        },
+            state
+                .ui
+                .warning("CMD", format!("There is no command `{name}`. See `/help`."))
+                .await;
+            false
+        }
     };
     if ending {
         ActionOutcome::Ending
@@ -216,10 +216,7 @@ async fn switch_mode(
     }
     let meaning = match next_mode {
         ExecutionModeChoice::Normal => "The agent may use all of its tools.",
-        ExecutionModeChoice::Goal => {
-            "The agent executes autonomously within configured goal budgets."
-        }
-        ExecutionModeChoice::Plan | ExecutionModeChoice::Explore | ExecutionModeChoice::Prewalk => {
+        ExecutionModeChoice::Plan | ExecutionModeChoice::Explore => {
             "The agent can read, but not change anything."
         }
     };
@@ -270,20 +267,37 @@ async fn handle_goal_command(
     false
 }
 
-/// Shorten the history that the next requests send, if it needs that.
-async fn handle_compact_command(state: &mut TuiWorkerState) {
-    const CODE: &str = "COMPACT";
+/// Shorten the history that the next requests send, if it needs that. The notices have this `code`.
+/// Without a `mode`, the policy of the runtime chooses one.
+pub(super) async fn compact_context(
+    state: &mut TuiWorkerState,
+    code: &str,
+    mode: Option<CompactionMode>,
+) {
     let Some(live) = state.active.as_mut() else {
-        state.ui.warning(CODE, NO_RUNTIME).await;
+        state.ui.warning(code, NO_RUNTIME).await;
         return;
     };
 
-    let context_limit = live.stack.provider_spec.context_window_tokens.max(1);
-    let result = match live.stack.coordinator.compact_session(context_limit).await {
+    let context_limit_tokens = live.stack.provider_spec.context_window_tokens.max(1);
+    let coordinator = &mut live.stack.coordinator;
+    let compacted = match mode {
+        Some(mode) => {
+            let request = CompactionRequest {
+                context_limit_tokens,
+                mode,
+                focus: None,
+                force_below_hysteresis: false,
+            };
+            coordinator.compact_session_with_options(request).await
+        }
+        None => coordinator.compact_session(context_limit_tokens).await,
+    };
+    let result = match compacted {
         Ok(result) => result,
         Err(error) => {
             let text = format!("The context was not compacted: {}", scrub(live, &error));
-            state.ui.error(CODE, text).await;
+            state.ui.error(code, text).await;
             return;
         }
     };
@@ -298,13 +312,13 @@ async fn handle_compact_command(state: &mut TuiWorkerState) {
     if result.messages_before == 0 {
         state
             .ui
-            .info(CODE, "There is nothing to compact yet.")
+            .info(code, "There is nothing to compact yet.")
             .await;
     } else if result.stage_applied == 0 {
         state
             .ui
             .info(
-                CODE,
+                code,
                 format!(
                     "The conversation has about {} tokens, which is below 80% of the context window. Nothing had to change.",
                     grouped(result.before_tokens)
@@ -316,7 +330,7 @@ async fn handle_compact_command(state: &mut TuiWorkerState) {
         state
             .ui
             .success(
-                CODE,
+                code,
                 format!(
                     "Compacted the context from about {} to {} tokens, and from {} to {}. The saved session still has every message.",
                     grouped(result.before_tokens),
@@ -331,7 +345,7 @@ async fn handle_compact_command(state: &mut TuiWorkerState) {
         state
             .ui
             .warning(
-                CODE,
+                code,
                 format!("The memory did not take its last records: {problem}"),
             )
             .await;

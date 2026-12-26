@@ -62,7 +62,7 @@ fn no_compiled_providers_error() -> String {
     )
 }
 
-fn context_window(kind: ProviderKind, model_id: &str) -> u64 {
+pub(crate) fn context_window(kind: ProviderKind, model_id: &str) -> u64 {
     #[cfg(feature = "provider-bedrock")]
     if kind == ProviderKind::Bedrock {
         return oms_provider_bedrock::BedrockModelCapabilities::for_model(model_id)
@@ -511,7 +511,6 @@ mod tests {
             observer_override: None,
             mode_override: None,
             goal_override: None,
-            goal_budget: crate::runtime_stack::GoalLaunchBudget::default(),
             auto_approve: false,
             approval_mode_override: None,
             explicit_store_modules: Vec::new(),

@@ -126,6 +126,9 @@ pub(crate) fn build_authority_layers(
                         flags.fs_write = true;
                         flags.session_read = true;
                         flags.session_append = true;
+                        // `beads sync` starts Git, which the user approves like a shell call.
+                        flags.process_spawn |= expose_workspace_root;
+                        flags.network_connect |= expose_workspace_root;
                         needs_any_resource = true;
                     }
                     Some("shell") => {
@@ -182,9 +185,16 @@ pub(crate) fn build_authority_layers(
                     Some("browser") => {
                         only_files = false;
                         only_workspace_fs = false;
+                        if expose_workspace_root {
+                            // For uploads. Saving a file needs a pack that can write, as `edit`.
+                            flags.fs_read = true;
+                        }
                         flags.process_spawn = true;
                         flags.network_connect = true;
+                        // For the logins that `storage_state` saves and loads.
+                        flags.secret_use = true;
                         needs_any_resource = true;
+                        needs_secret_scope = true;
                     }
                     Some("mcp") => {
                         only_files = false;
@@ -204,13 +214,6 @@ pub(crate) fn build_authority_layers(
                         flags.secret_use = true;
                         needs_any_resource = true;
                         needs_secret_scope = true;
-                    }
-                    Some("desktop") => {
-                        only_files = false;
-                        only_workspace_fs = false;
-                        flags.process_spawn = true;
-                        flags.artifact_read = true;
-                        needs_any_resource = true;
                     }
                     Some("git") => {
                         only_files = false;
@@ -239,20 +242,11 @@ pub(crate) fn build_authority_layers(
                             needs_any_resource = true;
                         }
                     }
-                    Some("interact" | "async-jobs") => {
+                    Some("interact") => {
                         only_files = false;
                         only_workspace_fs = false;
                         flags.session_read = true;
                         flags.session_append = true;
-                        needs_any_resource = true;
-                    }
-                    Some("middleware-advanced") => {
-                        only_files = false;
-                        only_workspace_fs = false;
-                        flags.session_read = true;
-                        flags.session_append = true;
-                        flags.fs_read = true;
-                        flags.fs_write = true;
                         needs_any_resource = true;
                     }
                     _ => {
@@ -380,45 +374,6 @@ mod tests {
             assert!(flags.fs_read && flags.process_spawn, "{pack}");
             assert!(flags.fs_write && flags.network_connect, "{pack}");
             assert_eq!(flags.delegate, needs_delegate, "{pack}");
-        }
-    }
-
-    #[test]
-    fn middleware_advanced_pack_admits_managed_skills_fs_and_session_without_exec_or_network() {
-        let ws = ResourceHandleId::new("workspace").unwrap();
-        let managed_skills = ResourceHandleId::new("managed_skills").unwrap();
-        let preset = ToolPackPreset::Custom(vec!["middleware-advanced".to_owned()]);
-
-        for expose_workspace_root in [true, false] {
-            let layers = build_authority_layers(&ws, &preset, expose_workspace_root);
-            let eff = layers.effective();
-            assert!(eff.flags.session_read);
-            assert!(eff.flags.session_append);
-            assert!(eff.flags.fs_read);
-            assert!(eff.flags.fs_write);
-            assert!(!eff.flags.process_spawn);
-            assert!(!eff.flags.network_connect);
-            assert!(!eff.flags.secret_use);
-            assert_eq!(eff.resource_scope, ResourceScope::Any);
-
-            let skill_read = capability_set_from_spec(&CapabilitySpec::FsRead {
-                root_handle: managed_skills.clone(),
-                subpath: Some(RelativeResourcePath::parse("custom/SKILL.md").unwrap()),
-                constraints: FsConstraints::default(),
-            });
-            let skill_write = capability_set_from_spec(&CapabilitySpec::FsWrite {
-                root_handle: managed_skills.clone(),
-                subpath: Some(RelativeResourcePath::parse("custom/SKILL.md").unwrap()),
-                max_write_bytes: Some(4096),
-            });
-            assert!(
-                oms_kernel::admit_capability(&layers, &skill_read).is_ok(),
-                "middleware-advanced must admit managed_skills FsRead"
-            );
-            assert!(
-                oms_kernel::admit_capability(&layers, &skill_write).is_ok(),
-                "middleware-advanced must admit managed_skills FsWrite"
-            );
         }
     }
 }

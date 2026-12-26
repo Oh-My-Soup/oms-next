@@ -1,5 +1,5 @@
-//! Opt-in CLI runners for `import`, `export-html`, `anonymize`, `archive`, `service`, `update`,
-//! and `skills` backed by `oms-session-ops`.
+//! Opt-in CLI runners for `import`, `export-html`, `anonymize`, `archive`, `service`, and `update`
+//! backed by `oms-session-ops`.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -19,29 +19,13 @@ use crate::modules::format_enable_hint;
 /// Action for `oms-next archive`.
 #[derive(Debug, Clone)]
 pub enum ArchiveAction {
-    Index {
-        path: PathBuf,
-        project: Option<String>,
-    },
-    Search {
-        query: String,
-        limit: usize,
-    },
+    Index { path: PathBuf, from: Option<String> },
+    Search { query: String, limit: usize },
     Stats,
 }
 
-/// Action for `oms-next skills`.
-#[derive(Debug, Clone)]
-pub enum SkillsAction {
-    List,
-    Inspect { name: String },
-    Enable { name: String },
-    Disable { name: String },
-    Remove { name: String },
-    Install { dir: PathBuf, force: bool },
-}
-
-/// Run `oms-next import --from <claude|codex|agy> <path>`.
+/// Run `oms-next import --from <claude|codex|agy> <path>`. It converts the transcript to JSON, and
+/// adds nothing to `sessions.sqlite`.
 #[cfg(feature = "session-ops")]
 pub fn run_import_cmd(
     from: &str,
@@ -74,12 +58,15 @@ pub fn run_import_cmd(
         }));
     }
     println!(
-        "Imported {} session `{}` ({} messages, {} branches).",
-        from,
+        "Converted {from} session `{}` ({} messages, {} branches). It is not added to your sessions.",
         session.id.as_str(),
         session.messages.len(),
         session.branches.len()
     );
+    match out {
+        Some(path) => println!("The JSON is in `{}`.", path.display()),
+        None => println!("Nothing was written. Pass `--out <FILE>` to save the JSON."),
+    }
     Ok(())
 }
 
@@ -239,6 +226,9 @@ pub fn run_export_html_cmd(
         "Exported session #{session_id} to `{}` ({bytes} bytes).",
         out_path.display()
     );
+    println!(
+        "It holds the whole conversation with reasoning and tool output. Nothing is redacted."
+    );
     Ok(())
 }
 
@@ -267,7 +257,7 @@ pub fn run_export_html_cmd(
     Err(format_enable_hint("session-ops", None))
 }
 
-/// Run `oms-next anonymize <path> --out <path>`.
+/// Read a text file that has at most `max_bytes`.
 #[cfg(feature = "session-ops")]
 fn read_text_file_bounded(path: &Path, max_bytes: usize, label: &str) -> OmsResult<String> {
     use std::io::Read as _;
@@ -309,6 +299,20 @@ fn read_text_prefix_bounded(path: &Path, max_bytes: usize) -> Option<String> {
     Some(sample)
 }
 
+/// The name of this machine, if a variable or file of the system has it.
+#[cfg(feature = "session-ops")]
+fn host_name() -> Option<String> {
+    let name = if cfg!(windows) {
+        std::env::var("COMPUTERNAME").ok()
+    } else {
+        std::fs::read_to_string("/etc/hostname")
+            .ok()
+            .or_else(|| std::env::var("HOSTNAME").ok())
+    };
+    name.map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty() && name != "localhost")
+}
+
 #[cfg(feature = "session-ops")]
 pub fn run_anonymize_cmd(
     input_path: &Path,
@@ -334,7 +338,18 @@ pub fn run_anonymize_cmd(
     };
     let secret_salt =
         SecretSalt::new(salt_bytes).map_err(|error| format!("invalid salt: {error}"))?;
-    let mut anonymizer = SessionAnonymizer::new(AnonymizerConfig::with_salt(secret_salt));
+    // These names also stand in plain text, such as the output of `ls -l`, where nothing marks them.
+    let mut config = AnonymizerConfig::with_salt(secret_salt);
+    config
+        .known_usernames
+        .extend(oms_platform_user::user_name());
+    config.known_hostnames.extend(host_name());
+    let folder = std::env::current_dir().ok().and_then(|dir| {
+        dir.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    });
+    config.known_repos.extend(folder);
+    let mut anonymizer = SessionAnonymizer::new(config);
     let output = anonymizer
         .anonymize_jsonl(&raw, DEFAULT_MAX_ANONYMIZE_BYTES)
         .map_err(|error| format!("anonymization failed: {error}"))?;
@@ -381,13 +396,19 @@ pub fn run_archive_cmd(data_dir: &Path, action: ArchiveAction, json_out: bool) -
         .map_err(|error| format!("failed opening archive `{}`: {error}", db_path.display()))?;
 
     match action {
-        ArchiveAction::Index { path, project } => {
+        ArchiveAction::Index { path, from } => {
             const SOURCE_SNIFF_MAX_BYTES: usize = 256 * 1024;
-            let source = match project.as_deref() {
-                Some(tag) => ForeignSource::parse_tag(tag).unwrap_or(ForeignSource::Claude),
+            let source = match from.as_deref() {
+                Some(tag) => ForeignSource::parse_tag(tag)
+                    .map_err(|error| format!("unsupported transcript format `{tag}`: {error}"))?,
                 None => read_text_prefix_bounded(&path, SOURCE_SNIFF_MAX_BYTES)
                     .and_then(|sample| detect_foreign_source(&sample))
-                    .unwrap_or(ForeignSource::Claude),
+                    .ok_or_else(|| {
+                        format!(
+                            "cannot tell the format of `{}`. Name it with `--from claude`, `--from codex` or `--from agy`",
+                            path.display()
+                        )
+                    })?,
             };
             let report = archive
                 .index_jsonl_file(source, &path, &ImportLimits::default())
@@ -448,6 +469,24 @@ pub fn run_archive_cmd(data_dir: &Path, action: ArchiveAction, json_out: bool) -
 #[cfg(not(feature = "session-ops"))]
 pub fn run_archive_cmd(_data_dir: &Path, _action: ArchiveAction, _json_out: bool) -> OmsResult<()> {
     Err(format_enable_hint("session-ops", None))
+}
+
+/// The security identifier of the user that the service will run as.
+#[cfg(all(feature = "session-ops", windows))]
+fn windows_user_sid() -> OmsResult<String> {
+    oms_platform_user::windows::Sid::current_user()
+        .map(|sid| sid.to_string())
+        .map_err(|error| format!("cannot read the SID of the Windows user: {error}"))
+}
+
+/// Another system does not know the user, and the rights in the service file must not go to a SID
+/// that somebody else can have.
+#[cfg(all(feature = "session-ops", not(windows)))]
+fn windows_user_sid() -> OmsResult<String> {
+    Err(
+        "a service file for Windows names the account of the user. Generate it on the Windows machine"
+            .to_owned(),
+    )
 }
 
 /// Run `oms-next service generate` rendering Linux `systemd --user`, macOS `launchd`, or Windows `WinSW` units.
@@ -518,20 +557,14 @@ pub fn run_service_generate_cmd(
             (exe, cwd, log_dir)
         }
     };
-    let raw_user = oms_platform_user::user_name().unwrap_or_else(|| "oms".to_owned());
-    let user = if target_platform == TargetServicePlatform::WinSwXml {
-        let bare = raw_user.rsplit('\\').next().unwrap_or("oms").trim();
-        if bare.is_empty() || bare.contains('%') {
-            "oms".to_owned()
-        } else {
-            bare.to_owned()
-        }
-    } else {
-        raw_user
-    };
+    let user = oms_platform_user::user_name();
     let windows_account = if target_platform == TargetServicePlatform::WinSwXml {
+        let sid = windows_user_sid()?;
+        let user = user
+            .as_deref()
+            .ok_or("cannot read the name of the Windows user")?;
         Some(
-            WindowsServiceAccount::new(".", user.clone(), "S-1-5-21-0-0-0-1000")
+            WindowsServiceAccount::new(".", user, sid)
                 .map_err(|error| format!("invalid Windows service account: {error}"))?,
         )
     } else {
@@ -541,7 +574,7 @@ pub fn run_service_generate_cmd(
     let manifest = ServiceManifest {
         service_id,
         profile: None,
-        user,
+        user: user.unwrap_or_else(|| "oms".to_owned()),
         executable: exe,
         arguments: vec!["daemon".to_owned(), "serve".to_owned()],
         working_directory: cwd,
@@ -585,6 +618,16 @@ pub fn run_service_generate_cmd(
     Err(format_enable_hint("session-ops", None))
 }
 
+/// The archive for this system in a release. `.github/workflows/release.yml` names it.
+#[cfg(feature = "session-ops")]
+fn release_archive_name() -> String {
+    let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
+    format!(
+        "oms-next-{}.{extension}",
+        oms_store::current_target_triple().as_str()
+    )
+}
+
 /// Run `oms-next update --check` inspecting installation ownership & release status.
 #[cfg(feature = "session-ops")]
 pub async fn run_update_cmd(check_only: bool, repo: Option<&str>, json_out: bool) -> OmsResult<()> {
@@ -598,12 +641,7 @@ pub async fn run_update_cmd(check_only: bool, repo: Option<&str>, json_out: bool
         detect_install_ownership(&OwnershipProbeContext::standalone(current_exe.clone()));
     let current_version = semver::Version::parse(env!("CARGO_PKG_VERSION"))
         .unwrap_or_else(|_| semver::Version::new(0, 2, 0));
-    let asset_name = format!(
-        "oms-next-{}-{}",
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    );
-    let mut cfg = ReleaseCheckConfig::new(current_version.clone(), asset_name);
+    let mut cfg = ReleaseCheckConfig::new(current_version.clone(), release_archive_name());
     cfg.repo = repo.unwrap_or(DEFAULT_GITHUB_REPO).to_owned();
 
     if !check_only {
@@ -643,134 +681,6 @@ pub async fn run_update_cmd(check_only: bool, repo: Option<&str>, json_out: bool
 pub async fn run_update_cmd(
     _check_only: bool,
     _repo: Option<&str>,
-    _json_out: bool,
-) -> OmsResult<()> {
-    Err(format_enable_hint("session-ops", None))
-}
-
-/// Run `oms-next skills list|inspect|enable|disable|remove|install`.
-#[cfg(feature = "session-ops")]
-pub fn run_skills_cmd(skills_root: &Path, action: SkillsAction, json_out: bool) -> OmsResult<()> {
-    use oms_session_ops::{InstallSkillOptions, SkillName, SkillRegistryManager};
-
-    let manager = SkillRegistryManager::open(skills_root).map_err(|error| {
-        format!(
-            "failed opening skills registry `{}`: {error}",
-            skills_root.display()
-        )
-    })?;
-
-    match action {
-        SkillsAction::List => {
-            let list = manager
-                .list()
-                .map_err(|error| format!("failed listing skills: {error}"))?;
-            if json_out {
-                return print_json(&list);
-            }
-            if list.is_empty() {
-                println!("No skills installed in `{}`.", skills_root.display());
-            } else {
-                println!("Installed Skills ({}):", list.len());
-                for skill in &list {
-                    let state = if skill.enabled { "enabled" } else { "disabled" };
-                    println!("  - {} [{state}] {}", skill.name, skill.description);
-                }
-            }
-            Ok(())
-        }
-        SkillsAction::Inspect { name } => {
-            let skill_name = SkillName::new(&name)
-                .map_err(|error| format!("invalid skill name `{name}`: {error}"))?;
-            let info = manager
-                .inspect(&skill_name)
-                .map_err(|error| format!("failed inspecting skill `{name}`: {error}"))?;
-            if json_out {
-                return print_json(&serde_json::json!({
-                    "record": info.record,
-                    "frontmatter": info.frontmatter,
-                    "integrity_status": format!("{:?}", info.integrity_status),
-                }));
-            }
-            println!(
-                "Skill `{}`: enabled={}, integrity={:?}, description={}",
-                info.record.name,
-                info.record.enabled,
-                info.integrity_status,
-                info.frontmatter.description
-            );
-            Ok(())
-        }
-        SkillsAction::Enable { name } => {
-            let skill_name = SkillName::new(&name)
-                .map_err(|error| format!("invalid skill name `{name}`: {error}"))?;
-            let record = manager
-                .enable(&skill_name)
-                .map_err(|error| format!("failed enabling skill `{name}`: {error}"))?;
-            if json_out {
-                return print_json(&record);
-            }
-            println!("Enabled skill `{}`.", record.name);
-            Ok(())
-        }
-        SkillsAction::Disable { name } => {
-            let skill_name = SkillName::new(&name)
-                .map_err(|error| format!("invalid skill name `{name}`: {error}"))?;
-            let record = manager
-                .disable(&skill_name)
-                .map_err(|error| format!("failed disabling skill `{name}`: {error}"))?;
-            if json_out {
-                return print_json(&record);
-            }
-            println!("Disabled skill `{}`.", record.name);
-            Ok(())
-        }
-        SkillsAction::Remove { name } => {
-            let skill_name = SkillName::new(&name)
-                .map_err(|error| format!("invalid skill name `{name}`: {error}"))?;
-            let removed = manager
-                .remove(&skill_name)
-                .map_err(|error| format!("failed removing skill `{name}`: {error}"))?;
-            if json_out {
-                return print_json(&serde_json::json!({
-                    "name": name,
-                    "removed": removed,
-                }));
-            }
-            if removed {
-                println!("Removed skill `{name}`.");
-            } else {
-                println!("Skill `{name}` not found.");
-            }
-            Ok(())
-        }
-        SkillsAction::Install { dir, force } => {
-            let opts = InstallSkillOptions {
-                overwrite: force,
-                ..InstallSkillOptions::default()
-            };
-            let record = manager
-                .install_from_dir(&dir, None, &opts)
-                .map_err(|error| {
-                    format!("failed installing skill from `{}`: {error}", dir.display())
-                })?;
-            if json_out {
-                return print_json(&record);
-            }
-            println!(
-                "Installed skill `{}` from `{}`.",
-                record.name,
-                dir.display()
-            );
-            Ok(())
-        }
-    }
-}
-
-#[cfg(not(feature = "session-ops"))]
-pub fn run_skills_cmd(
-    _skills_root: &Path,
-    _action: SkillsAction,
     _json_out: bool,
 ) -> OmsResult<()> {
     Err(format_enable_hint("session-ops", None))

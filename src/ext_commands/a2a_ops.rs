@@ -1,5 +1,5 @@
-//! Opt-in `oms-next a2a` CLI runner forwarding to `oms-a2a`'s full A2A v1.0.1 + v0.3.0
-//! client, server, and OMS mesh gateway CLI (`--features a2a`).
+//! Opt-in `oms-next a2a` CLI runner forwarding to the A2A v1.0.1 + v0.3.0 client CLI of `oms-a2a`
+//! (`--features a2a`).
 
 #![forbid(unsafe_code)]
 
@@ -15,7 +15,8 @@ pub async fn run_a2a_cmd(args: &[String]) -> OmsResult<()> {
         use clap::{Parser as _, error::ErrorKind};
 
         let mut command_args = Vec::with_capacity(args.len().saturating_add(1));
-        command_args.push("oms-a2a".to_owned());
+        // The help names the program like this.
+        command_args.push("oms-next a2a".to_owned());
         command_args.extend(args.iter().cloned());
 
         let cli = match oms_a2a::cli::Cli::try_parse_from(&command_args) {

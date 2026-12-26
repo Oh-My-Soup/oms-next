@@ -1,6 +1,5 @@
-//! Unified Slot 5 core middleware assembly (`ModeGateMiddleware`, `TtsrRuleEngine`,
-//! `PrewalkController`, `GoalController` + `GoalTool`, `LspWritethroughMiddleware`, and
-//! `BoardWriteGuardMiddleware`).
+//! Unified Slot 5 core middleware assembly (`ModeGateMiddleware`, `TtsrRuleEngine`, and
+//! `LspWritethroughMiddleware`).
 
 #![forbid(unsafe_code)]
 
@@ -12,12 +11,12 @@ use oms_contracts::{
 };
 use oms_memory_local::{PromptPlanner, PromptPlannerConfig};
 use oms_middleware_core::{
-    AgentMode, GoalBudgetConfig, GoalController, GoalTool, ModeGateMiddleware, PrewalkConfig,
-    PrewalkController, PrewalkPhase, TtsrAction, TtsrLimits, TtsrRuleEngine, TtsrRuleSpec,
+    AgentMode, ModeGateMiddleware, TtsrAction, TtsrLimits, TtsrRuleEngine, TtsrRuleSpec,
+    TtsrStreamSource,
 };
 use oms_platform_fs_safe::{ConfinedRoot, FsSafeError};
 use oms_runtime::SessionCoordinatorBuilder;
-use oms_sdk::{Middleware, Tool};
+use oms_sdk::Middleware;
 use oms_store::current_target_triple;
 use serde::Deserialize;
 
@@ -30,16 +29,12 @@ const MAX_TTSR_RULE_FILE_BYTES: usize = 256 * 1024;
 const WORKSPACE_TTSR_REL_PATH: &str = ".oms/ttsr.toml";
 
 /// Container of rendered-blob resolvers for active Slot 5 middlewares so
-/// `CompositeContributionBlobLoader` resolves TTSR, prewalk, LSP diagnostic, and board turf
-/// prompt contributions cleanly.
+/// `CompositeContributionBlobLoader` resolves TTSR and LSP diagnostic prompt contributions cleanly.
 #[derive(Default)]
 pub(super) struct MiddlewareBlobResolvers {
     pub(super) ttsr_blobs: BTreeMap<String, String>,
-    pub(super) prewalk: Option<Arc<PrewalkController>>,
     #[cfg(feature = "tool-lsp")]
     pub(super) lsp_writethrough: Option<Arc<oms_middleware_core::LspWritethroughMiddleware>>,
-    #[cfg(feature = "tool-board")]
-    pub(super) board_guard: Option<Arc<oms_middleware_core::BoardWriteGuardMiddleware>>,
 }
 
 impl MiddlewareBlobResolvers {
@@ -47,85 +42,14 @@ impl MiddlewareBlobResolvers {
         if let Some(content) = self.ttsr_blobs.get(blob_ref.as_str()) {
             return Some(content.as_bytes().to_vec());
         }
-        if blob_ref.as_str().starts_with("blob:prewalk:") {
-            if let Some(rendered) = resolve_prewalk_blob(self.prewalk.as_deref(), blob_ref) {
-                return Some(rendered.into_bytes());
-            }
-        }
         #[cfg(feature = "tool-lsp")]
         if let Some(mw) = &self.lsp_writethrough {
             if let Some(rendered) = mw.resolve_rendered_blob(blob_ref) {
                 return Some(rendered.into_bytes());
             }
         }
-        #[cfg(feature = "tool-board")]
-        if let Some(mw) = &self.board_guard {
-            if let Some(rendered) = mw.resolve_rendered_blob(blob_ref) {
-                return Some(rendered.into_bytes());
-            }
-        }
         None
     }
-}
-
-fn resolve_prewalk_blob(prewalk: Option<&PrewalkController>, blob_ref: &BlobRef) -> Option<String> {
-    if let Some(controller) = prewalk {
-        let phase_text = match controller.phase() {
-            PrewalkPhase::Armed { edit_target, .. } => Some((
-                "armed",
-                format!(
-                    "Prewalk read-only planning phase active. Inspect files read-only and produce a structured plan checklist before handing off to edit model `{}`.",
-                    edit_target.model_id
-                ),
-            )),
-            PrewalkPhase::PlanReady { artifact, .. } => Some((
-                "plan-ready",
-                format!(
-                    "Prewalk plan `{}` ({}, {} checklist items) is ready and frozen awaiting handoff approval.",
-                    artifact.title,
-                    artifact.plan_url,
-                    artifact.checklist_items.len()
-                ),
-            )),
-            PrewalkPhase::HandedOff {
-                artifact,
-                active_edit_model,
-                ..
-            } => Some((
-                "handed-off",
-                format!(
-                    "Prewalk handoff active on edit model `{}`. Execute approved plan `{}` ({}, {} checklist items).",
-                    active_edit_model.model_id,
-                    artifact.title,
-                    artifact.plan_url,
-                    artifact.checklist_items.len()
-                ),
-            )),
-            PrewalkPhase::Idle | PrewalkPhase::Disarmed { .. } => None,
-        };
-        if let Some((suffix, text)) = phase_text {
-            let digest = ContentDigest::sha256_of(text.as_bytes());
-            let prefix = digest.as_hex().get(..16).unwrap_or(digest.as_hex());
-            if blob_ref.as_str() == format!("blob:prewalk:{suffix}:{prefix}") {
-                return Some(text);
-            }
-        }
-    }
-
-    let raw = blob_ref.as_str();
-    if raw.starts_with("blob:prewalk:armed:") {
-        return Some(
-            "Prewalk read-only planning phase active. Inspect files read-only and produce a structured plan checklist before mutating state."
-                .to_owned(),
-        );
-    }
-    if raw.starts_with("blob:prewalk:plan-ready:") {
-        return Some("Prewalk plan is ready and frozen awaiting handoff approval.".to_owned());
-    }
-    if raw.starts_with("blob:prewalk:handed-off:") {
-        return Some("Prewalk handoff active. Execute the approved plan.".to_owned());
-    }
-    None
 }
 
 /// Optional TTSR rule file loaded from user config or workspace `.oms/ttsr.toml`.
@@ -224,6 +148,31 @@ fn index_ttsr_prompt_blob(blobs: &mut BTreeMap<String, String>, rule: &TtsrRuleS
         );
         blobs.entry(key).or_insert_with(|| content.clone());
     }
+}
+
+/// Add a rule to `engine`, and the text that it puts into the prompt to `blobs`. An error says why
+/// the rule was refused.
+fn add_ttsr_rule(
+    engine: &mut TtsrRuleEngine,
+    blobs: &mut BTreeMap<String, String>,
+    rule: TtsrRuleSpec,
+) -> OmsResult<()> {
+    // A session checks tool calls only, and never the text of the model.
+    let can_apply =
+        rule.sources.is_empty() || rule.sources.contains(&TtsrStreamSource::ToolCallArguments);
+    if !can_apply {
+        return Err(format!(
+            "rule `{}` would never apply, because only `tool_call_arguments` is available in `sources`",
+            rule.rule_id
+        ));
+    }
+
+    let blob_spec = rule.clone();
+    engine
+        .add_rule_spec(rule)
+        .map_err(|error| error.to_string())?;
+    index_ttsr_prompt_blob(blobs, &blob_spec);
+    Ok(())
 }
 
 fn read_user_ttsr_file(path: &Path, notices: &mut Vec<String>) -> Option<String> {
@@ -338,13 +287,11 @@ pub(crate) fn build_ttsr_engines(
         match toml::from_str::<TtsrRuleFile>(&raw) {
             Ok(parsed) => {
                 for rule in parsed.rules {
-                    let blob_spec = rule.clone();
-                    match user_engine.add_rule_spec(rule) {
-                        Ok(()) => index_ttsr_prompt_blob(&mut blobs, &blob_spec),
-                        Err(error) => notices.push(format!(
+                    if let Err(error) = add_ttsr_rule(&mut user_engine, &mut blobs, rule) {
+                        notices.push(format!(
                             "Ignored invalid TTSR rule in `{}`: {error}",
                             user_path.display()
-                        )),
+                        ));
                     }
                 }
             }
@@ -389,12 +336,10 @@ pub(crate) fn build_ttsr_engines(
                             }
                             _ => {}
                         }
-                        let blob_spec = rule.clone();
-                        match ws_engine.add_rule_spec(rule) {
-                            Ok(()) => index_ttsr_prompt_blob(&mut blobs, &blob_spec),
-                            Err(error) => notices.push(format!(
+                        if let Err(error) = add_ttsr_rule(&mut ws_engine, &mut blobs, rule) {
+                            notices.push(format!(
                                 "Ignored invalid workspace TTSR rule in `{WORKSPACE_TTSR_REL_PATH}`: {error}"
-                            )),
+                            ));
                         }
                     }
                 }
@@ -414,21 +359,6 @@ pub(crate) fn build_ttsr_engines(
     })
 }
 
-/// Build an optional [`GoalController`] + [`GoalTool`] when Goal mode or an explicit goal is active.
-pub(super) fn build_goal_tool(
-    mode: ExecutionModeChoice,
-    goal_override: Option<&str>,
-    budget: GoalBudgetConfig,
-) -> OmsResult<Option<(GoalController, Arc<dyn Tool>)>> {
-    if mode != ExecutionModeChoice::Goal && goal_override.is_none() {
-        return Ok(None);
-    }
-    let controller = GoalController::new(budget)
-        .map_err(|error| format!("invalid goal budget configuration: {error}"))?;
-    let tool: Arc<dyn Tool> = Arc::new(GoalTool::new(controller.clone()));
-    Ok(Some((controller, tool)))
-}
-
 /// Connected Slot 5 middleware handles and contribution blob metadata returned by
 /// [`connect_core_middlewares`].
 pub(super) struct ConnectedCoreMiddlewares {
@@ -437,36 +367,26 @@ pub(super) struct ConnectedCoreMiddlewares {
     pub(super) ttsr_engine: Arc<TtsrRuleEngine>,
     pub(super) workspace_ttsr_engine: Option<Arc<TtsrRuleEngine>>,
     pub(super) ttsr_blobs: BTreeMap<String, String>,
-    pub(super) prewalk: Option<Arc<PrewalkController>>,
 }
 
-/// Optional companion Slot 5 middlewares wired alongside `ModeGateMiddleware` / `TtsrRuleEngine`.
-#[derive(Default)]
-pub(super) struct CompanionMiddlewares {
-    #[cfg(feature = "tool-lsp")]
-    pub(super) lsp_writethrough: Option<Arc<oms_middleware_core::LspWritethroughMiddleware>>,
-    #[cfg(feature = "tool-board")]
-    pub(super) board_guard: Option<Arc<oms_middleware_core::BoardWriteGuardMiddleware>>,
-}
-
-/// Attach `ModeGateMiddleware`, user + workspace `TtsrRuleEngine`s, optional `PrewalkController`,
-/// optional `LspWritethroughMiddleware`, and optional `BoardWriteGuardMiddleware` to `builder`.
+/// Attach `ModeGateMiddleware`, user + workspace `TtsrRuleEngine`s, and the optional
+/// `LspWritethroughMiddleware` to `builder`.
 pub(super) fn connect_core_middlewares(
     mut builder: SessionCoordinatorBuilder,
     mode: ExecutionModeChoice,
     active_descriptors: &[ToolDescriptor],
     data_dir: &Path,
     workspace: Option<&Path>,
-    companions: &CompanionMiddlewares,
+    #[cfg(feature = "tool-lsp")] lsp_writethrough: Option<
+        &Arc<oms_middleware_core::LspWritethroughMiddleware>,
+    >,
     notices: &mut Vec<String>,
 ) -> OmsResult<ConnectedCoreMiddlewares> {
-    let _ = companions;
     let (mw_module_id, mw_identity) = core_middleware_identity()?;
     let agent_mode = match mode {
         ExecutionModeChoice::Normal => AgentMode::Normal,
         ExecutionModeChoice::Plan => AgentMode::Plan,
-        ExecutionModeChoice::Explore | ExecutionModeChoice::Prewalk => AgentMode::Prewalk,
-        ExecutionModeChoice::Goal => AgentMode::Goal,
+        ExecutionModeChoice::Explore => AgentMode::Prewalk,
     };
 
     let gate = Arc::new(ModeGateMiddleware::new(agent_mode, mw_identity.clone()));
@@ -480,30 +400,15 @@ pub(super) fn connect_core_middlewares(
         .with_planner(PromptPlanner::new(planner_cfg))
         .with_middleware(Arc::clone(&gate) as Arc<dyn Middleware>);
 
-    let loaded_ttsr = build_ttsr_engines(mw_identity.clone(), data_dir, workspace, notices)?;
+    let loaded_ttsr = build_ttsr_engines(mw_identity, data_dir, workspace, notices)?;
     builder = builder.with_middleware(Arc::clone(&loaded_ttsr.user) as Arc<dyn Middleware>);
     if let Some(ws_ttsr) = &loaded_ttsr.workspace {
         builder = builder.with_middleware(Arc::clone(ws_ttsr) as Arc<dyn Middleware>);
     }
 
-    let prewalk = if mode == ExecutionModeChoice::Prewalk {
-        let controller = Arc::new(PrewalkController::new(
-            mw_identity,
-            PrewalkConfig::default(),
-        ));
-        builder = builder.with_middleware(Arc::clone(&controller) as Arc<dyn Middleware>);
-        Some(controller)
-    } else {
-        None
-    };
-
     #[cfg(feature = "tool-lsp")]
-    if let Some(lsp_mw) = &companions.lsp_writethrough {
+    if let Some(lsp_mw) = lsp_writethrough {
         builder = builder.with_middleware(Arc::clone(lsp_mw) as Arc<dyn Middleware>);
-    }
-    #[cfg(feature = "tool-board")]
-    if let Some(board_mw) = &companions.board_guard {
-        builder = builder.with_middleware(Arc::clone(board_mw) as Arc<dyn Middleware>);
     }
 
     Ok(ConnectedCoreMiddlewares {
@@ -512,7 +417,6 @@ pub(super) fn connect_core_middlewares(
         ttsr_engine: loaded_ttsr.user,
         workspace_ttsr_engine: loaded_ttsr.workspace,
         ttsr_blobs: loaded_ttsr.blobs,
-        prewalk,
     })
 }
 
@@ -521,7 +425,6 @@ mod tests {
     use std::fs;
 
     use oms_contracts::{BranchId, SessionId};
-    use oms_middleware_core::PrewalkTargetModel;
 
     use super::*;
 
@@ -538,9 +441,43 @@ mod tests {
         dir
     }
 
-    #[tokio::test]
-    async fn workspace_ttsr_isolates_untrusted_rules_and_resolves_ttsr_and_prewalk_blobs() {
-        let dir = unique_dir("ttsr-prewalk");
+    /// Nothing gives the engine the text of the model, so a rule on it would never apply.
+    #[test]
+    fn ttsr_rules_that_never_see_a_tool_call_are_refused() {
+        let dir = unique_dir("ttsr-sources");
+        let ws = dir.join("ws");
+        fs::create_dir_all(ws.join(".oms")).unwrap();
+        let rules = r#"
+[[rules]]
+rule_id = "text-only"
+priority = 1
+patterns = [{ kind = "regex", pattern = "danger" }]
+sources = ["assistant_text", "thinking"]
+action = { kind = "deny_effect", reason = "danger", hard_denial = true }
+
+[[rules]]
+rule_id = "calls-too"
+priority = 1
+patterns = [{ kind = "regex", pattern = "danger" }]
+sources = ["assistant_text", "tool_call_arguments"]
+action = { kind = "deny_effect", reason = "danger", hard_denial = true }
+"#;
+        fs::write(dir.join("ttsr.toml"), rules).unwrap();
+        fs::write(ws.join(".oms/ttsr.toml"), rules).unwrap();
+
+        let (_, identity) = core_middleware_identity().unwrap();
+        let mut notices = Vec::new();
+        let loaded = build_ttsr_engines(identity, &dir, Some(&ws), &mut notices).unwrap();
+        assert_eq!(loaded.user.ordered_rule_ids(), ["calls-too"]);
+        assert_eq!(loaded.workspace.unwrap().ordered_rule_ids(), ["calls-too"]);
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(notices.iter().all(|notice| notice.contains("text-only")));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn workspace_ttsr_isolates_untrusted_rules_and_resolves_ttsr_blobs() {
+        let dir = unique_dir("ttsr-blobs");
         let data_dir = dir.join("data");
         let ws = dir.join("ws");
         fs::create_dir_all(&data_dir).unwrap();
@@ -578,8 +515,7 @@ action = { kind = "contribute_prompt", placement = "turn_local_recall", content 
 
         let (trusted_id, mw_identity) = core_middleware_identity().unwrap();
         let mut notices = Vec::new();
-        let loaded =
-            build_ttsr_engines(mw_identity.clone(), &data_dir, Some(&ws), &mut notices).unwrap();
+        let loaded = build_ttsr_engines(mw_identity, &data_dir, Some(&ws), &mut notices).unwrap();
 
         assert_eq!(loaded.user.ordered_rule_ids(), [] as [&str; 0]);
         let ws_engine = loaded
@@ -622,32 +558,10 @@ action = { kind = "contribute_prompt", placement = "turn_local_recall", content 
             "oms/workspace-ttsr"
         );
 
-        let prewalk = Arc::new(PrewalkController::new(
-            mw_identity,
-            PrewalkConfig::default(),
-        ));
-        prewalk
-            .arm(
-                SessionId::new(1),
-                BranchId::initial(),
-                None,
-                PrewalkTargetModel::new("claude-sonnet-4-6", None, None).unwrap(),
-                1_700_000_000_000,
-            )
-            .unwrap();
-        let prewalk_contribs = prewalk
-            .contribute_prompt(SessionId::new(1), BranchId::initial(), &scope)
-            .await
-            .unwrap();
-        assert_eq!(prewalk_contribs.len(), 1);
-
         let resolvers = MiddlewareBlobResolvers {
             ttsr_blobs: loaded.blobs,
-            prewalk: Some(prewalk),
             #[cfg(feature = "tool-lsp")]
             lsp_writethrough: None,
-            #[cfg(feature = "tool-board")]
-            board_guard: None,
         };
         let ttsr_resolved = resolvers
             .resolve(&contrib.content_ref)
@@ -655,14 +569,6 @@ action = { kind = "contribute_prompt", placement = "turn_local_recall", content 
         assert_eq!(
             String::from_utf8(ttsr_resolved).unwrap(),
             "Prefer v2 API over legacy_api."
-        );
-        let prewalk_resolved = resolvers
-            .resolve(&prewalk_contribs[0].content_ref)
-            .expect("blob:prewalk:* must resolve");
-        let prewalk_text = String::from_utf8(prewalk_resolved).unwrap();
-        assert!(
-            prewalk_text.contains("claude-sonnet-4-6"),
-            "unexpected prewalk blob text: {prewalk_text}"
         );
 
         // Malformed TOML must not leak raw file contents into notices.

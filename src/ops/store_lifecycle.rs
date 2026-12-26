@@ -535,6 +535,8 @@ negotiated_features = []
             "expected R20 downgrade refusal, got: {err}"
         );
 
+        // Windows deletes no file that is open, and the manager holds `grants.sqlite`.
+        drop(store_mgr);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

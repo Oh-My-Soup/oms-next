@@ -1,4 +1,4 @@
-//! Opt-in CLI runners for `secrets`, `stats`, and `toks`.
+//! Opt-in CLI runners for `secrets` and `toks`.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -39,6 +39,31 @@ pub enum SecretsAction {
     Status,
 }
 
+/// The rules for a scan of the workspace. Those in its `.oms/secrets.yml` come from strangers, so
+/// they can add rules, but not weaken or silence any.
+#[cfg(feature = "secrets")]
+fn load_secrets_config(
+    workspace_root: &oms_platform_fs_safe::ConfinedRoot,
+) -> OmsResult<oms_secrets::SecretsConfig> {
+    use oms_secrets::{ProjectConfigTrust, SecretsConfig, SecretsMode};
+
+    let user = SecretsConfig::default();
+    let project = SecretsConfig::load_from_project_root(workspace_root)
+        .map_err(|error| format!("failed reading `.oms/secrets.yml`: {error}"))?;
+    let mut config = match project {
+        Some(project) => SecretsConfig::merge_with_project(
+            &user,
+            &project,
+            ProjectConfigTrust::UntrustedFailClosed,
+        )
+        .map_err(|error| format!("cannot use `.oms/secrets.yml`: {error}"))?,
+        None => user,
+    };
+    // No session masks secrets, so the status must not say that this is on.
+    config.mode = SecretsMode::Off;
+    Ok(config)
+}
+
 /// Run `oms-next secrets` backed by `oms-secrets` (strictly zero secret leakage, `R19`/`CS-54`).
 #[cfg(feature = "secrets")]
 pub fn run_secrets_cmd(
@@ -69,8 +94,20 @@ pub fn run_secrets_cmd(
 
     let store = UserSecretStore::open_with_private_file_vault(&db_path, vault_dir)
         .map_err(|error| format!("failed opening secrets vault: {error}"))?;
-    let confined_root = ConfinedRoot::open(workspace).ok();
-    let config = SecretsConfig::default();
+    let uses_workspace = matches!(action, SecretsAction::Scan { .. } | SecretsAction::Status);
+    let workspace_root = uses_workspace
+        .then(|| ConfinedRoot::open(workspace))
+        .transpose()
+        .map_err(|error| {
+            format!(
+                "failed opening workspace `{}`: {error}",
+                workspace.display()
+            )
+        })?;
+    let config = match &workspace_root {
+        Some(root) => load_secrets_config(root)?,
+        None => SecretsConfig::default(),
+    };
     let env_vec: Vec<(String, String)> = match &action {
         SecretsAction::Scan {
             include_env: true, ..
@@ -78,7 +115,7 @@ pub fn run_secrets_cmd(
         _ => Vec::new(),
     };
     let ctx = SecretsCommandContext {
-        project_root: confined_root.as_ref(),
+        project_root: workspace_root.as_ref(),
         config: &config,
         obfuscator: None,
         env_snapshot: (!env_vec.is_empty()).then_some(env_vec.as_slice()),
@@ -217,7 +254,7 @@ pub fn run_secrets_cmd(
         }
         SecretsCommandOutput::Status { status } => {
             println!("Secrets Vault Status:");
-            println!("  Mode:                 {:?}", status.mode);
+            println!("  Session protection:   not active, sessions neither mask nor read secrets");
             println!("  Stored secrets:       {}", status.stored_secret_count);
             println!("  Configured rules:     {}", status.configured_rule_count);
             println!("  Vault fingerprint:    {}", status.vault_key_fingerprint);
@@ -234,87 +271,6 @@ pub fn run_secrets_cmd(
     _json_out: bool,
 ) -> OmsResult<()> {
     Err(format_enable_hint("secrets", None))
-}
-
-/// Run `oms-next stats` showing durable SQLite rollups and optionally rendering a single-file HTML dashboard.
-#[cfg(feature = "stats")]
-pub fn run_stats_cmd(
-    data_dir: &Path,
-    provider: Option<&str>,
-    html_out: Option<&Path>,
-    json_out: bool,
-) -> OmsResult<()> {
-    use oms_stats::{
-        DEFAULT_STATS_DB_FILENAME, DashboardRenderInput, ProviderKey, StatsFilter, StatsStore,
-        TimeGranularity, format_stats_summary_text, render_dashboard_html,
-        write_dashboard_html_file,
-    };
-
-    let db_path = data_dir.join(DEFAULT_STATS_DB_FILENAME);
-    let store = StatsStore::open(&db_path).map_err(|error| {
-        format!(
-            "failed opening stats database `{}`: {error}",
-            db_path.display()
-        )
-    })?;
-    let mut filter = StatsFilter::default();
-    if let Some(raw_provider) = provider.map(str::trim).filter(|val| !val.is_empty()) {
-        filter.provider = Some(
-            ProviderKey::new(raw_provider)
-                .map_err(|error| format!("invalid provider filter `{raw_provider}`: {error}"))?,
-        );
-    }
-
-    let snapshot = store
-        .build_dashboard_snapshot(&filter, TimeGranularity::Daily, 20)
-        .map_err(|error| format!("failed building stats snapshot: {error}"))?;
-
-    if let Some(path) = html_out {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .and_then(|dur| u64::try_from(dur.as_millis()).ok())
-            .unwrap_or(0);
-        let html = render_dashboard_html(&DashboardRenderInput {
-            title: "OMS Usage & Trace Dashboard".to_owned(),
-            snapshot: snapshot.clone(),
-            traces: Vec::new(),
-            generated_at_unix_ms: now_ms,
-        })
-        .map_err(|error| format!("failed rendering HTML dashboard: {error}"))?;
-        write_dashboard_html_file(path, &html)
-            .map_err(|error| format!("failed writing dashboard `{}`: {error}", path.display()))?;
-        if json_out {
-            return print_json(&serde_json::json!({
-                "html_path": path.display().to_string(),
-                "bytes": html.len(),
-                "turns": snapshot.overall.turn_count,
-                "total_tokens": snapshot.overall.total_tokens,
-            }));
-        }
-        println!(
-            "Wrote self-contained HTML dashboard ({} bytes) to `{}`.",
-            html.len(),
-            path.display()
-        );
-        return Ok(());
-    }
-
-    if json_out {
-        return print_json(&snapshot.overall);
-    }
-    println!("{}", format_stats_summary_text(&snapshot));
-    Ok(())
-}
-
-#[cfg(not(feature = "stats"))]
-pub fn run_stats_cmd(
-    _data_dir: &Path,
-    _provider: Option<&str>,
-    _html_out: Option<&Path>,
-    _json_out: bool,
-) -> OmsResult<()> {
-    Err(format_enable_hint("stats", None))
 }
 
 /// Run `oms-next toks` offline BPE-class tokenizer across stdin or a file.

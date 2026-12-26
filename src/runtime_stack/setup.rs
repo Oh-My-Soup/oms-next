@@ -198,12 +198,6 @@ pub(super) fn render_system_instructions(
         ExecutionModeChoice::Explore => {
             " Execution mode is EXPLORE (read-only reconnaissance; inspect before mutating)."
         }
-        ExecutionModeChoice::Goal => {
-            " Execution mode is GOAL (autonomous goal-driven execution within configured budgets)."
-        }
-        ExecutionModeChoice::Prewalk => {
-            " Execution mode is PREWALK (read-only planning pass before approved execution handoff)."
-        }
     };
     let goal_clause = goal
         .map(str::trim)

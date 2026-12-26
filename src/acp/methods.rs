@@ -2,9 +2,15 @@
 //! `session/close`, `session/set_mode`, `session/set_config_option`, slash commands, and
 //! capability snapshots) for [`super::LiveAcpBackend`].
 
-use std::sync::{Arc, PoisonError, atomic::Ordering};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::{Arc, PoisonError, atomic::Ordering},
+};
 
-use oms_contracts::{CompactionMode, EffortPolicy, SessionId, ThinkingEffort};
+use oms_contracts::{
+    CompactionMode, EffortPolicy, ExecutionContextScope, SessionId, ThinkingEffort,
+};
 use oms_frontend_acp::{
     ACP_CONFIG_MODE_ID, ACP_CONFIG_MODEL_ID, ACP_CONFIG_THINKING_ID, ACP_DEFAULT_MODE_ID,
     ACP_PLAN_MODE_ID, AcpAuthMethod, AcpAvailableCommand, AcpClientProfile, AcpConfigValue,
@@ -17,20 +23,22 @@ use oms_frontend_acp::{
     parse_thinking_config_value, validate_model_selector,
 };
 use oms_runtime::CompactionRequest;
-use oms_storage_sqlite::SqliteSessionStore;
+use oms_sdk::SdkError;
+use oms_storage_sqlite::{SessionSummary, SqliteSessionStore};
 
 use super::{LiveAcpBackend, LiveAcpSession, close_session, move_waiting_notes};
-use crate::{config::ExecutionModeChoice, runtime_stack::scrub_with_redactor};
-
-const CONTEXT_LIMIT_FALLBACK_TOKENS: u64 = 128_000;
+use crate::{
+    config::{ExecutionModeChoice, OmsNextConfig},
+    providers::choose_model,
+    runtime_stack::{RuntimeLaunchOptions, scrub_with_redactor},
+    session_resume::{is_from_elsewhere, is_subagent_title, open_session_store, workspace_scope},
+};
 
 /// Map `oms-next` execution mode choices onto canonical ACP mode identifiers.
 pub(super) const fn acp_mode_id(mode: ExecutionModeChoice) -> &'static str {
     match mode {
-        ExecutionModeChoice::Plan | ExecutionModeChoice::Prewalk => ACP_PLAN_MODE_ID,
-        ExecutionModeChoice::Normal | ExecutionModeChoice::Explore | ExecutionModeChoice::Goal => {
-            ACP_DEFAULT_MODE_ID
-        }
+        ExecutionModeChoice::Plan => ACP_PLAN_MODE_ID,
+        ExecutionModeChoice::Normal | ExecutionModeChoice::Explore => ACP_DEFAULT_MODE_ID,
     }
 }
 
@@ -127,64 +135,68 @@ impl LiveAcpBackend {
             .map(str::trim)
             .filter(|value| !value.is_empty());
 
-        let mut rows: Vec<AcpSessionInfo> = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-
-        // Include open live sessions first so newly created sessions appear immediately.
-        {
-            let guard = self.sessions.lock().await;
-            for session in guard.values() {
-                let workspace = session.meta.workspace.display().to_string();
-                if let Some(filter) = cwd_filter {
-                    if workspace != filter {
-                        continue;
-                    }
-                }
-                seen.insert(session.meta.session_id.clone());
-                rows.push(AcpSessionInfo {
-                    session_id: session.meta.session_id.clone(),
-                    cwd: Some(workspace),
-                    title: None,
-                    updated_at: None,
-                    branch_id: session.meta.branch_id.load(Ordering::Acquire),
-                    lease_epoch: session.meta.lease_epoch.load(Ordering::Acquire),
-                    meta: None,
-                });
-            }
+        let open: Vec<Arc<LiveAcpSession>> = self.sessions.lock().await.values().cloned().collect();
+        // The store knows the scope of a workspace, but not its path, which the client needs. So
+        // without a filter, only sessions of the folders that are in use here can be listed.
+        let folders: Vec<(String, ExecutionContextScope)> = match cwd_filter {
+            Some(cwd) => vec![Path::new(cwd)],
+            None => std::iter::once(&self.base_opts.workspace)
+                .chain(open.iter().map(|session| &session.meta.workspace))
+                .map(PathBuf::as_path)
+                .collect(),
         }
+        .into_iter()
+        .filter_map(|folder| Some((folder.display().to_string(), self.scope_of(folder)?)))
+        .collect();
 
-        // Merge durable sessions from `sessions.sqlite`.
-        let db_path = self.base_opts.data_dir.join("sessions.sqlite");
-        if db_path.is_file() {
-            let store = SqliteSessionStore::open(&db_path).map_err(|error| {
-                AcpError::Io(format!("failed opening sessions.sqlite: {error}"))
-            })?;
-            let fetch_cap = offset.saturating_add(limit).saturating_add(64);
-            let summaries = store
-                .list_recent_sessions(fetch_cap)
+        // Open sessions come first, so that a new one appears at once.
+        let is_listed = |workspace: &Path| {
+            cwd_filter.is_none()
+                || self
+                    .scope_of(workspace)
+                    .is_some_and(|scope| folders.iter().any(|(_, listed)| *listed == scope))
+        };
+        let mut rows: Vec<AcpSessionInfo> = open
+            .iter()
+            .filter(|session| is_listed(&session.meta.workspace))
+            .map(|session| AcpSessionInfo {
+                session_id: session.meta.session_id.clone(),
+                cwd: Some(session.meta.workspace.display().to_string()),
+                title: None,
+                updated_at: None,
+                branch_id: session.meta.branch_id.load(Ordering::Acquire),
+                lease_epoch: session.meta.lease_epoch.load(Ordering::Acquire),
+                meta: None,
+            })
+            .collect();
+
+        if let Some(store) = open_session_store(&self.base_opts.data_dir).map_err(AcpError::Io)? {
+            let open_ids: BTreeSet<u64> =
+                open.iter().map(|session| session.meta.numeric_id).collect();
+            let folder_of = |summary: &SessionSummary| {
+                let is_hidden = open_ids.contains(&summary.header.session_id.as_u64())
+                    || is_subagent_title(summary.title.as_deref());
+                folders
+                    .iter()
+                    .find(|(_, scope)| !is_hidden && !is_from_elsewhere(&summary.header, scope))
+                    .map(|(cwd, _)| cwd.clone())
+            };
+            // One more than the page needs tells whether there is another page.
+            let wanted = offset.saturating_add(limit).saturating_add(1);
+            let stored = stored_sessions(&store, wanted, folder_of)
                 .map_err(|error| AcpError::Io(format!("failed listing sessions: {error}")))?;
-            for summary in summaries {
-                let key =
-                    canonical_session_key(&format!("sess-{}", summary.header.session_id.as_u64()));
-                if seen.contains(&key) {
-                    continue;
-                }
-                if cwd_filter.is_some() {
-                    // Durable summaries store opaque workspace handles rather than raw paths;
-                    // filter out unmatched sessions when an explicit `cwd` filter is requested.
-                    continue;
-                }
-                seen.insert(key.clone());
-                rows.push(AcpSessionInfo {
-                    session_id: key,
-                    cwd: None,
-                    title: summary.title,
-                    updated_at: Some(summary.header.updated_at_unix_ms.to_string()),
-                    branch_id: summary.header.active_branch_id.as_u64(),
-                    lease_epoch: summary.header.lease_epoch.as_u64(),
-                    meta: None,
-                });
-            }
+            rows.extend(stored.into_iter().map(|(cwd, summary)| AcpSessionInfo {
+                session_id: canonical_session_key(&format!(
+                    "sess-{}",
+                    summary.header.session_id.as_u64()
+                )),
+                cwd: Some(cwd),
+                title: summary.title,
+                updated_at: Some(iso_8601(summary.header.updated_at_unix_ms)),
+                branch_id: summary.header.active_branch_id.as_u64(),
+                lease_epoch: summary.header.lease_epoch.as_u64(),
+                meta: None,
+            }));
         }
 
         let total = rows.len();
@@ -198,6 +210,15 @@ impl LiveAcpBackend {
         })
     }
 
+    /// The scope that sessions in `workspace` have, or `None` if no session can run there.
+    fn scope_of(&self, workspace: &Path) -> Option<ExecutionContextScope> {
+        workspace_scope(&RuntimeLaunchOptions {
+            workspace: workspace.to_path_buf(),
+            ..self.base_opts.clone()
+        })
+        .ok()
+    }
+
     /// Execute ACP `session/resume` returning enriched mode & config snapshots.
     pub(super) async fn handle_resume_session(
         &self,
@@ -205,10 +226,6 @@ impl LiveAcpBackend {
     ) -> Result<ResumeSessionResult, AcpError> {
         use oms_frontend_acp::AcpSessionBackend as _;
 
-        if !params.mcp_servers.is_empty() {
-            self.validate_session_mcp_servers(&params.mcp_servers)
-                .await?;
-        }
         let loaded = self
             .load_session(LoadSessionParams {
                 session_id: params.session_id,
@@ -234,6 +251,8 @@ impl LiveAcpBackend {
         &self,
         params: CloseSessionParams,
     ) -> Result<CloseSessionResult, AcpError> {
+        // A change of the session that runs now would put it back into the list.
+        let _changing = self.load_lock.lock().await;
         let canonical = canonical_session_key(&params.session_id);
         let removed = {
             let mut guard = self.sessions.lock().await;
@@ -264,16 +283,11 @@ impl LiveAcpBackend {
     ) -> Result<SetSessionModeResult, AcpError> {
         let mode_choice = parse_acp_mode(&params.mode_id)?;
         let mode_id = acp_mode_id(mode_choice).to_owned();
-        let existing = self.lookup_session(&params.session_id).await?;
-
-        let mut next_opts = existing.launch_opts.clone();
-        next_opts.session_id = Some(existing.meta.numeric_id);
-        next_opts.branch_id = Some(existing.meta.branch_id.load(Ordering::Acquire));
-        next_opts.require_existing_session = true;
-        next_opts.mode_override = Some(mode_choice);
-
         let rebuilt = self
-            .replace_live_session(&existing, next_opts, Some(mode_id.clone()), None, None)
+            .rebuild_session(&params.session_id, |_, opts| {
+                opts.mode_override = Some(mode_choice);
+                Ok(())
+            })
             .await?;
 
         let snapshot = self.snapshot_for_session(&rebuilt);
@@ -309,15 +323,12 @@ impl LiveAcpBackend {
             }
             ACP_CONFIG_MODEL_ID => {
                 validate_model_selector(&raw_value)?;
-                let existing = self.lookup_session(&params.session_id).await?;
-                let mut next_opts = existing.launch_opts.clone();
-                next_opts.session_id = Some(existing.meta.numeric_id);
-                next_opts.branch_id = Some(existing.meta.branch_id.load(Ordering::Acquire));
-                next_opts.require_existing_session = true;
-                next_opts.model_override = Some(raw_value.clone());
-
                 let rebuilt = self
-                    .replace_live_session(&existing, next_opts, None, Some(raw_value), None)
+                    .rebuild_session(&params.session_id, |cfg, opts| {
+                        choose_model(cfg, opts, &raw_value)
+                            .map(drop)
+                            .map_err(AcpError::InvalidParams)
+                    })
                     .await?;
                 let snapshot = self.snapshot_for_session(&rebuilt);
                 Ok(SetSessionConfigOptionResult {
@@ -327,18 +338,14 @@ impl LiveAcpBackend {
             }
             ACP_CONFIG_THINKING_ID => {
                 let effort = parse_thinking_config_value(&raw_value)?;
-                let existing = self.lookup_session(&params.session_id).await?;
-                let mut next_opts = existing.launch_opts.clone();
-                next_opts.session_id = Some(existing.meta.numeric_id);
-                next_opts.branch_id = Some(existing.meta.branch_id.load(Ordering::Acquire));
-                next_opts.require_existing_session = true;
-                next_opts.thinking_effort_override = match effort {
-                    EffortPolicy::Auto | EffortPolicy::Inherit => None,
-                    EffortPolicy::Persistent(level) => Some(level.as_str().to_owned()),
-                };
-
                 let rebuilt = self
-                    .replace_live_session(&existing, next_opts, None, None, Some(effort))
+                    .rebuild_session(&params.session_id, |_, opts| {
+                        opts.thinking_effort_override = match effort {
+                            EffortPolicy::Auto | EffortPolicy::Inherit => None,
+                            EffortPolicy::Persistent(level) => Some(level.as_str().to_owned()),
+                        };
+                        Ok(())
+                    })
                     .await?;
                 let snapshot = self.snapshot_for_session(&rebuilt);
                 Ok(SetSessionConfigOptionResult {
@@ -381,7 +388,7 @@ impl LiveAcpBackend {
                 let commands = Self::list_available_commands();
                 let mut lines = vec!["Available ACP commands:".to_owned()];
                 for cmd in &commands {
-                    lines.push(format!("  /{} — {}", cmd.name, cmd.description));
+                    lines.push(format!("  /{}: {}", cmd.name, cmd.description));
                 }
                 Ok(AcpSlashCommandOutcome::Consumed {
                     output: Some(lines.join("\n")),
@@ -543,7 +550,7 @@ impl LiveAcpBackend {
                 let result = stack
                     .coordinator
                     .compact_session_with_options(CompactionRequest {
-                        context_limit_tokens: CONTEXT_LIMIT_FALLBACK_TOKENS,
+                        context_limit_tokens: stack.provider_spec.context_window_tokens.max(1),
                         mode: CompactionMode::Soft,
                         focus,
                         force_below_hysteresis: true,
@@ -566,42 +573,24 @@ impl LiveAcpBackend {
         }
     }
 
-    /// Atomically replace a live session with updated launch options while preserving waiting
-    /// steering notes and never losing the previous session if rebuilding fails.
-    async fn replace_live_session(
+    /// Restart the runtime of a session with the options that `change` sets. The transcript and the
+    /// waiting steering notes stay. If the new runtime does not start, the old one goes on.
+    async fn rebuild_session(
         &self,
-        existing: &Arc<LiveAcpSession>,
-        next_opts: crate::runtime_stack::RuntimeLaunchOptions,
-        mode_override: Option<String>,
-        selected_model: Option<String>,
-        effort_override: Option<EffortPolicy>,
+        session_id: &str,
+        change: impl FnOnce(&OmsNextConfig, &mut RuntimeLaunchOptions) -> Result<(), AcpError> + Send,
     ) -> Result<Arc<LiveAcpSession>, AcpError> {
-        let _loading = self.load_lock.lock().await;
+        // Two changes at once must build on each other, so the options are read under the lock.
+        let _changing = self.load_lock.lock().await;
+        let existing = self.lookup_session(session_id).await?;
+        let mut next_opts = existing.launch_opts.clone();
+        next_opts.session_id = Some(existing.meta.numeric_id);
+        next_opts.branch_id = Some(existing.meta.branch_id.load(Ordering::Acquire));
+        next_opts.require_existing_session = true;
+        change(&existing.cfg, &mut next_opts)?;
         let rebuilt = self
             .build_live_session(next_opts, existing.parent_session_id.clone())
             .await?;
-
-        if let Some(mode) = mode_override {
-            *rebuilt
-                .meta
-                .current_mode
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = mode;
-        }
-        if let Some(model) = selected_model {
-            *rebuilt
-                .meta
-                .current_model
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = model;
-        }
-        if let Some(effort) = effort_override {
-            *rebuilt
-                .meta
-                .current_effort
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = effort;
-        }
 
         let key = rebuilt.meta.session_id.clone();
         let moved = {
@@ -610,7 +599,7 @@ impl LiveAcpBackend {
             move_waiting_notes(&existing.meta, &rebuilt.meta)
         };
         existing.meta.cancel_turn();
-        close_session(Arc::clone(existing)).await;
+        close_session(Arc::clone(&existing)).await;
         moved?;
         move_waiting_notes(&existing.meta, &rebuilt.meta)?;
         Ok(rebuilt)
@@ -652,6 +641,53 @@ impl LiveAcpBackend {
     }
 }
 
+/// The sessions of `store` that `folder_of` knows the folder of, the most recently used one first.
+/// At least `wanted` of them, if there are so many.
+fn stored_sessions(
+    store: &SqliteSessionStore,
+    wanted: usize,
+    folder_of: impl Fn(&SessionSummary) -> Option<String>,
+) -> Result<Vec<(String, SessionSummary)>, SdkError> {
+    let mut limit = wanted;
+    loop {
+        let summaries = store.list_recent_sessions(limit)?;
+        let is_all = summaries.len() < limit;
+        let found: Vec<_> = summaries
+            .into_iter()
+            .filter_map(|summary| Some((folder_of(&summary)?, summary)))
+            .collect();
+        if is_all || found.len() >= wanted {
+            return Ok(found);
+        }
+        limit = limit.saturating_mul(4);
+    }
+}
+
+/// A time as ISO 8601 in UTC, for example `2026-01-31T08:05:09.007Z`.
+fn iso_8601(unix_ms: u64) -> String {
+    const MS_PER_DAY: u64 = 86_400_000;
+    // Counted from March 1 of the year 0, a leap day is the last day of its year. This is
+    // `civil_from_days` by Howard Hinnant.
+    let day = unix_ms / MS_PER_DAY + 719_468;
+    let (era, day_of_era) = (day / 146_097, day % 146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let months_since_march = (5 * day_of_year + 2) / 153;
+    let day_of_month = day_of_year - (153 * months_since_march + 2) / 5 + 1;
+    let month = (months_since_march + 2) % 12 + 1;
+    let year = era * 400 + year_of_era + u64::from(month <= 2);
+
+    let ms = unix_ms % MS_PER_DAY;
+    format!(
+        "{year:04}-{month:02}-{day_of_month:02}T{:02}:{:02}:{:02}.{:03}Z",
+        ms / 3_600_000,
+        ms / 60_000 % 60,
+        ms / 1_000 % 60,
+        ms % 1_000
+    )
+}
+
 fn format_compaction_error(
     redactor: &oms_security_runtime::StreamingLiteralRedactor,
     error: &impl ToString,
@@ -660,7 +696,7 @@ fn format_compaction_error(
     AcpError::Io(format!("compaction failed: {clean}"))
 }
 
-fn has_configured_broker_credentials(data_dir: &std::path::Path) -> bool {
+fn has_configured_broker_credentials(data_dir: &Path) -> bool {
     #[cfg(feature = "auth")]
     {
         if let Ok(Some(store)) = crate::auth::open_existing_credential_store(data_dir, None) {
@@ -679,6 +715,18 @@ mod tests {
     use oms_security_runtime::{ProtectedSecret, StreamingLiteralRedactor};
 
     use super::*;
+
+    #[test]
+    fn times_are_written_as_iso_8601() {
+        for (unix_ms, text) in [
+            (0, "1970-01-01T00:00:00.000Z"),
+            (951_782_400_000, "2000-02-29T00:00:00.000Z"),
+            (1_735_689_599_999, "2024-12-31T23:59:59.999Z"),
+            (1_740_787_200_000, "2025-03-01T00:00:00.000Z"),
+        ] {
+            assert_eq!(iso_8601(unix_ms), text);
+        }
+    }
 
     #[test]
     fn acp_compaction_error_scrubs_registered_session_secrets() {

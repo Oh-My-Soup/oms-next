@@ -1,6 +1,6 @@
 //! Opt-in extension CLI subcommand argument definitions for `worktree`/`wt`, `commit`,
-//! `jobs`, `schedule`, `secrets`, `stats`, `toks`, `ttsr`, `import`, `export-html`, `anonymize`,
-//! `archive`, `service`, `update`, and `skills`.
+//! `secrets`, `toks`, `ttsr`, `import`, `export-html`, `anonymize`, `archive`, `service`,
+//! `update`, and `a2a`.
 
 use std::path::PathBuf;
 
@@ -38,14 +38,18 @@ pub(crate) enum WorktreeSubcommands {
         #[arg(long)]
         force: bool,
     },
-    /// Sweep orphaned (or all, with `--all`) managed worktrees.
+    /// Remove orphaned (or all, with `--all`) managed worktrees of the workspace. Keeps those that
+    /// have changes or cannot be checked.
     Clear {
         /// Include live managed worktrees as well as orphaned entries.
         #[arg(long)]
         all: bool,
-        /// Preview removals without mutating the filesystem.
+        /// Show what would be removed without removing it.
         #[arg(long)]
         dry_run: bool,
+        /// Also remove worktrees that have changes or cannot be checked.
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -57,46 +61,12 @@ pub(crate) struct CommitArgs {
     /// Conventional commit message to lint and apply (omitting inspects status & staged diff).
     #[arg(short = 'm', long)]
     pub(crate) message: Option<String>,
-    /// Stage all tracked changes before committing.
+    /// Stage all changes of tracked files before committing. New files are left out.
     #[arg(short = 'a', long)]
     pub(crate) all: bool,
     /// Lint the commit message and inspect changes without creating a commit.
     #[arg(long)]
     pub(crate) dry_run: bool,
-}
-
-#[derive(Debug, Args)]
-pub(crate) struct JobsArgs {
-    /// Local OMS host data directory (defaults to `~/.local/share/oms-next`).
-    #[arg(long)]
-    pub(crate) data_dir: Option<PathBuf>,
-    /// Optional action (`list` or `status`).
-    #[arg(default_value = "list")]
-    pub(crate) action: String,
-}
-
-#[derive(Debug, Args)]
-pub(crate) struct ScheduleArgs {
-    /// Local OMS host data directory (defaults to `~/.local/share/oms-next`).
-    #[arg(long, global = true)]
-    pub(crate) data_dir: Option<PathBuf>,
-    #[command(subcommand)]
-    pub(crate) command: ScheduleSubcommands,
-}
-
-#[derive(Debug, Subcommand)]
-pub(crate) enum ScheduleSubcommands {
-    /// List all persisted scheduled prompts across sessions.
-    List {
-        /// Optional numeric session ID filter.
-        #[arg(long)]
-        session_id: Option<u64>,
-    },
-    /// Cancel a persisted schedule by ID.
-    Cancel {
-        /// Schedule identifier.
-        id: String,
-    },
 }
 
 #[derive(Debug, Args)]
@@ -149,21 +119,8 @@ pub(crate) enum SecretsSubcommands {
         #[arg(long)]
         no_entropy: bool,
     },
-    /// Show non-secret vault fingerprint and rule counts.
+    /// Show the vault fingerprint, the rule count, and whether sessions use the secrets.
     Status,
-}
-
-#[derive(Debug, Args)]
-pub(crate) struct StatsArgs {
-    /// Local OMS host data directory (defaults to `~/.local/share/oms-next`).
-    #[arg(long)]
-    pub(crate) data_dir: Option<PathBuf>,
-    /// Optional provider filter (e.g. `anthropic`, `openai`).
-    #[arg(long)]
-    pub(crate) provider: Option<String>,
-    /// Optional output path to write a self-contained single-file HTML/SVG dashboard.
-    #[arg(long)]
-    pub(crate) html: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -205,7 +162,7 @@ pub(crate) struct ImportArgs {
     pub(crate) from: String,
     /// Path to the external JSONL or JSON transcript file.
     pub(crate) path: PathBuf,
-    /// Optional output file to save normalized JSON (prints summary when omitted).
+    /// Write the converted transcript to this JSON file. Without it, only a summary is printed.
     #[arg(long)]
     pub(crate) out: Option<PathBuf>,
 }
@@ -253,9 +210,9 @@ pub(crate) enum ArchiveSubcommands {
     Index {
         /// Path to the JSONL transcript file.
         path: PathBuf,
-        /// Optional project label attached to indexed entries.
-        #[arg(long)]
-        project: Option<String>,
+        /// Format of the file (`claude`, `codex`, or `agy`). Detected from its content if omitted.
+        #[arg(long = "from", value_name = "SOURCE")]
+        from: Option<String>,
     },
     /// Full-text search across indexed transcripts.
     Search {
@@ -302,55 +259,9 @@ pub(crate) struct UpdateArgs {
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct SkillsArgs {
-    /// Skills registry root directory (defaults to `<data_dir>/skills`).
-    #[arg(long, global = true)]
-    pub(crate) skills_dir: Option<PathBuf>,
-    /// Local OMS host data directory (defaults to `~/.local/share/oms-next`).
-    #[arg(long, global = true)]
-    pub(crate) data_dir: Option<PathBuf>,
-    #[command(subcommand)]
-    pub(crate) command: SkillsSubcommands,
-}
-
-#[derive(Debug, Subcommand)]
-pub(crate) enum SkillsSubcommands {
-    /// List installed skills.
-    List,
-    /// Inspect a skill's frontmatter, files, and SHA-256 integrity status.
-    Inspect {
-        /// Installed skill name.
-        name: String,
-    },
-    /// Enable an installed skill.
-    Enable {
-        /// Installed skill name.
-        name: String,
-    },
-    /// Disable an installed skill.
-    Disable {
-        /// Installed skill name.
-        name: String,
-    },
-    /// Remove an installed skill.
-    Remove {
-        /// Installed skill name.
-        name: String,
-    },
-    /// Install a local skill bundle directory into the confined skills registry.
-    Install {
-        /// Directory containing `SKILL.md`.
-        dir: PathBuf,
-        /// Overwrite an existing skill with the same name.
-        #[arg(long)]
-        force: bool,
-    },
-}
-
-#[derive(Debug, Args)]
 pub(crate) struct A2aArgs {
     /// Arguments forwarded directly to `oms-a2a` (`discover`, `verify-card`, `send`, `stream`,
-    /// `get`, `list`, `cancel`, `subscribe`, `extended-card`, `push-config`, `serve`, `bridge`).
+    /// `get`, `list`, `cancel`, `subscribe`, `extended-card`, `push-config`).
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub(crate) args: Vec<String>,
 }

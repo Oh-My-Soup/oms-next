@@ -29,6 +29,7 @@ use crate::{
         ObserverChoice, OmsNextConfig, OmsResult, SHELL_SANDBOX_AVAILABLE, ShellSandboxChoice,
         ToolPackPreset, default_config_path,
     },
+    modules::normalize_feature_list,
     providers::parse_model_target_for_provider,
     runtime_stack::RuntimeLaunchOptions,
 };
@@ -136,9 +137,24 @@ pub(super) async fn apply_setting_changes(
     if values.is_empty() {
         return false;
     }
+    match apply_values(state, &values, shutdown_rx).await {
+        StackStart::Running => false,
+        StackStart::Failed(reason) => {
+            state.setting_problem = Some(format!("The change did not work: {reason}"));
+            false
+        }
+        StackStart::ShuttingDown => true,
+    }
+}
 
+/// Use `values`, and save them unless they do not work.
+pub(super) async fn apply_values(
+    state: &mut TuiWorkerState,
+    values: &[SettingValue],
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> StackStart {
     let mut change = StackChange::none(state);
-    for value in &values {
+    for value in values {
         value.write_to(&mut change.cfg);
         value.clear_override(&mut change.opts);
         if let Some(effort) = value.effort() {
@@ -147,16 +163,11 @@ pub(super) async fn apply_setting_changes(
             change.effort = Some(effort);
         }
     }
-    let is_ending = match use_settings(state, change, shutdown_rx).await {
-        StackStart::Running => false,
-        StackStart::Failed(reason) => {
-            state.setting_problem = Some(format!("The change did not work: {reason}"));
-            return false;
-        }
-        StackStart::ShuttingDown => true,
-    };
-    save_values(state, &values).await;
-    is_ending
+    let started = use_settings(state, change, shutdown_rx).await;
+    if !matches!(started, StackStart::Failed(_)) {
+        save_values(state, values).await;
+    }
+    started
 }
 
 /// Let the settings of `change` take effect, with a new runtime if they are about it.
@@ -254,19 +265,40 @@ async fn save_values(state: &mut TuiWorkerState, values: &[SettingValue]) {
     }
 }
 
-/// Change only `values` in the config file. What holds only for this run does not get into it.
+/// Change only `values` in the config file.
 fn write_config(
     state: &TuiWorkerState,
     values: &[SettingValue],
 ) -> OmsResult<(OmsNextConfig, PathBuf)> {
+    edit_config_file(state, |saved| {
+        for value in values {
+            value.write_to(saved);
+        }
+    })
+}
+
+/// Change the config file. What holds only for this run or this project does not get into it.
+pub(super) fn edit_config_file(
+    state: &TuiWorkerState,
+    edit: impl FnOnce(&mut OmsNextConfig),
+) -> OmsResult<(OmsNextConfig, PathBuf)> {
     let path = config_path(state)
         .ok_or_else(|| format!("the config folder is not known ({CONFIG_HOME_UNKNOWN})"))?;
     let mut saved = OmsNextConfig::load_from_path(&path)?;
-    for value in values {
-        value.write_to(&mut saved);
-    }
+    edit(&mut saved);
     saved.save_to_path(&path)?;
     Ok((saved, path))
+}
+
+/// Add modules to those in the config file. Returns the new ones.
+pub(super) fn add_modules(state: &TuiWorkerState, names: &[String]) -> OmsResult<Vec<String>> {
+    let mut added = normalize_feature_list(names);
+    edit_config_file(state, |saved| {
+        let known = normalize_feature_list(&saved.enabled_modules);
+        added.retain(|feature| !known.contains(feature));
+        saved.enabled_modules.extend(added.iter().cloned());
+    })?;
+    Ok(added)
 }
 
 /// The config file in use.

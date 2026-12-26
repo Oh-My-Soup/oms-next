@@ -38,7 +38,6 @@ mod tool_config;
 pub mod tool_listing;
 mod tool_processes;
 pub mod tools;
-pub mod usage_cli;
 
 #[cfg(feature = "frontend-tui")]
 pub mod tui;

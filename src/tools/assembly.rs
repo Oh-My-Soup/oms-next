@@ -15,6 +15,8 @@ use oms_store::StoreManager;
 
 #[cfg(feature = "context-discovery")]
 use super::assembly_ext::append_planned_ext_tool_ids;
+#[cfg(feature = "tool-browser")]
+use super::assembly_ext::image_recorder;
 #[cfg(feature = "tool-files")]
 use super::assembly_ext::{FilesPackContext, register_files_pack};
 #[cfg(feature = "tool-board")]
@@ -25,14 +27,11 @@ use super::mcp;
 use super::web;
 #[cfg(any(
     feature = "a2a",
-    feature = "async-jobs",
     feature = "mesh",
-    feature = "middleware-advanced",
     feature = "tool-ast",
     feature = "tool-board",
     feature = "tool-browser",
     feature = "tool-dap",
-    feature = "tool-desktop",
     feature = "tool-docs",
     feature = "tool-edit",
     feature = "tool-eval",
@@ -55,14 +54,11 @@ use super::{
 };
 #[cfg(any(
     feature = "a2a",
-    feature = "async-jobs",
     feature = "mesh",
-    feature = "middleware-advanced",
     feature = "tool-ast",
     feature = "tool-board",
     feature = "tool-browser",
     feature = "tool-dap",
-    feature = "tool-desktop",
     feature = "tool-docs",
     feature = "tool-edit",
     feature = "tool-eval",
@@ -101,8 +97,6 @@ pub(crate) struct AssembledTools {
     pub host: ToolHost,
     /// Must be ended together with the session.
     pub processes: ToolProcesses,
-    #[cfg(all(feature = "middleware-core", feature = "tool-board"))]
-    pub board_store: Option<oms_tool_board::BoardStore>,
     pub active_tool_ids: Vec<String>,
     pub skipped_notices: Vec<String>,
 }
@@ -123,6 +117,8 @@ pub(crate) fn has_tool_pack(preset: &ToolPackPreset, pack: &str) -> bool {
 pub(crate) fn planned_tool_ids(
     preset: &ToolPackPreset,
     expose_workspace_root: bool,
+    cfg: &OmsNextConfig,
+    automatic_approval: bool,
     #[cfg(feature = "mesh")] swarm_tools: &[Arc<dyn Tool>],
 ) -> Vec<String> {
     let mut ids = BTreeSet::new();
@@ -135,7 +131,7 @@ pub(crate) fn planned_tool_ids(
         {
             continue;
         }
-        if !expose_workspace_root && home_directory_notice(pack).is_some() {
+        if left_out_notice(pack, expose_workspace_root, cfg, automatic_approval).is_some() {
             continue;
         }
         match pack {
@@ -181,11 +177,6 @@ pub(crate) fn planned_tool_ids(
                 ids.insert("browser".to_owned());
                 ids.insert("browser_evaluate".to_owned());
             }
-            #[cfg(feature = "tool-desktop")]
-            "desktop" => {
-                ids.insert("desktop_observe".to_owned());
-                ids.insert("desktop".to_owned());
-            }
             #[cfg(feature = "tool-web")]
             "web" => {
                 ids.insert("fetch".to_owned());
@@ -221,7 +212,6 @@ pub(crate) fn requested_tool_packs(
             "re-disasm",
             "ssh",
             "browser",
-            "desktop",
             "web",
             "mcp",
             "mesh",
@@ -231,9 +221,7 @@ pub(crate) fn requested_tool_packs(
             "docs",
             "eval",
             "interact",
-            "async-jobs",
             "a2a",
-            "middleware-advanced",
         ],
         ToolPackPreset::Custom(items) => {
             let mut seen = BTreeSet::new();
@@ -290,19 +278,39 @@ fn home_directory_notice(pack: &str) -> Option<&'static str> {
     }
 }
 
+/// Why a session does not get `pack`, or `None` if it does.
+fn left_out_notice(
+    pack: &str,
+    expose_workspace_root: bool,
+    cfg: &OmsNextConfig,
+    automatic_approval: bool,
+) -> Option<&'static str> {
+    let has_restricted_paths = cfg
+        .restricted_paths
+        .iter()
+        .any(|path| !path.trim().is_empty());
+    if pack == "eval" && automatic_approval && has_restricted_paths {
+        // The runtime finds a restricted path in the arguments of a call, but not in program code.
+        return Some(
+            "Skipped `eval`: the config has `restricted_paths`, and with `--auto-approve` or `--yolo` nobody would see that code reads one of them.",
+        );
+    }
+    if expose_workspace_root {
+        return None;
+    }
+    home_directory_notice(pack)
+}
+
 /// Changes a tool before a session gets it.
 pub(super) type Adapt<'a> = &'a (dyn Fn(Arc<dyn Tool>) -> Arc<dyn Tool> + Sync);
 
 #[cfg(any(
     feature = "a2a",
-    feature = "async-jobs",
     feature = "mesh",
-    feature = "middleware-advanced",
     feature = "tool-ast",
     feature = "tool-board",
     feature = "tool-browser",
     feature = "tool-dap",
-    feature = "tool-desktop",
     feature = "tool-docs",
     feature = "tool-edit",
     feature = "tool-eval",
@@ -398,8 +406,6 @@ pub(crate) async fn assemble_tools(
         expect(unused_mut, reason = "only these tools keep processes running")
     )]
     let mut processes = ToolProcesses::default();
-    #[cfg(all(feature = "middleware-core", feature = "tool-board"))]
-    let mut active_board_store = None;
     let mut skipped_notices = Vec::new();
 
     let requested = requested_tool_packs(preset, &mut skipped_notices);
@@ -426,11 +432,10 @@ pub(crate) async fn assemble_tools(
             skipped_notices.push(format_enable_hint(missing.feature, missing.store_module_id));
             continue;
         }
-        if !expose_workspace_root {
-            if let Some(notice) = home_directory_notice(pack) {
-                skipped_notices.push(notice.to_owned());
-                continue;
-            }
+        if let Some(notice) = left_out_notice(pack, expose_workspace_root, cfg, automatic_approval)
+        {
+            skipped_notices.push(notice.to_owned());
+            continue;
         }
         match pack {
             #[cfg(feature = "tool-files")]
@@ -473,10 +478,6 @@ pub(crate) async fn assemble_tools(
                         board_path.display()
                     )
                 })?;
-                #[cfg(feature = "middleware-core")]
-                {
-                    active_board_store = Some(board_store.clone());
-                }
                 let board_tool = oms_tool_board::BoardToolExecutor::new(board_store);
                 register(&mut registry, adapt, "board", Arc::new(board_tool))?;
             }
@@ -542,6 +543,8 @@ pub(crate) async fn assemble_tools(
                     &mut skipped_notices,
                 );
                 processes.watch_browser(supervisor);
+                let browser_tool = browser_tool
+                    .with_image_recorder(Arc::new(image_recorder(session_store, session_id)));
                 register(&mut registry, adapt, "browser", Arc::new(browser_tool))?;
                 register(
                     &mut registry,
@@ -549,24 +552,6 @@ pub(crate) async fn assemble_tools(
                     oms_tool_browser::BROWSER_EVALUATE_TOOL_ID,
                     Arc::new(eval_tool),
                 )?;
-            }
-            #[cfg(feature = "tool-desktop")]
-            "desktop" => {
-                let supervisor = Arc::new(std::sync::Mutex::new(
-                    oms_tool_desktop::DesktopSupervisor::new(
-                        oms_tool_desktop::VirtualLinuxDesktopBackend::default(),
-                    ),
-                ));
-                let observe_tool =
-                    oms_tool_desktop::DesktopObserveTool::new(Arc::clone(&supervisor));
-                let desktop_tool = oms_tool_desktop::DesktopTool::from_supervisor(supervisor);
-                register(
-                    &mut registry,
-                    adapt,
-                    "desktop_observe",
-                    Arc::new(observe_tool),
-                )?;
-                register(&mut registry, adapt, "desktop", Arc::new(desktop_tool))?;
             }
             #[cfg(feature = "tool-web")]
             "web" => {
@@ -648,8 +633,6 @@ pub(crate) async fn assemble_tools(
         registry,
         host,
         processes,
-        #[cfg(all(feature = "middleware-core", feature = "tool-board"))]
-        board_store: active_board_store,
         active_tool_ids,
         skipped_notices,
     })

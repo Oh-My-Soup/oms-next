@@ -8,7 +8,6 @@ fn sample_session_meta() -> Arc<RpcSessionMeta> {
         branch_id: AtomicU64::new(1),
         lease_epoch: AtomicU64::new(1),
         cancel_slot: StdMutex::new(None),
-        steering: StdMutex::new(VecDeque::new()),
         follow_ups: StdMutex::new(VecDeque::new()),
         last_run_id: AtomicU64::new(0),
         last_turn_id: AtomicU64::new(0),
@@ -44,14 +43,9 @@ fn rpc_pop_follow_up_or_clear_streaming_drains_fifo_and_clears_slot_atomically()
     *meta.cancel_slot.lock().unwrap() = Some(tx);
 
     assert_eq!(meta.enqueue_follow_up("first follow-up").unwrap(), 1);
-    assert!(
-        meta.try_enqueue_streaming_prompt(
-            Some(StreamingBehavior::FollowUp),
-            "second follow-up",
-            SessionId::new(1),
-        )
-        .unwrap()
-    );
+    let streamed =
+        meta.try_enqueue_streaming_prompt(Some(StreamingBehavior::FollowUp), "second follow-up");
+    assert_eq!(streamed.unwrap(), Some(2));
     assert!(meta.is_streaming());
 
     assert_eq!(
@@ -66,15 +60,8 @@ fn rpc_pop_follow_up_or_clear_streaming_drains_fifo_and_clears_slot_atomically()
     assert!(meta.is_streaming());
     assert_eq!(meta.pop_follow_up_or_clear_streaming(), None);
     assert!(!meta.is_streaming());
-    assert!(
-        !meta
-            .try_enqueue_streaming_prompt(
-                Some(StreamingBehavior::FollowUp),
-                "after idle",
-                SessionId::new(1),
-            )
-            .unwrap()
-    );
+    let idle = meta.try_enqueue_streaming_prompt(Some(StreamingBehavior::FollowUp), "after idle");
+    assert_eq!(idle.unwrap(), None);
 }
 
 #[cfg(feature = "provider-ollama")]
@@ -101,7 +88,6 @@ mod live_ollama_tests {
         config::{MemoryBackendChoice, ObserverChoice, ToolPackPreset},
         mesh_options::MeshOptions,
         providers::Routing,
-        runtime_stack::GoalLaunchBudget,
     };
 
     fn req_id(num: u32) -> RpcRequestId {
@@ -128,7 +114,6 @@ mod live_ollama_tests {
             observer_override: Some(ObserverChoice::Off),
             mode_override: None,
             goal_override: None,
-            goal_budget: GoalLaunchBudget::default(),
             auto_approve: false,
             approval_mode_override: None,
             explicit_store_modules: Vec::new(),
@@ -577,6 +562,85 @@ mod live_ollama_tests {
                 "third streamed follow-up".to_owned(),
             ]
         );
+
+        drop(writer);
+        serve_task.await.unwrap();
+        mock_task.abort();
+        host.shutdown_all().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn changes_at_once_build_on_each_other_and_keep_the_waiting_follow_up() {
+        let dir = std::env::temp_dir().join(format!("oms-rpc-changes-{}", std::process::id()));
+        let first_seen = Arc::new(Notify::new());
+        let recorded = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let (endpoint, mock_task) = spawn_gated_mock_ollama(
+            Arc::clone(&first_seen),
+            Arc::new(Notify::new()),
+            Arc::clone(&recorded),
+        )
+        .await;
+        let host = Arc::new(LiveRpcHost::new(
+            OmsNextConfig::default(),
+            None,
+            launch_opts(&dir, &endpoint),
+        ));
+        let server = RpcServer::new(Arc::clone(&host));
+        let (mut writer, server_in) = duplex(64 * 1024);
+        let (server_out, client_out) = duplex(64 * 1024);
+        let serve_task = tokio::spawn(async move {
+            server
+                .serve(BufReader::new(server_in), server_out)
+                .await
+                .unwrap();
+        });
+        let mut reader = BufReader::new(client_out).lines();
+        let mut send = async |id, method: &str, params| {
+            send_rpc_request(&mut writer, RpcRequest::new(req_id(id), method, params)).await;
+        };
+
+        send(1, "session.new", json!({})).await;
+        read_rpc_response_for(&mut reader, "req-1").await;
+        // Behind no turn, a follow-up would wait for a prompt that may never come.
+        send(2, "follow_up", json!({"text": "too early"})).await;
+        let idle = read_rpc_response_for(&mut reader, "req-2").await;
+        assert_eq!(idle["ok"], false, "{idle}");
+
+        send(3, "prompt", json!({"text": "first"})).await;
+        tokio::time::timeout(Duration::from_secs(10), first_seen.notified())
+            .await
+            .unwrap();
+        send(4, "steer", json!({"text": "not possible"})).await;
+        let steered = read_rpc_response_for(&mut reader, "req-4").await;
+        assert_eq!(steered["ok"], false, "{steered}");
+        send(5, "follow_up", json!({"text": "waiting"})).await;
+        let queued = read_rpc_response_for(&mut reader, "req-5").await;
+        assert_eq!(queued["result"]["queue_len"], 1, "{queued}");
+
+        send(6, "mode.set", json!({"mode": RpcExecutionMode::Plan})).await;
+        send(7, "model.set", json!({"model_id": "second-model"})).await;
+        let mut answers = BTreeMap::new();
+        while !(answers.contains_key("req-6") && answers.contains_key("req-7")) {
+            let line = reader.next_line().await.unwrap().unwrap();
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            if let Some(id) = frame["id"].as_str().filter(|_| frame["type"] == "response") {
+                answers.insert(id.to_owned(), frame.clone());
+            }
+        }
+        assert_eq!(answers["req-6"]["ok"], true, "{answers:?}");
+        assert_eq!(answers["req-7"]["ok"], true, "{answers:?}");
+
+        send(8, "session.info", json!({})).await;
+        let info = read_rpc_response_for(&mut reader, "req-8").await;
+        assert_eq!(info["result"]["mode"], json!(RpcExecutionMode::Plan));
+        assert_eq!(info["result"]["model"], "second-model", "{info}");
+        assert_eq!(info["result"]["queued_follow_ups"], 1, "{info}");
+
+        send(9, "prompt", json!({"text": "second"})).await;
+        let answer = read_rpc_response_for(&mut reader, "req-9").await;
+        assert_eq!(answer["ok"], true, "{answer}");
+        assert_eq!(*recorded.lock().unwrap(), ["first", "second", "waiting"]);
 
         drop(writer);
         serve_task.await.unwrap();

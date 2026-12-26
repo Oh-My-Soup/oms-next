@@ -12,8 +12,6 @@
 #![forbid(unsafe_code)]
 
 mod approval_rules;
-#[cfg(all(feature = "middleware-core", feature = "tool-board"))]
-mod board_hook;
 mod launch_options;
 #[cfg(all(feature = "middleware-core", feature = "tool-lsp"))]
 mod lsp_hook;
@@ -48,18 +46,16 @@ use oms_security_runtime::{
 use oms_store::StoreManager;
 use tokio::sync::broadcast;
 
-pub use self::launch_options::{
-    GoalLaunchBudget, RuntimeLaunchOptions, parse_duration_ms_flag, parse_usd_micros_flag,
-};
-#[cfg(all(
-    feature = "middleware-core",
-    any(feature = "tool-lsp", feature = "tool-board")
+#[cfg(any(
+    feature = "mesh",
+    all(feature = "middleware-core", feature = "tool-lsp")
 ))]
+pub(crate) use self::approval_rules::is_denied_tool;
+pub use self::launch_options::RuntimeLaunchOptions;
+#[cfg(all(feature = "middleware-core", feature = "tool-lsp"))]
 use self::middleware::core_middleware_identity;
 #[cfg(feature = "middleware-core")]
-use self::middleware::{
-    CompanionMiddlewares, MiddlewareBlobResolvers, build_goal_tool, connect_core_middlewares,
-};
+use self::middleware::{MiddlewareBlobResolvers, connect_core_middlewares};
 #[cfg(any(
     feature = "frontend-acp",
     feature = "frontend-rpc",
@@ -74,7 +70,7 @@ pub(crate) use self::setup::allocate_next_session_id;
 ))]
 use self::setup::wait_for_background_storage;
 #[cfg(feature = "mesh")]
-pub(crate) use self::{approval_rules::is_denied_tool, swarm_connection::SubagentSession};
+pub(crate) use self::swarm_connection::SubagentSession;
 use self::{
     approval_rules::{approval_policy, unknown_denied_tools},
     memory::{CompositeContributionBlobLoader, connect_memory},
@@ -222,12 +218,6 @@ pub(crate) struct ActiveRuntimeStack {
         expect(dead_code, reason = "read by interactive terminal UI commands")
     )]
     pub workspace_ttsr_engine: Option<Arc<oms_middleware_core::TtsrRuleEngine>>,
-    #[cfg(feature = "middleware-core")]
-    #[cfg_attr(
-        not(feature = "frontend-tui"),
-        expect(dead_code, reason = "read by interactive terminal UI commands")
-    )]
-    pub goal_controller: Option<oms_middleware_core::GoalController>,
     /// The place of the main agent in its swarm.
     #[cfg(feature = "mesh")]
     pub swarm: Option<MainMember>,
@@ -532,6 +522,8 @@ async fn try_build_runtime_stack(
         let planned_tools = tools::planned_tool_ids(
             &preset,
             expose_workspace_root,
+            cfg,
+            opts.approves_unseen(cfg),
             #[cfg(feature = "mesh")]
             &connection.tools(),
         );
@@ -642,28 +634,6 @@ async fn try_build_runtime_stack(
         &adapt,
     )
     .await?;
-    #[cfg(feature = "middleware-core")]
-    let goal_controller = {
-        let budget = oms_middleware_core::GoalBudgetConfig {
-            max_wall_clock_ms: opts.goal_budget.max_wall_clock_ms,
-            warn_cost_micros_usd: opts.goal_budget.warn_cost_micros_usd,
-            max_cost_micros_usd: opts.goal_budget.max_cost_micros_usd,
-            ..oms_middleware_core::GoalBudgetConfig::default()
-        };
-        match build_goal_tool(mode, opts.goal_override.as_deref(), budget)? {
-            Some((controller, goal_tool)) => {
-                if let Err(error) = assembled.registry.register_static(goal_tool) {
-                    assembled
-                        .skipped_notices
-                        .push(format!("Skipped `goal` tool registration: {error}"));
-                } else {
-                    assembled.active_tool_ids.push("goal".to_owned());
-                }
-                Some(controller)
-            }
-            None => None,
-        }
-    };
     #[cfg(feature = "context-discovery")]
     assembled.skipped_notices.extend(context_notices);
     assembled.skipped_notices.extend(mesh_notices);
@@ -699,8 +669,13 @@ async fn try_build_runtime_stack(
     #[cfg(feature = "middleware-core")]
     let active_descriptors = assembled.registry.descriptors();
 
+    // A denied tool may not run through the back door of an edit either.
     #[cfg(all(feature = "middleware-core", feature = "tool-lsp"))]
-    let lsp_writethrough = match assembled.processes.language_servers() {
+    let lsp_writethrough = match assembled
+        .processes
+        .language_servers()
+        .filter(|_| !is_denied_tool(cfg, oms_tool_lsp::LSP_TOOL_ID))
+    {
         Some(lsp_tool) => {
             let (_, mw_identity) = core_middleware_identity()?;
             let mw = lsp_hook::build_lsp_writethrough_middleware(
@@ -710,19 +685,6 @@ async fn try_build_runtime_stack(
             );
             drop(lsp_writethrough_slot.set(Arc::clone(&mw)));
             Some(mw)
-        }
-        None => None,
-    };
-    #[cfg(all(feature = "middleware-core", feature = "tool-board"))]
-    let board_guard = match assembled.board_store.clone() {
-        Some(store) => {
-            let (_, mw_identity) = core_middleware_identity()?;
-            let handle = board_identity.as_ref().map(|id| id.name().to_owned());
-            Some(board_hook::build_board_write_guard_middleware(
-                mw_identity,
-                store,
-                handle,
-            ))
         }
         None => None,
     };
@@ -750,8 +712,8 @@ async fn try_build_runtime_stack(
     }
 
     // 9. Wire Slot 2 Memory backend (`mnemopi`, `local`, or `off`), Slot 5 core middlewares
-    //    (`ModeGateMiddleware`, `TtsrRuleEngine`, `PrewalkController`, `LspWritethroughMiddleware`,
-    //    `BoardWriteGuardMiddleware`), and composite contribution blob loader.
+    //    (`ModeGateMiddleware`, `TtsrRuleEngine`, `LspWritethroughMiddleware`), and composite
+    //    contribution blob loader.
     let memory = connect_memory(
         builder,
         opts.memory_override.unwrap_or(cfg.memory),
@@ -767,23 +729,16 @@ async fn try_build_runtime_stack(
         &active_descriptors,
         &opts.data_dir,
         expose_workspace_root.then_some(opts.workspace.as_path()),
-        &CompanionMiddlewares {
-            #[cfg(feature = "tool-lsp")]
-            lsp_writethrough: lsp_writethrough.clone(),
-            #[cfg(feature = "tool-board")]
-            board_guard: board_guard.clone(),
-        },
+        #[cfg(feature = "tool-lsp")]
+        lsp_writethrough.as_ref(),
         &mut assembled.skipped_notices,
     )?;
     #[cfg(feature = "middleware-core")]
     let builder = connected_mw.builder;
     #[cfg(not(feature = "middleware-core"))]
-    if matches!(
-        mode,
-        ExecutionModeChoice::Goal | ExecutionModeChoice::Prewalk
-    ) {
+    if mode != ExecutionModeChoice::Normal {
         assembled.skipped_notices.push(format!(
-            "Mode `{}` requires `middleware-core` for full controller orchestration (read-only authority fallback applied).\n{}",
+            "Mode `{}` enforced via read-only authority layers (enable `middleware-core` for full ModeGateMiddleware).\n{}",
             mode.as_str(),
             crate::modules::format_enable_hint("middleware-core", None)
         ));
@@ -797,11 +752,8 @@ async fn try_build_runtime_stack(
             #[cfg(feature = "middleware-core")]
             middleware_blobs: MiddlewareBlobResolvers {
                 ttsr_blobs: connected_mw.ttsr_blobs,
-                prewalk: connected_mw.prewalk,
                 #[cfg(feature = "tool-lsp")]
                 lsp_writethrough,
-                #[cfg(feature = "tool-board")]
-                board_guard,
             },
             session_store,
             session_id,
@@ -893,8 +845,6 @@ async fn try_build_runtime_stack(
         ttsr_engine: connected_mw.ttsr_engine,
         #[cfg(feature = "middleware-core")]
         workspace_ttsr_engine: connected_mw.workspace_ttsr_engine,
-        #[cfg(feature = "middleware-core")]
-        goal_controller,
         #[cfg(feature = "mesh")]
         swarm,
     })

@@ -64,7 +64,7 @@ pub struct ModuleCatalogEntry {
     pub compiled: bool,
 }
 
-/// Complete catalog of all 44 optional `Oh-My-Soup/oms-*` modules with compile-time status.
+/// Complete catalog of all optional `Oh-My-Soup/oms-*` modules with compile-time status.
 pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
     vec![
         // --- Slot 1: Providers (10 independent repos) ---
@@ -158,7 +158,7 @@ pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
             description: "GitHub Copilot provider (Device-Code OAuth & brokered session exchange)",
             compiled: cfg!(feature = "provider-copilot"),
         },
-        // --- Slot 3: Tools (21 independent repos; all but `mcp`, `a2a`, and `mesh` also dynamically loadable from stores) ---
+        // --- Slot 3: Tools (19 independent repos; all but `mcp`, `a2a`, and `mesh` also dynamically loadable from stores) ---
         ModuleCatalogEntry {
             feature: "tool-files",
             short_name: "files",
@@ -250,15 +250,6 @@ pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
             compiled: cfg!(feature = "tool-browser"),
         },
         ModuleCatalogEntry {
-            feature: "tool-desktop",
-            short_name: "desktop",
-            repo: "oms-tool-desktop",
-            slot: ModuleSlot::Tool,
-            store_module_id: Some("oms/tool-desktop"),
-            description: "Coordinate-safe desktop observation & gated computer use",
-            compiled: cfg!(feature = "tool-desktop"),
-        },
-        ModuleCatalogEntry {
             feature: "tool-web",
             short_name: "web",
             repo: "oms-tool-web",
@@ -300,7 +291,7 @@ pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
             repo: "oms-tool-docs",
             slot: ModuleSlot::Tool,
             store_module_id: Some("oms/tool-docs"),
-            description: "Bounded PDF/Office, archive, SQLite, JSON/YAML/TOML & media metadata readers",
+            description: "Bounded Office, archive, SQLite, JSON/YAML/TOML & media metadata readers",
             compiled: cfg!(feature = "tool-docs"),
         },
         ModuleCatalogEntry {
@@ -318,17 +309,8 @@ pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
             repo: "oms-tool-interact",
             slot: ModuleSlot::Tool,
             store_module_id: Some("oms/tool-interact"),
-            description: "R16-isolated `ask` forms, session `todo` checklists & `notes`",
+            description: "Session `todo` checklists",
             compiled: cfg!(feature = "tool-interact"),
-        },
-        ModuleCatalogEntry {
-            feature: "async-jobs",
-            short_name: "async-jobs",
-            repo: "oms-async-jobs",
-            slot: ModuleSlot::Tool,
-            store_module_id: Some("oms/async-jobs"),
-            description: "Cross-turn async job manager, unified `wait` tool, widgets & scheduler",
-            compiled: cfg!(feature = "async-jobs"),
         },
         ModuleCatalogEntry {
             feature: "a2a",
@@ -336,7 +318,7 @@ pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
             repo: "oms-a2a",
             slot: ModuleSlot::Tool,
             store_module_id: None,
-            description: "Agent2Agent (A2A) v1.0.1 + v0.3.0 multi-binding client, server, tool & mesh bridge",
+            description: "Agent2Agent (A2A) v1.0.1 + v0.3.0 client: `a2a` tool & commands",
             compiled: cfg!(feature = "a2a"),
         },
         ModuleCatalogEntry {
@@ -364,7 +346,7 @@ pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
             repo: "oms-secrets",
             slot: ModuleSlot::Auth,
             store_module_id: None,
-            description: "Reversible HMAC secret obfuscator, scanners & OS-keychain `@s:<name>` vault",
+            description: "Encrypted local secret vault & secret scanner",
             compiled: cfg!(feature = "secrets"),
         },
         ModuleCatalogEntry {
@@ -401,7 +383,7 @@ pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
             repo: "oms-stats",
             slot: ModuleSlot::Observer,
             store_module_id: None,
-            description: "Cross-session SQLite usage rollups, USD/AIU tracking, `toks` & `/trace`",
+            description: "Token counter for files and text (`toks`)",
             compiled: cfg!(feature = "stats"),
         },
         // --- Slot 4: Middleware ---
@@ -411,17 +393,8 @@ pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
             repo: "oms-middleware-core",
             slot: ModuleSlot::Middleware,
             store_module_id: None,
-            description: "Mode gates, Shake compaction, TTSR rules, Goal/Prewalk/Loop, LSP & Board guards",
+            description: "Plan & explore mode gates, Shake compaction, TTSR rules & LSP diagnostics after edits",
             compiled: cfg!(feature = "middleware-core"),
-        },
-        ModuleCatalogEntry {
-            feature: "middleware-advanced",
-            short_name: "middleware-advanced",
-            repo: "oms-middleware-advanced",
-            slot: ModuleSlot::Middleware,
-            store_module_id: None,
-            description: "Auto-thinking classifier, advisor reviewer, autolearn skills & vibe director",
-            compiled: cfg!(feature = "middleware-advanced"),
         },
         // --- Workspace Isolation & Session Operations ---
         ModuleCatalogEntry {
@@ -439,7 +412,7 @@ pub fn all_module_entries() -> Vec<ModuleCatalogEntry> {
             repo: "oms-session-ops",
             slot: ModuleSlot::Operations,
             store_module_id: None,
-            description: "Session importers, HTML export, anonymizer, FTS5 archive, service, updater & skills",
+            description: "Transcript converter, HTML export, anonymizer, FTS5 archive, service files & update check",
             compiled: cfg!(feature = "session-ops"),
         },
         // --- Slot 6: Frontends ---
@@ -515,20 +488,15 @@ pub fn resolve_module_features(input: &str) -> OmsResult<Vec<&'static str>> {
         "commit" => Ok(vec!["tool-git"]),
         "github" | "gitlab" => Ok(vec!["tool-forge"]),
         "ast-grep" | "ast_grep" | "ast-edit" | "ast_edit" => Ok(vec!["tool-ast"]),
-        "markit" | "read-pdf" | "read-archive" | "read-sqlite" | "read-json" => {
-            Ok(vec!["tool-docs"])
-        }
-        "ask" | "todo" | "notes" => Ok(vec!["tool-interact"]),
-        "jobs" | "wait" | "scheduler" | "schedule" | "heartbeat" => Ok(vec!["async-jobs"]),
+        "markit" | "read-archive" | "read-sqlite" | "read-json" => Ok(vec!["tool-docs"]),
+        "todo" => Ok(vec!["tool-interact"]),
         "wt" => Ok(vec!["worktree"]),
         "credentials" => Ok(vec!["auth"]),
         "prompts" => Ok(vec!["context-discovery"]),
-        "toks" | "trace" => Ok(vec!["stats"]),
-        "advisor" | "autolearn" | "auto-thinking" | "auto_thinking" | "vibe" => {
-            Ok(vec!["middleware-advanced"])
+        "toks" => Ok(vec!["stats"]),
+        "importers" | "export-html" | "anonymize" | "archive" | "service-host" | "updater" => {
+            Ok(vec!["session-ops"])
         }
-        "importers" | "export-html" | "anonymize" | "archive" | "service-host" | "updater"
-        | "skills" => Ok(vec!["session-ops"]),
         _ => {
             for entry in all_module_entries() {
                 if norm == entry.feature

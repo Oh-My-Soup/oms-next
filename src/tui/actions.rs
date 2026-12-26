@@ -9,7 +9,8 @@
 
 use oms_contracts::{ContentBlock, MessageRole, SessionId};
 use oms_frontend_tui::{
-    InteractiveRuntimeUpdate, ModelPickerEntry, RewindEntry, TreeNodeEntry, TreeNodeRole, TuiAction,
+    InteractiveRuntimeUpdate, ModelPickerEntry, QueuedMessageOutcome, RewindEntry, TreeNodeEntry,
+    TreeNodeRole, TuiAction,
 };
 use tokio::sync::watch;
 
@@ -26,6 +27,7 @@ use super::{
     stack_switch::SessionTarget,
     startup::{Opening, open_session},
     ui::excerpt,
+    worker::tell_that_it_left,
 };
 use crate::{config::ExecutionModeChoice, providers::discover_provider_statuses_in};
 
@@ -35,6 +37,8 @@ pub(super) enum ActionOutcome {
     Continue,
     /// Execute a prompt turn through the worker's turn pipeline (with side-command multiplexing).
     RunPrompt(String),
+    /// Run the last turn again in the same way.
+    RetryTurn,
     /// The TUI is shutting down.
     Ending,
 }
@@ -46,8 +50,8 @@ pub(super) fn describe_session_bound_action(action: &TuiAction) -> Option<String
         TuiAction::SubmitInlineShell { command, .. } => Some(format!("!{command}")),
         TuiAction::SubmitInlineEval { code, .. } => Some(format!("${code}")),
         TuiAction::SubmitYieldQueue { text }
-        | TuiAction::SubmitSteering { text }
-        | TuiAction::EnqueueFollowUp { text } => Some(format!("-> {text}")),
+        | TuiAction::SubmitSteering { text, .. }
+        | TuiAction::EnqueueFollowUp { text, .. } => Some(format!("-> {text}")),
         TuiAction::SubmitContinue => Some(".".to_owned()),
         TuiAction::RetryLastTurn => Some("(retry last turn)".to_owned()),
         TuiAction::TreeJump {
@@ -104,23 +108,18 @@ pub(super) async fn handle_tui_action(
             code,
             exclude_from_context,
         } => handle_inline_eval(state, &code, exclude_from_context).await,
-        TuiAction::SubmitYieldQueue { text }
-        | TuiAction::SubmitSteering { text }
-        | TuiAction::EnqueueFollowUp { text }
-        | TuiAction::BtwInject { text } => {
+        TuiAction::SubmitSteering { id, text } | TuiAction::EnqueueFollowUp { id, text } => {
+            let outcome = QueuedMessageOutcome::Started { text: text.clone() };
+            tell_that_it_left(&state.ui, id, outcome).await;
+            ActionOutcome::RunPrompt(text)
+        }
+        TuiAction::SubmitYieldQueue { text } | TuiAction::BtwInject { text } => {
             let trimmed = text.trim();
             if trimmed.is_empty() {
                 ActionOutcome::Continue
             } else {
                 ActionOutcome::RunPrompt(trimmed.to_owned())
             }
-        }
-        TuiAction::DequeueToComposer { text, .. } => {
-            state
-                .ui
-                .send(InteractiveRuntimeUpdate::ExternalEditApplied(text))
-                .await;
-            ActionOutcome::Continue
         }
         TuiAction::SubmitContinue => {
             if state.active.is_none() {
@@ -322,10 +321,15 @@ pub(super) async fn handle_tui_action(
             ActionOutcome::RunPrompt(combined)
         }
         TuiAction::ToggleVimMode { enabled } => handle_toggle_vim_mode(state, enabled).await,
-        TuiAction::CompleteSetup(result) => handle_complete_setup(state, result).await,
-        TuiAction::Suspend | TuiAction::OpenLinkBrowser | TuiAction::RedrawScreen => {
-            ActionOutcome::Continue
+        TuiAction::CompleteSetup(result) => {
+            Box::pin(handle_complete_setup(state, result, shutdown_rx)).await
         }
+        // A message can only be given back while a turn runs. Requests keep their order, so before
+        // this one it has already started or was dropped.
+        TuiAction::DequeueToComposer { .. }
+        | TuiAction::Suspend
+        | TuiAction::OpenLinkBrowser
+        | TuiAction::RedrawScreen => ActionOutcome::Continue,
     }
 }
 

@@ -3,7 +3,7 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{PoisonError, atomic::Ordering},
+    sync::PoisonError,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -23,12 +23,12 @@ use oms_frontend_rpc::{
 };
 use serde_json::{Value, json};
 
-use super::{
-    LiveRpcHost, choice_from_rpc_mode,
-    handlers::{DEFAULT_CONTEXT_WINDOW_TOKENS, count_session_messages},
-};
+use super::{LiveRpcHost, choice_from_rpc_mode, handlers::count_session_messages};
 use crate::{
-    providers::{ProviderKind, Routing},
+    providers::{
+        ProviderKind, choose_model_of, context_window, discover_provider_statuses_in,
+        parse_model_target_for_provider,
+    },
     runtime_stack::scrub_with_redactor,
 };
 
@@ -42,6 +42,16 @@ fn now_unix_ms() -> u64 {
 
 impl LiveRpcHost {
     pub(super) fn handle_model_list(&self, params: &ModelListParams) -> ModelListResult {
+        // The model of the config is one of its provider only.
+        let named = self
+            .cfg
+            .default_provider
+            .as_deref()
+            .and_then(ProviderKind::parse);
+        let configured = self.cfg.default_model.as_deref().and_then(|model| {
+            let (kind, model, _) = parse_model_target_for_provider(model, named);
+            Some((kind?, model))
+        });
         let mut models = Vec::new();
         for kind in ProviderKind::ALL {
             if !kind.is_compiled() {
@@ -55,11 +65,10 @@ impl LiveRpcHost {
             let Ok(provider_id) = ProviderId::new(kind.as_str()) else {
                 continue;
             };
-            let model_id = self
-                .cfg
-                .default_model
-                .clone()
-                .unwrap_or_else(|| kind.default_model().to_owned());
+            let model_id = match &configured {
+                Some((provider, model)) if *provider == kind => model.clone(),
+                _ => kind.default_model().to_owned(),
+            };
             if let Some(query) = params.query.as_deref() {
                 let needle = query.to_ascii_lowercase();
                 if !model_id.to_ascii_lowercase().contains(&needle)
@@ -71,8 +80,8 @@ impl LiveRpcHost {
             models.push(RpcModelInfo {
                 provider: provider_id,
                 display_name: format!("{}/{}", kind.as_str(), model_id),
+                context_window: context_window(kind, &model_id),
                 model_id,
-                context_window: DEFAULT_CONTEXT_WINDOW_TOKENS,
                 supported_efforts: ThinkingEffort::ALL.to_vec(),
                 default_service_tier: oms_contracts::ServiceTier::Default,
             });
@@ -88,32 +97,32 @@ impl LiveRpcHost {
         params: ModelSetParams,
         ctx: RpcContext,
     ) -> Result<ModelSetResult, RpcError> {
-        let existing = self.resolve_session(params.session_id, &ctx, false).await?;
-        let mut next_opts = existing.launch_opts.clone();
-        next_opts.session_id = Some(existing.meta.session_id.as_u64());
-        next_opts.branch_id = Some(existing.meta.branch_id.load(Ordering::Acquire));
-        next_opts.require_existing_session = true;
-        if let Some(provider) = &params.provider {
-            next_opts.provider_override = Some(provider.as_str().to_owned());
+        let role = params.role.unwrap_or(ModelRole::Default);
+        if role != ModelRole::Default {
+            return Err(RpcError::invalid_params(
+                "only the model with the role `default` can be set",
+            ));
         }
-        next_opts.model_override = Some(params.model_id.clone());
-        next_opts.routing = Routing::default();
-
         let rebuilt = self
-            .replace_session(
-                &existing,
-                next_opts,
-                &ctx,
-                None,
-                Some(params.model_id.clone()),
-                None,
-            )
+            .rebuild_session(params.session_id, &ctx, |cfg, opts| {
+                let provider = params.provider.as_ref().map(ProviderId::as_str);
+                choose_model_of(cfg, opts, provider, &params.model_id)
+                    .map(drop)
+                    .map_err(RpcError::invalid_params)
+            })
             .await?;
+        rebuilt.meta.set_preset(None);
+        let model_id = rebuilt
+            .meta
+            .model
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         Ok(ModelSetResult {
             session_id: rebuilt.meta.session_id,
             provider: params.provider,
-            model_id: params.model_id,
-            role: params.role.unwrap_or(ModelRole::Default),
+            model_id,
+            role,
         })
     }
 
@@ -122,28 +131,28 @@ impl LiveRpcHost {
         params: EffortSetParams,
         ctx: RpcContext,
     ) -> Result<EffortSetResult, RpcError> {
-        let existing = self.resolve_session(params.session_id, &ctx, false).await?;
-        let mut next_opts = existing.launch_opts.clone();
-        next_opts.session_id = Some(existing.meta.session_id.as_u64());
-        next_opts.branch_id = Some(existing.meta.branch_id.load(Ordering::Acquire));
-        next_opts.require_existing_session = true;
-        let effective_effort = match params.policy {
-            EffortPolicy::Persistent(effort) => {
-                next_opts.thinking_effort_override = Some(effort.as_str().to_owned());
-                Some(effort)
-            }
-            EffortPolicy::Auto | EffortPolicy::Inherit => {
-                next_opts.thinking_effort_override = None;
-                None
-            }
-        };
         let rebuilt = self
-            .replace_session(&existing, next_opts, &ctx, None, None, Some(params.policy))
+            .rebuild_session(params.session_id, &ctx, |_, opts| {
+                opts.thinking_effort_override = match params.policy {
+                    EffortPolicy::Persistent(effort) => Some(effort.as_str().to_owned()),
+                    EffortPolicy::Auto | EffortPolicy::Inherit => None,
+                };
+                Ok(())
+            })
             .await?;
+        rebuilt.meta.set_preset(None);
+        let effort = *rebuilt
+            .meta
+            .effort
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         Ok(EffortSetResult {
             session_id: rebuilt.meta.session_id,
             policy: params.policy,
-            effective_effort,
+            effective_effort: match effort {
+                EffortPolicy::Persistent(effort) => Some(effort),
+                EffortPolicy::Auto | EffortPolicy::Inherit => None,
+            },
         })
     }
 
@@ -196,35 +205,20 @@ impl LiveRpcHost {
         let stored = self.cfg.model_presets.get(&key).ok_or_else(|| {
             RpcError::not_found(format!("unknown model preset `{}`", params.preset.as_str()))
         })?;
-        let existing = self.resolve_session(params.session_id, &ctx, false).await?;
-        let mut next_opts = existing.launch_opts.clone();
-        next_opts.session_id = Some(existing.meta.session_id.as_u64());
-        next_opts.branch_id = Some(existing.meta.branch_id.load(Ordering::Acquire));
-        next_opts.require_existing_session = true;
-        next_opts.provider_override = stored.provider.clone();
-        next_opts.model_override = Some(stored.model.clone());
-        next_opts.thinking_effort_override = stored.effort.clone();
-        next_opts.routing = Routing::default();
         let effort = stored
             .effort
             .as_deref()
             .and_then(|raw| raw.parse::<ThinkingEffort>().ok())
             .map_or(EffortPolicy::Auto, EffortPolicy::Persistent);
         let rebuilt = self
-            .replace_session(
-                &existing,
-                next_opts,
-                &ctx,
-                None,
-                Some(stored.selector_display()),
-                Some(effort),
-            )
+            .rebuild_session(params.session_id, &ctx, |cfg, opts| {
+                choose_model_of(cfg, opts, stored.provider.as_deref(), &stored.model)
+                    .map_err(RpcError::invalid_params)?;
+                opts.thinking_effort_override.clone_from(&stored.effort);
+                Ok(())
+            })
             .await?;
-        *rebuilt
-            .meta
-            .active_preset
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(params.preset.clone());
+        rebuilt.meta.set_preset(Some(params.preset.clone()));
         Ok(PresetSetResult {
             session_id: rebuilt.meta.session_id,
             preset: ModelPreset {
@@ -242,14 +236,12 @@ impl LiveRpcHost {
         params: ModeSetParams,
         ctx: RpcContext,
     ) -> Result<ModeSetResult, RpcError> {
-        let existing = self.resolve_session(params.session_id, &ctx, false).await?;
-        let mut next_opts = existing.launch_opts.clone();
-        next_opts.session_id = Some(existing.meta.session_id.as_u64());
-        next_opts.branch_id = Some(existing.meta.branch_id.load(Ordering::Acquire));
-        next_opts.require_existing_session = true;
-        next_opts.mode_override = Some(choice_from_rpc_mode(params.mode));
+        let choice = choice_from_rpc_mode(params.mode)?;
         let rebuilt = self
-            .replace_session(&existing, next_opts, &ctx, Some(params.mode), None, None)
+            .rebuild_session(params.session_id, &ctx, |_, opts| {
+                opts.mode_override = Some(choice);
+                Ok(())
+            })
             .await?;
         Ok(ModeSetResult {
             session_id: rebuilt.meta.session_id,
@@ -293,38 +285,30 @@ impl LiveRpcHost {
         let session = self.resolve_session(params.session_id, &ctx, false).await?;
         let message_count =
             count_session_messages(&self.base_opts.data_dir, session.meta.session_id);
-        let note_count = {
-            let guard = session.stack.lock().await;
-            guard
-                .as_ref()
-                .and_then(|stack| stack.coordinator.list_session_notes().ok())
-                .map_or(0, |notes| notes.len())
+        let guard = session.stack.lock().await;
+        let Some(stack) = guard.as_ref() else {
+            return Err(RpcError::session_not_found("session is closed"));
         };
+        let note_count = stack
+            .coordinator
+            .list_session_notes()
+            .map_or(0, |notes| notes.len());
         let active_host_tools = ctx.registered_host_tools().len();
         let active_uri_schemes = ctx.registered_uri_schemes().len();
-        let estimated_tokens = u64::try_from(message_count)
-            .unwrap_or(0)
-            .saturating_mul(256);
+        let estimated_tokens = stack.coordinator.estimated_history_tokens();
         Ok(ContextInspectResult {
             session_id: session.meta.session_id,
             estimated_tokens,
-            context_window: DEFAULT_CONTEXT_WINDOW_TOKENS,
+            context_window: stack.provider_spec.context_window_tokens,
             message_count,
             note_count,
             active_host_tools,
             active_uri_schemes,
-            sections: vec![
-                ContextSectionUsage {
-                    section: "messages".to_owned(),
-                    estimated_tokens,
-                    item_count: message_count,
-                },
-                ContextSectionUsage {
-                    section: "notes".to_owned(),
-                    estimated_tokens: u64::try_from(note_count).unwrap_or(0).saturating_mul(64),
-                    item_count: note_count,
-                },
-            ],
+            sections: vec![ContextSectionUsage {
+                section: "messages".to_owned(),
+                estimated_tokens,
+                item_count: message_count,
+            }],
         })
     }
 
@@ -565,7 +549,12 @@ impl LiveRpcHost {
 
     pub(super) fn handle_auth_status(&self, params: &AuthStatusParams) -> AuthStatusResult {
         let mut providers = Vec::new();
-        for kind in ProviderKind::ALL {
+        let statuses = discover_provider_statuses_in(
+            self.base_opts.oms_agent_dir.as_deref(),
+            Some(&self.base_opts.data_dir),
+        );
+        for status in statuses {
+            let kind = status.kind;
             if let Some(filter) = &params.provider {
                 if filter.as_str() != kind.as_str() {
                     continue;
@@ -574,8 +563,7 @@ impl LiveRpcHost {
             let Ok(provider_id) = ProviderId::new(kind.as_str()) else {
                 continue;
             };
-            let authenticated =
-                self.cfg.default_provider.as_deref() == Some(kind.as_str()) && kind.is_compiled();
+            let authenticated = status.configured && status.compiled;
             providers.push(RpcAuthProviderStatus {
                 provider: provider_id,
                 authenticated,

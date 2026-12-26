@@ -119,8 +119,6 @@ pub enum ExecutionModeChoice {
     Normal,
     Plan,
     Explore,
-    Goal,
-    Prewalk,
 }
 
 impl ExecutionModeChoice {
@@ -129,8 +127,6 @@ impl ExecutionModeChoice {
             "normal" | "default" | "code" => Some(Self::Normal),
             "plan" => Some(Self::Plan),
             "explore" | "readonly" | "read-only" => Some(Self::Explore),
-            "goal" | "guided-goal" => Some(Self::Goal),
-            "prewalk" => Some(Self::Prewalk),
             _ => None,
         }
     }
@@ -140,14 +136,12 @@ impl ExecutionModeChoice {
             Self::Normal => "normal",
             Self::Plan => "plan",
             Self::Explore => "explore",
-            Self::Goal => "goal",
-            Self::Prewalk => "prewalk",
         }
     }
 
-    /// Whether this execution mode enforces read-only workspace authority before handoff.
+    /// Whether this mode lets tools only read.
     pub const fn is_read_only(self) -> bool {
-        matches!(self, Self::Plan | Self::Explore | Self::Prewalk)
+        matches!(self, Self::Plan | Self::Explore)
     }
 }
 
@@ -233,7 +227,7 @@ pub enum ToolPackPreset {
     Standard,
     /// Read-only files + Beads/Board (zero shell execution).
     Safe,
-    /// All compiled tool modules enabled (`files`, `shell`, `board`, `lsp`, `dap`, `re-disasm`, `ssh`, `browser`, `desktop`, `mesh`).
+    /// All compiled tool modules enabled (`files`, `shell`, `board`, `lsp`, `dap`, `re-disasm`, `ssh`, `browser`, `mesh`).
     Full,
     /// Zero built-in tools (chat-only or store-loaded `--module` tools only).
     None,

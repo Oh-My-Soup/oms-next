@@ -12,9 +12,8 @@ use self::{
         BuildArgs, DaemonCommands, GcArgs, MvArgs, PsArgs, SessionCommands, StoreCommands,
     },
     ext_args::{
-        A2aArgs, AnonymizeArgs, ArchiveArgs, CommitArgs, ExportHtmlArgs, ImportArgs, JobsArgs,
-        ScheduleArgs, SecretsArgs, ServiceArgs, SkillsArgs, StatsArgs, ToksArgs, TtsrArgs,
-        UpdateArgs, WorktreeArgs,
+        A2aArgs, AnonymizeArgs, ArchiveArgs, CommitArgs, ExportHtmlArgs, ImportArgs, SecretsArgs,
+        ServiceArgs, ToksArgs, TtsrArgs, UpdateArgs, WorktreeArgs,
     },
 };
 
@@ -102,7 +101,7 @@ pub(crate) enum Commands {
         #[command(subcommand)]
         command: BedrockCommands,
     },
-    /// List all 20 opt-in tool packs (compiled vs dynamically store-installable).
+    /// List all opt-in tool packs (compiled vs dynamically store-installable).
     Tools,
     /// Inspect active memory backend status or run a recall query.
     Memory {
@@ -155,33 +154,18 @@ pub(crate) enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         words: Vec<String>,
     },
-    /// Show durable session usage rollups and non-secret provider account quota status.
-    Usage {
-        /// Local OMS host data directory.
-        #[arg(long)]
-        data_dir: Option<PathBuf>,
-        /// Optional provider filter (e.g. `anthropic`, `openai`).
-        #[arg(long)]
-        provider: Option<String>,
-    },
     /// Manage isolated Git worktrees and `CoW` snapshot sandboxes (requires `worktree`).
     #[command(visible_alias = "wt")]
     Worktree(WorktreeArgs),
     /// Inspect Git/Jujutsu status and lint or apply Conventional Commits (requires `tool-git`).
     Commit(CommitArgs),
-    /// Inspect background async-job subsystem status (requires `async-jobs`).
-    Jobs(JobsArgs),
-    /// List or cancel crash-safe scheduled prompts (requires `async-jobs`).
-    Schedule(ScheduleArgs),
-    /// Manage encrypted `@s:<name>` user secrets and scan workspaces (requires `secrets`).
+    /// Keep named secrets encrypted, and scan a workspace for leaked credentials (requires `secrets`).
     Secrets(SecretsArgs),
-    /// Query durable usage rollups and render self-contained HTML/SVG dashboards (requires `stats`).
-    Stats(StatsArgs),
     /// Count BPE tokens and estimate costs offline for a file or stdin (requires `stats`).
     Toks(ToksArgs),
     /// List and test TTSR (Time-Traveling Stream Rules) rules (requires `middleware-core`).
     Ttsr(TtsrArgs),
-    /// Import external Claude Code, Codex, or Antigravity transcripts (requires `session-ops`).
+    /// Convert a Claude Code, Codex or Antigravity transcript to JSON. Adds no session (requires `session-ops`).
     Import(ImportArgs),
     /// Export a durable session to a self-contained offline HTML viewer (requires `session-ops`).
     ExportHtml(ExportHtmlArgs),
@@ -193,9 +177,7 @@ pub(crate) enum Commands {
     Service(ServiceArgs),
     /// Inspect installation ownership and check GitHub Releases for updates (requires `session-ops`).
     Update(UpdateArgs),
-    /// Manage local and verified skill bundles under the confined skills registry (requires `session-ops`).
-    Skills(SkillsArgs),
-    /// Run `Agent2Agent` (A2A) v1.0.1 + v0.3.0 client, server, or OMS mesh bridge commands (requires `a2a`).
+    /// Talk to other agents with the `Agent2Agent` protocol (A2A v1.0.1 and v0.3.0; requires `a2a`).
     #[command(disable_help_flag = true)]
     A2a(A2aArgs),
 }
@@ -278,24 +260,9 @@ pub(crate) struct TuiArgs {
     /// Trajectory observer override (`observational`, `off`).
     #[arg(long)]
     pub(crate) observer: Option<String>,
-    /// Execution mode override (`normal`, `plan`, `explore`, `goal`, `prewalk`, or `rpc`).
+    /// Execution mode override (`normal`, `plan` or `explore`). `rpc` starts the RPC server.
     #[arg(long)]
     pub(crate) mode: Option<String>,
-    /// Start in autonomous Goal Mode with this objective.
-    #[arg(long)]
-    pub(crate) goal: Option<String>,
-    /// Start in one-shot Prewalk mode (read-only planning pass before approved execution).
-    #[arg(long)]
-    pub(crate) prewalk: bool,
-    /// Optional Goal Mode wall-clock budget (e.g. `15m`, `1h`).
-    #[arg(long)]
-    pub(crate) max_time: Option<String>,
-    /// Optional Goal Mode USD cost warning threshold (e.g. `1.50`).
-    #[arg(long)]
-    pub(crate) warn_cost: Option<String>,
-    /// Optional Goal Mode hard USD cost limit (e.g. `5.00`).
-    #[arg(long)]
-    pub(crate) max_cost: Option<String>,
     /// Installed verified confined store module ID(s) to load (repeatable).
     #[arg(long = "module")]
     pub(crate) modules: Vec<String>,
@@ -358,7 +325,7 @@ pub(crate) struct InitArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ModuleCommands {
-    /// List all 44 opt-in modules with compile-time and profile status.
+    /// List all opt-in modules with compile-time and profile status.
     List,
     /// Enable one or more opt-in modules in your profile.
     Enable {
@@ -403,10 +370,6 @@ pub(crate) struct DoctorArgs {
 }
 
 #[derive(Debug, Args)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each boolean flag is an independent CLI option"
-)]
 pub(crate) struct RunArgs {
     /// User prompt text to execute.
     pub(crate) prompt: String,
@@ -449,24 +412,9 @@ pub(crate) struct RunArgs {
     /// Trajectory observer override (`observational`, `off`).
     #[arg(long)]
     pub(crate) observer: Option<String>,
-    /// Execution mode override (`normal`, `plan`, `explore`, `goal`, `prewalk`, or `rpc`).
+    /// Execution mode override (`normal`, `plan` or `explore`).
     #[arg(long)]
     pub(crate) mode: Option<String>,
-    /// Start in autonomous Goal Mode with this objective.
-    #[arg(long)]
-    pub(crate) goal: Option<String>,
-    /// Start in one-shot Prewalk mode (read-only planning pass before approved execution).
-    #[arg(long)]
-    pub(crate) prewalk: bool,
-    /// Optional Goal Mode wall-clock budget (e.g. `15m`, `1h`).
-    #[arg(long)]
-    pub(crate) max_time: Option<String>,
-    /// Optional Goal Mode USD cost warning threshold (e.g. `1.50`).
-    #[arg(long)]
-    pub(crate) warn_cost: Option<String>,
-    /// Optional Goal Mode hard USD cost limit (e.g. `5.00`).
-    #[arg(long)]
-    pub(crate) max_cost: Option<String>,
     /// Installed verified confined store module ID(s) to load (repeatable).
     #[arg(long = "module")]
     pub(crate) modules: Vec<String>,
@@ -820,26 +768,21 @@ mod tests {
             "build compute-tcb-digest --crate-dir .",
             "completions bash",
             "__complete -- run --mo",
-            "usage --provider anthropic",
             "worktree list",
             "wt add feat/demo",
             "commit -m feat(cli):demo --dry-run",
-            "jobs",
-            "schedule list",
             "secrets list",
             "secrets scan --env",
-            "stats --html out.html",
             "toks README.md",
             "ttsr list",
             "import --from claude sess.jsonl",
             "export-html --session-id 1 --out out.html",
             "anonymize in.jsonl --out out.jsonl",
+            "archive index --from codex rollout.jsonl",
             "archive stats",
             "service generate --platform linux",
             "update --check",
-            "skills list",
             "a2a discover --url https://example.com",
-            "a2a bridge --bind 127.0.0.1:8090",
             "profile list",
             "profile alias oms-work --profile work --shell zsh",
             "--config used.toml --json run hello",
@@ -881,6 +824,16 @@ mod tests {
             ("run --session-id 0 hello", ErrorKind::ValueValidation),
             ("frobnicate", ErrorKind::InvalidSubcommand),
             ("run --theme dark hello", ErrorKind::UnknownArgument),
+            // These did nothing.
+            ("jobs", ErrorKind::InvalidSubcommand),
+            ("schedule list", ErrorKind::InvalidSubcommand),
+            ("stats", ErrorKind::InvalidSubcommand),
+            ("usage", ErrorKind::InvalidSubcommand),
+            ("skills list", ErrorKind::InvalidSubcommand),
+            ("run --max-cost 2 hello", ErrorKind::UnknownArgument),
+            ("--goal win", ErrorKind::UnknownArgument),
+            // The option deletes sessions, and archives none.
+            ("gc --archive-older-than-days 3", ErrorKind::UnknownArgument),
         ] {
             let error = parse(line).expect_err(line);
             assert_eq!(error.kind(), kind, "{line}: {error}");

@@ -1,6 +1,5 @@
-//! Opt-in extension subcommand dispatchers (`worktree`/`wt`, `commit`, `jobs`, `schedule`,
-//! `secrets`, `stats`, `toks`, `ttsr`, `import`, `export-html`, `anonymize`, `archive`,
-//! `service`, `update`, and `skills`).
+//! Opt-in extension subcommand dispatchers (`worktree`/`wt`, `commit`, `secrets`, `toks`, `ttsr`,
+//! `import`, `export-html`, `anonymize`, `archive`, `service`, `update`, and `a2a`).
 
 #![forbid(unsafe_code)]
 
@@ -9,19 +8,16 @@ use std::path::{Path, PathBuf};
 use oms_next::{
     config::{OmsNextConfig, OmsResult},
     ext_commands::{
-        ArchiveAction, ScheduleAction, SecretsAction, SkillsAction, TtsrAction, WorktreeAction,
-        run_a2a_cmd, run_anonymize_cmd, run_archive_cmd, run_commit_cmd, run_export_html_cmd,
-        run_import_cmd, run_jobs_cmd, run_schedule_cmd, run_secrets_cmd, run_service_generate_cmd,
-        run_skills_cmd, run_stats_cmd, run_toks_cmd, run_ttsr_cmd, run_update_cmd,
-        run_worktree_cmd,
+        ArchiveAction, SecretsAction, TtsrAction, WorktreeAction, run_a2a_cmd, run_anonymize_cmd,
+        run_archive_cmd, run_commit_cmd, run_export_html_cmd, run_import_cmd, run_secrets_cmd,
+        run_service_generate_cmd, run_toks_cmd, run_ttsr_cmd, run_update_cmd, run_worktree_cmd,
     },
 };
 
 use crate::{
     cli::ext_args::{
         A2aArgs, AnonymizeArgs, ArchiveArgs, ArchiveSubcommands, CommitArgs, ExportHtmlArgs,
-        ImportArgs, JobsArgs, ScheduleArgs, ScheduleSubcommands, SecretsArgs, SecretsSubcommands,
-        ServiceArgs, ServiceSubcommands, SkillsArgs, SkillsSubcommands, StatsArgs, ToksArgs,
+        ImportArgs, SecretsArgs, SecretsSubcommands, ServiceArgs, ServiceSubcommands, ToksArgs,
         TtsrArgs, TtsrSubcommands, UpdateArgs, WorktreeArgs, WorktreeSubcommands,
     },
     default_workspace,
@@ -59,7 +55,15 @@ pub(crate) async fn dispatch_worktree(
             delete_branch,
             force,
         },
-        WorktreeSubcommands::Clear { all, dry_run } => WorktreeAction::Clear { all, dry_run },
+        WorktreeSubcommands::Clear {
+            all,
+            dry_run,
+            force,
+        } => WorktreeAction::Clear {
+            all,
+            dry_run,
+            force,
+        },
     };
     run_worktree_cmd(&workspace, &data_dir, action, json_out).await
 }
@@ -74,34 +78,6 @@ pub(crate) async fn dispatch_commit(args: CommitArgs, json_out: bool) -> OmsResu
         json_out,
     )
     .await
-}
-
-pub(crate) fn dispatch_jobs(
-    args: JobsArgs,
-    cfg: &OmsNextConfig,
-    config_path: Option<&Path>,
-    profile: Option<&str>,
-    json_out: bool,
-) -> OmsResult<()> {
-    let workspace = default_workspace();
-    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, config_path, &workspace, profile)?;
-    run_jobs_cmd(&data_dir, &args.action, json_out)
-}
-
-pub(crate) fn dispatch_schedule(
-    args: ScheduleArgs,
-    cfg: &OmsNextConfig,
-    config_path: Option<&Path>,
-    profile: Option<&str>,
-    json_out: bool,
-) -> OmsResult<()> {
-    let workspace = default_workspace();
-    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, config_path, &workspace, profile)?;
-    let action = match args.command {
-        ScheduleSubcommands::List { session_id } => ScheduleAction::List { session_id },
-        ScheduleSubcommands::Cancel { id } => ScheduleAction::Cancel { id },
-    };
-    run_schedule_cmd(&data_dir, action, json_out)
 }
 
 pub(crate) fn dispatch_secrets(
@@ -140,23 +116,6 @@ pub(crate) fn dispatch_secrets(
         SecretsSubcommands::Status => SecretsAction::Status,
     };
     run_secrets_cmd(&workspace, &data_dir, action, json_out)
-}
-
-pub(crate) fn dispatch_stats(
-    args: StatsArgs,
-    cfg: &OmsNextConfig,
-    config_path: Option<&Path>,
-    profile: Option<&str>,
-    json_out: bool,
-) -> OmsResult<()> {
-    let workspace = default_workspace();
-    let data_dir = resolve_ext_data_dir(args.data_dir, cfg, config_path, &workspace, profile)?;
-    run_stats_cmd(
-        &data_dir,
-        args.provider.as_deref(),
-        args.html.as_deref(),
-        json_out,
-    )
 }
 
 pub(crate) fn dispatch_toks(args: &ToksArgs, json_out: bool) -> OmsResult<()> {
@@ -209,7 +168,7 @@ pub(crate) fn dispatch_archive(
     let workspace = default_workspace();
     let data_dir = resolve_ext_data_dir(args.data_dir, cfg, config_path, &workspace, profile)?;
     let action = match args.command {
-        ArchiveSubcommands::Index { path, project } => ArchiveAction::Index { path, project },
+        ArchiveSubcommands::Index { path, from } => ArchiveAction::Index { path, from },
         ArchiveSubcommands::Search { query, limit } => ArchiveAction::Search { query, limit },
         ArchiveSubcommands::Stats => ArchiveAction::Stats,
     };
@@ -226,30 +185,6 @@ pub(crate) fn dispatch_service(args: ServiceArgs, json_out: bool) -> OmsResult<(
 
 pub(crate) async fn dispatch_update(args: UpdateArgs, json_out: bool) -> OmsResult<()> {
     run_update_cmd(args.check, args.repo.as_deref(), json_out).await
-}
-
-pub(crate) fn dispatch_skills(
-    args: SkillsArgs,
-    cfg: &OmsNextConfig,
-    config_path: Option<&Path>,
-    profile: Option<&str>,
-    json_out: bool,
-) -> OmsResult<()> {
-    let workspace = default_workspace();
-    let skills_root = match args.skills_dir {
-        Some(dir) => dir,
-        None => resolve_ext_data_dir(args.data_dir, cfg, config_path, &workspace, profile)?
-            .join("skills"),
-    };
-    let action = match args.command {
-        SkillsSubcommands::List => SkillsAction::List,
-        SkillsSubcommands::Inspect { name } => SkillsAction::Inspect { name },
-        SkillsSubcommands::Enable { name } => SkillsAction::Enable { name },
-        SkillsSubcommands::Disable { name } => SkillsAction::Disable { name },
-        SkillsSubcommands::Remove { name } => SkillsAction::Remove { name },
-        SkillsSubcommands::Install { dir, force } => SkillsAction::Install { dir, force },
-    };
-    run_skills_cmd(&skills_root, action, json_out)
 }
 
 pub(crate) async fn dispatch_a2a(args: A2aArgs) -> OmsResult<()> {

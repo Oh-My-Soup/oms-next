@@ -1,83 +1,31 @@
-//! Extended [`TuiAction`] handlers for steering queues, branch graphs, `/reload` modes,
-//! link browsing, context inspector, `/btw` actions, Vim mode toggle, setup wizard persistence,
-//! and coordinator-backed turn retry.
+//! Extended [`TuiAction`](oms_frontend_tui::TuiAction) handlers for branches, `/reload` modes, the
+//! context inspector, the Vim mode toggle, the setup wizard and turn retry.
 
 #![forbid(unsafe_code)]
 
 use oms_contracts::BranchId;
-use oms_frontend_tui::{ComposerShapeId, InteractiveRuntimeUpdate, ReloadMode, SetupWizardResult};
-use oms_sdk::CancelSignal;
+use oms_frontend_tui::{ReloadMode, SetupWizardResult};
 use tokio::sync::watch;
 
 use super::{
     TuiWorkerState,
     actions::{ActionOutcome, send_tree_nodes},
     commands::NO_RUNTIME,
-    settings::{config_path, handle_reload_command},
-    stack_switch::SessionTarget,
+    model_commands::model_name,
+    settings::{SettingValue, add_modules, apply_values, config_path, handle_reload_command},
+    stack_switch::{SessionTarget, StackStart},
     startup::{Opening, open_session},
     usage::handle_context_command,
 };
-use crate::{config::OmsNextConfig, runtime_stack::scrub_with_redactor};
+use crate::config::{OmsNextConfig, ToolPackPreset};
 
-/// Retry the previous turn directly via `SessionCoordinator::retry_last_turn_cancellable`,
-/// falling back to running `state.last_user_prompt` when appropriate.
-pub(super) async fn handle_retry_action(state: &mut TuiWorkerState) -> ActionOutcome {
-    let Some(live) = state.active.as_mut() else {
+/// Handle `TuiAction::RetryLastTurn` and `/retry`.
+pub(super) async fn handle_retry_action(state: &TuiWorkerState) -> ActionOutcome {
+    if state.active.is_none() {
         state.ui.warning("RETRY", NO_RUNTIME).await;
         return ActionOutcome::Continue;
-    };
-    let redactor = live.stack.redactor.clone();
-    match live
-        .stack
-        .coordinator
-        .retry_last_turn_cancellable(CancelSignal::never())
-        .await
-    {
-        Ok(summary) => {
-            let final_text = scrub_with_redactor(&redactor, &summary.final_text);
-            if final_text.trim().is_empty() {
-                state
-                    .ui
-                    .info(
-                        "RETRY",
-                        format!("Retried turn #{} completed.", summary.turn_id.as_u64()),
-                    )
-                    .await;
-            } else {
-                state
-                    .ui
-                    .success(
-                        "RETRY",
-                        format!(
-                            "Retried turn #{} successfully ({} tokens).",
-                            summary.turn_id.as_u64(),
-                            summary
-                                .usage
-                                .input_tokens
-                                .saturating_add(summary.usage.output_tokens)
-                        ),
-                    )
-                    .await;
-            }
-            ActionOutcome::Continue
-        }
-        Err(error) => {
-            let message = scrub_with_redactor(&redactor, &error.to_string());
-            if message.contains("no prior user prompt") {
-                if let Some(prompt) = state.last_user_prompt.clone() {
-                    if !prompt.trim().is_empty() {
-                        return ActionOutcome::RunPrompt(prompt);
-                    }
-                }
-            }
-            state
-                .ui
-                .warning("RETRY", format!("Retry refused: {message}"))
-                .await;
-            ActionOutcome::Continue
-        }
     }
+    ActionOutcome::RetryTurn
 }
 
 /// Handle `TuiAction::ReloadConfig`.
@@ -171,51 +119,63 @@ pub(super) async fn handle_toggle_vim_mode(
     ActionOutcome::Continue
 }
 
-/// Handle `TuiAction::CompleteSetup` by persisting non-secret wizard choices to `config.toml`.
+/// Handle `TuiAction::CompleteSetup`. What the wizard has asked for is used and saved like a change
+/// in `/settings`. Only the provider and the model wait, because the conversation must not go to
+/// another server without `/provider` or `/model`.
 pub(super) async fn handle_complete_setup(
     state: &mut TuiWorkerState,
     setup: SetupWizardResult,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> ActionOutcome {
-    if !setup.provider.trim().is_empty() {
-        state.cfg.default_provider = Some(setup.provider.trim().to_owned());
+    const CODE: &str = "SETUP";
+    let values = [
+        SettingValue::DefaultProvider(setup.provider.clone()),
+        SettingValue::DefaultModel(setup.model_id.clone()),
+        SettingValue::ThinkingEffort(setup.thinking_effort),
+        SettingValue::ToolPack(ToolPackPreset::parse(&setup.tool_pack)),
+        SettingValue::Theme(setup.theme_name),
+        SettingValue::SymbolPreset(setup.symbol_preset),
+        SettingValue::VimMode(setup.keybinding_profile.vim_enabled()),
+    ];
+    match apply_values(state, &values, shutdown_rx).await {
+        StackStart::Running => {}
+        // The user has seen why, and nothing was saved.
+        StackStart::Failed(_) => return ActionOutcome::Continue,
+        StackStart::ShuttingDown => return ActionOutcome::Ending,
     }
-    if !setup.model_id.trim().is_empty() {
-        state.cfg.default_model = Some(setup.model_id.trim().to_owned());
-    }
-    setup
-        .thinking_effort
-        .as_str()
-        .clone_into(&mut state.cfg.thinking_effort);
-    if !setup.tool_pack.trim().is_empty() {
-        setup.tool_pack.trim().clone_into(&mut state.cfg.tools);
-    }
-    if !setup.enabled_modules.is_empty() {
-        state.cfg.enabled_modules = setup.enabled_modules;
-    }
-    if !setup.theme_name.trim().is_empty() {
-        setup.theme_name.trim().clone_into(&mut state.cfg.theme);
-    }
-    state.cfg.symbol_preset = Some(setup.symbol_preset.as_str().to_owned());
 
-    let saved_note = if let Some(path) = config_path(state) {
-        match state.cfg.save_to_path(&path) {
-            Ok(()) => format!("Saved configuration to `{}`.", path.display()),
-            Err(error) => format!("Applied for this run (save failed: {error})."),
-        }
-    } else {
-        "Applied for this run (config directory unavailable).".to_owned()
+    let now = match &state.active {
+        Some(live) => format!(
+            "This session stays with {}. `/provider {}` switches.",
+            model_name(&live.stack.provider_spec),
+            setup.provider
+        ),
+        None => format!("`/provider {}` starts it.", setup.provider),
     };
-
-    state
-        .ui
-        .send(InteractiveRuntimeUpdate::Appearance {
-            theme_name: Some(state.cfg.theme.clone()),
-            composer_shape: ComposerShapeId::parse(&state.cfg.composer_shape),
-        })
-        .await;
-    state
-        .ui
-        .success("SETUP", format!("Setup completed. {saved_note}"))
-        .await;
+    let text = format!(
+        "New sessions use `{}` from `{}`. {now}",
+        setup.model_id, setup.provider
+    );
+    state.ui.info(CODE, text).await;
+    add_chosen_modules(state, &setup.enabled_modules).await;
     ActionOutcome::Continue
+}
+
+/// Add the modules that the wizard has asked for to those of the user.
+async fn add_chosen_modules(state: &TuiWorkerState, names: &[String]) {
+    const CODE: &str = "SETUP";
+    match add_modules(state, names) {
+        Ok(added) if added.is_empty() => {}
+        Ok(added) => {
+            let text = format!(
+                "Added to the modules in the config: {}. `oms-next module apply` builds them in.",
+                added.join(", ")
+            );
+            state.ui.info(CODE, text).await;
+        }
+        Err(problem) => {
+            let text = format!("The modules were not added to the config: {problem}");
+            state.ui.warning(CODE, text).await;
+        }
+    }
 }

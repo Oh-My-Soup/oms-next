@@ -237,7 +237,7 @@ fn value_completions_for_flag(flag: &str, cfg: &OmsNextConfig) -> Option<Vec<Str
                 .collect(),
         ),
         "--mode" => Some(
-            ["normal", "plan", "explore", "goal", "prewalk", "rpc"]
+            ["normal", "plan", "explore", "rpc"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),

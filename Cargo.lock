@@ -2113,23 +2113,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "oms-async-jobs"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "oms-contracts",
- "oms-platform-fs-safe",
- "oms-platform-user",
- "oms-sdk",
- "oms-wire",
- "rusqlite",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "oms-auth"
 version = "0.1.0"
 dependencies = [
@@ -2420,19 +2403,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "oms-middleware-advanced"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "oms-contracts",
- "oms-platform-fs-safe",
- "oms-sdk",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
 name = "oms-middleware-core"
 version = "0.1.0"
 dependencies = [
@@ -2489,7 +2459,6 @@ dependencies = [
  "clap",
  "oms-a2a",
  "oms-admin",
- "oms-async-jobs",
  "oms-auth",
  "oms-confinement",
  "oms-context-discovery",
@@ -2502,7 +2471,6 @@ dependencies = [
  "oms-memory-local",
  "oms-memory-mnemopi",
  "oms-mesh",
- "oms-middleware-advanced",
  "oms-middleware-core",
  "oms-model-catalog",
  "oms-observer-observational",
@@ -2531,7 +2499,6 @@ dependencies = [
  "oms-tool-board",
  "oms-tool-browser",
  "oms-tool-dap",
- "oms-tool-desktop",
  "oms-tool-docs",
  "oms-tool-edit",
  "oms-tool-eval",

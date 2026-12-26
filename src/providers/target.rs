@@ -1,6 +1,11 @@
 //! What a session runs on. It is chosen once and then kept for every new runtime of the session.
 
-#[cfg(any(feature = "frontend-tui", feature = "mesh"))]
+#[cfg(any(
+    feature = "frontend-tui",
+    feature = "frontend-acp",
+    feature = "frontend-rpc",
+    feature = "mesh"
+))]
 use super::choice::Named;
 use super::{ProviderKind, ResolvedProviderSpec};
 
@@ -12,7 +17,12 @@ pub(crate) enum TargetProvider {
     Catalog(String),
 }
 
-#[cfg(any(feature = "frontend-tui", feature = "mesh"))]
+#[cfg(any(
+    feature = "frontend-tui",
+    feature = "frontend-acp",
+    feature = "frontend-rpc",
+    feature = "mesh"
+))]
 impl TargetProvider {
     pub(super) const fn named(&self) -> Named {
         match self {

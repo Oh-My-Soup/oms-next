@@ -426,11 +426,12 @@ mod run {
         .unwrap();
         drop(child.stdout.take());
         let output = child.wait_with_output().unwrap();
-        server.join().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{stderr}");
         assert!(stderr.contains("failed to write the answer"), "{stderr}");
         assert!(!stderr.contains("panicked"), "{stderr}");
+        // Only now: a program that ended early never connects, and the server would wait forever.
+        server.join().unwrap();
     }
 
     #[test]

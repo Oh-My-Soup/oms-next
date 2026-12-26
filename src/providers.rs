@@ -43,7 +43,12 @@ mod model_target;
 ))]
 mod replay;
 mod resolution;
-#[cfg(any(feature = "frontend-tui", feature = "mesh"))]
+#[cfg(any(
+    feature = "frontend-tui",
+    feature = "frontend-acp",
+    feature = "frontend-rpc",
+    feature = "mesh"
+))]
 mod switch;
 mod target;
 
@@ -79,10 +84,12 @@ use oms_storage_sqlite::SqliteSessionStore;
 pub(crate) use self::discovery::{aws_credential_process_allowed, non_empty_env};
 #[cfg(feature = "observer-observational")]
 pub(crate) use self::endpoints::hide_url_secrets;
+#[cfg(any(feature = "frontend-tui", feature = "frontend-rpc"))]
+pub(crate) use self::model_target::parse_model_target_for_provider;
 #[cfg(all(test, feature = "tool-files", feature = "provider-openai"))]
 pub(crate) use self::replay::session_image_resolver;
 pub(crate) use self::resolution::{ResolvedProviderSpec, ResolvedTarget, resolve_target};
-#[cfg(any(feature = "frontend-tui", feature = "mesh"))]
+#[cfg(any(feature = "frontend-tui", feature = "frontend-acp", feature = "mesh"))]
 pub(crate) use self::switch::choose_model;
 pub use self::{
     discovery::{ProviderStatus, discover_provider_statuses, discover_provider_statuses_in},
@@ -91,10 +98,9 @@ pub use self::{
     target::Routing,
 };
 #[cfg(feature = "frontend-tui")]
-pub(crate) use self::{
-    kind::spec_supports_thinking_effort, model_target::parse_model_target_for_provider,
-    switch::choose_provider,
-};
+pub(crate) use self::{kind::spec_supports_thinking_effort, switch::choose_provider};
+#[cfg(feature = "frontend-rpc")]
+pub(crate) use self::{resolution::context_window, switch::choose_model_of};
 use crate::config::OmsResult;
 #[cfg(not(all(
     feature = "provider-anthropic",

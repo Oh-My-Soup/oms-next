@@ -37,9 +37,9 @@ use oms_frontend_acp::{
     AcpClientProfile, AcpError, AcpLiveWiring, AcpPermissionPolicy, AcpPromptUsage, AcpServer,
     AcpSessionBackend, AcpSessionStateSnapshot, AcpSlashCommandOutcome, AuthenticateParams,
     AuthenticateResult, CancelParams, CancelResult, CloseSessionParams, CloseSessionResult,
-    ConfinedWorkspaceImageResolver, DecodedPromptImage, ForkSessionParams, ForkSessionResult,
-    ListSessionsParams, ListSessionsResult, LoadSessionParams, LoadSessionResult, NewSessionParams,
-    NewSessionResult, PromptParams, PromptResult, ResumeSessionParams, ResumeSessionResult,
+    DecodedPromptImage, ForkSessionParams, ForkSessionResult, ListSessionsParams,
+    ListSessionsResult, LoadSessionParams, LoadSessionResult, NewSessionParams, NewSessionResult,
+    PromptParams, PromptResult, ResumeSessionParams, ResumeSessionResult,
     SetSessionConfigOptionParams, SetSessionConfigOptionResult, SetSessionModeParams,
     SetSessionModeResult, SteeringParams, SteeringResult, canonical_session_key,
 };
@@ -119,6 +119,8 @@ struct LiveAcpSession {
     meta: Arc<AcpSessionMeta>,
     parent_session_id: Option<String>,
     stack: Mutex<Option<ActiveRuntimeStack>>,
+    /// What the session was built from, with the settings of its workspace.
+    cfg: OmsNextConfig,
     launch_opts: RuntimeLaunchOptions,
 }
 
@@ -133,7 +135,8 @@ pub(crate) struct LiveAcpBackend {
     client_profile: StdMutex<AcpClientProfile>,
     sessions: Mutex<BTreeMap<String, Arc<LiveAcpSession>>>,
     fork_lock: Mutex<()>,
-    /// Held while a session is opened, so that two requests do not both open it.
+    /// Held while a session is opened or changed, so that two requests do not both open it, and
+    /// none undoes the change of another.
     load_lock: Mutex<()>,
 }
 
@@ -282,12 +285,7 @@ impl LiveAcpBackend {
         let active_run_tracker = stack.coordinator.active_run_tracker();
         let initial_mode = acp_mode_id(launch_opts.mode_override.unwrap_or(cfg.mode)).to_owned();
         let initial_model = stack.provider_spec.model_id.clone();
-        let initial_effort = effort_policy_from_str(
-            launch_opts
-                .thinking_effort_override
-                .as_deref()
-                .unwrap_or(&cfg.thinking_effort),
-        );
+        let initial_effort = effort_policy_from_str(&stack.provider_spec.thinking_effort);
 
         let meta = Arc::new(AcpSessionMeta {
             session_id: canonical_id,
@@ -311,6 +309,7 @@ impl LiveAcpBackend {
             meta,
             parent_session_id,
             stack: Mutex::new(Some(stack)),
+            cfg,
             launch_opts,
         }))
     }
@@ -670,31 +669,20 @@ impl AcpSessionBackend for LiveAcpBackend {
         self.handle_slash_command(session_id, command, args).await
     }
 
+    async fn on_session_warning(&self, _session_id: &str, warning: &str) {
+        print_notices(&[warning.to_owned()]);
+    }
+
     async fn prompt_with_images(
         &self,
-        mut params: PromptParams,
+        params: PromptParams,
         decoded_images: Vec<DecodedPromptImage>,
         event_tx: mpsc::Sender<EngineEvent>,
     ) -> Result<PromptResult, AcpError> {
         if !decoded_images.is_empty() {
-            let summary: Vec<String> = decoded_images
-                .iter()
-                .map(|image| {
-                    format!(
-                        "[attached image: {}, {} bytes]",
-                        image.media_type,
-                        image.bytes.len()
-                    )
-                })
-                .collect();
-            let note = summary.join("\n");
-            match &mut params.text {
-                Some(existing) if !existing.trim().is_empty() => {
-                    existing.push_str("\n\n");
-                    existing.push_str(&note);
-                }
-                _ => params.text = Some(note),
-            }
+            return Err(AcpError::InvalidParams(
+                "images in a prompt are not supported".to_owned(),
+            ));
         }
         self.prompt(params, event_tx).await
     }
@@ -725,12 +713,8 @@ pub async fn run_acp_stdio_server(
     config_path: Option<PathBuf>,
     opts: RuntimeLaunchOptions,
 ) -> OmsResult<()> {
-    let workspace = opts.workspace.clone();
     let backend = Arc::new(LiveAcpBackend::new(cfg, config_path, opts));
     let mut server = AcpServer::new(Arc::clone(&backend));
-    if let Ok(resolver) = ConfinedWorkspaceImageResolver::new(workspace) {
-        server = server.with_image_uri_resolver(Arc::new(resolver));
-    }
     let reader = tokio::io::BufReader::new(tokio::io::stdin());
     let writer = tokio::io::stdout();
 
@@ -851,7 +835,6 @@ mod wiring_tests {
         config::{MemoryBackendChoice, ObserverChoice, ToolPackPreset},
         mesh_options::MeshOptions,
         providers::Routing,
-        runtime_stack::GoalLaunchBudget,
     };
 
     fn offline_opts(dir: &std::path::Path) -> RuntimeLaunchOptions {
@@ -874,7 +857,6 @@ mod wiring_tests {
             observer_override: Some(ObserverChoice::Off),
             mode_override: None,
             goal_override: None,
-            goal_budget: GoalLaunchBudget::default(),
             auto_approve: false,
             approval_mode_override: None,
             explicit_store_modules: Vec::new(),

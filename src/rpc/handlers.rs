@@ -17,8 +17,8 @@ use oms_frontend_rpc::{
     SessionInfoParams, SessionInfoResult, SessionLabelParams, SessionLabelResult,
     SessionListParams, SessionListResult, SessionNewParams, SessionNewResult, SessionPinParams,
     SessionPinResult, SessionResumeParams, SessionResumeResult, SessionSummary, ShakeParams,
-    ShakeResult, SteerParams, SteerResult, TodoClearParams, TodoClearResult, TodoListParams,
-    TodoListResult, TodoSetParams, TodoSetResult, TodoUpdateParams, TodoUpdateResult,
+    ShakeResult, TodoClearParams, TodoClearResult, TodoListParams, TodoListResult, TodoSetParams,
+    TodoSetResult, TodoUpdateParams, TodoUpdateResult,
 };
 use oms_runtime::{CompactionRequest, RuntimeError};
 use oms_sdk::CancelSignal;
@@ -26,12 +26,10 @@ use oms_storage_sqlite::SqliteSessionStore;
 use tokio::sync::oneshot;
 
 use super::{
-    CancelSlotGuard, LiveRpcHost, close_rpc_session, current_run_and_turn, drain_queued_follow_ups,
-    forward_rpc_events, run_live_rpc_turn,
+    CancelSlotGuard, LiveRpcHost, StreamingBehavior, close_rpc_session, current_run_and_turn,
+    drain_queued_follow_ups, forward_rpc_events, run_live_rpc_turn,
 };
 use crate::runtime_stack::{allocate_next_session_id, scrub_with_redactor};
-
-pub(super) const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 128_000;
 
 #[async_trait]
 impl RpcRuntimeHost for LiveRpcHost {
@@ -43,11 +41,10 @@ impl RpcRuntimeHost for LiveRpcHost {
         let session = self.resolve_session(params.session_id, &ctx, true).await?;
         let sid = session.meta.session_id;
 
-        if session.meta.try_enqueue_streaming_prompt(
-            params.streaming_behavior,
-            &params.text,
-            sid,
-        )? {
+        let queued = session
+            .meta
+            .try_enqueue_streaming_prompt(params.streaming_behavior, &params.text)?;
+        if queued.is_some() {
             let (run_id, turn_id) = current_run_and_turn(&session.meta);
             return Ok(PromptResult {
                 session_id: sid,
@@ -68,27 +65,26 @@ impl RpcRuntimeHost for LiveRpcHost {
         })
     }
 
-    async fn steer(&self, params: SteerParams, ctx: RpcContext) -> Result<SteerResult, RpcError> {
-        let session = self.resolve_session(params.session_id, &ctx, false).await?;
-        session.meta.enqueue_steering(&params.text)?;
-        let (run_id, _) = current_run_and_turn(&session.meta);
-        Ok(SteerResult {
-            accepted: true,
-            session_id: session.meta.session_id,
-            run_id: params.run_id.or(Some(run_id)),
-        })
-    }
-
     async fn follow_up(
         &self,
         params: FollowUpParams,
         ctx: RpcContext,
     ) -> Result<FollowUpResult, RpcError> {
         let session = self.resolve_session(params.session_id, &ctx, false).await?;
-        let queue_len = session.meta.enqueue_follow_up(&params.text)?;
+        let sid = session.meta.session_id;
+        // Behind no turn it would wait until somebody sends another prompt.
+        let queue_len = session
+            .meta
+            .try_enqueue_streaming_prompt(Some(StreamingBehavior::FollowUp), &params.text)?
+            .ok_or_else(|| {
+                RpcError::conflict(format!(
+                    "session #{} runs no turn that something could follow; send a `prompt`",
+                    sid.as_u64()
+                ))
+            })?;
         Ok(FollowUpResult {
             queued: true,
-            session_id: session.meta.session_id,
+            session_id: sid,
             queue_len,
         })
     }
@@ -189,7 +185,7 @@ impl RpcRuntimeHost for LiveRpcHost {
         let report = stack
             .coordinator
             .compact_session_with_options(CompactionRequest {
-                context_limit_tokens: DEFAULT_CONTEXT_WINDOW_TOKENS,
+                context_limit_tokens: stack.provider_spec.context_window_tokens.max(1),
                 mode: strategy,
                 focus: params.custom_instructions,
                 force_below_hysteresis: true,
@@ -219,7 +215,7 @@ impl RpcRuntimeHost for LiveRpcHost {
         };
         let target = params
             .target_tokens
-            .unwrap_or(DEFAULT_CONTEXT_WINDOW_TOKENS);
+            .unwrap_or_else(|| stack.provider_spec.context_window_tokens.max(1));
         let report = stack
             .coordinator
             .compact_session_with_options(CompactionRequest {
@@ -314,15 +310,23 @@ impl RpcRuntimeHost for LiveRpcHost {
             let summaries = store
                 .list_recent_sessions(limit)
                 .map_err(|error| RpcError::internal(format!("failed listing sessions: {error}")))?;
+            let open = self.sessions.lock().await;
             for summary in summaries {
                 if params.pinned_only && !summary.pinned {
                     continue;
                 }
-                let model = self
-                    .cfg
-                    .default_model
-                    .clone()
-                    .unwrap_or_else(|| "default".to_owned());
+                // The store does not say which model a session had.
+                let model = open.get(&summary.header.session_id).map_or_else(
+                    || "unknown".to_owned(),
+                    |session| {
+                        session
+                            .meta
+                            .model
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone()
+                    },
+                );
                 out.push(SessionSummary {
                     session_id: summary.header.session_id,
                     branch_id: summary.header.active_branch_id,
@@ -375,19 +379,29 @@ impl RpcRuntimeHost for LiveRpcHost {
         params: SessionResumeParams,
         ctx: RpcContext,
     ) -> Result<SessionResumeResult, RpcError> {
-        let mut launch_opts = self.base_opts.clone();
+        let _changing = self.change_lock.lock().await;
+        let open = self.sessions.lock().await.get(&params.session_id).cloned();
+        // An open session goes on with the model and the mode that the client set.
+        let mut launch_opts = open.as_ref().map_or_else(
+            || self.base_opts.clone(),
+            |session| session.launch_opts.clone(),
+        );
         launch_opts.session_id = Some(params.session_id.as_u64());
         launch_opts.branch_id = params.branch_id.map(BranchId::as_u64);
         launch_opts.require_existing_session = true;
-        let session = self.build_live_session(launch_opts, &ctx, None).await?;
+        let session = if let Some(open) = &open {
+            self.replace_session(open, launch_opts, &ctx).await?
+        } else {
+            let session = self.build_live_session(launch_opts, &ctx, None).await?;
+            self.sessions
+                .lock()
+                .await
+                .insert(session.meta.session_id, Arc::clone(&session));
+            session
+        };
         let sid = session.meta.session_id;
         let branch_id = BranchId::new(session.meta.branch_id.load(Ordering::Acquire));
         let lease_epoch = LeaseEpoch::new(session.meta.lease_epoch.load(Ordering::Acquire));
-        let replaced = self.sessions.lock().await.insert(sid, session);
-        if let Some(old) = replaced {
-            old.meta.cancel_turn();
-            close_rpc_session(old).await;
-        }
         *self.active_session.lock().await = Some(sid);
         let message_count = count_session_messages(&self.base_opts.data_dir, sid);
         Ok(SessionResumeResult {
@@ -489,6 +503,7 @@ impl RpcRuntimeHost for LiveRpcHost {
         params: SessionDeleteParams,
         _ctx: RpcContext,
     ) -> Result<SessionDeleteResult, RpcError> {
+        let _changing = self.change_lock.lock().await;
         let removed = self.sessions.lock().await.remove(&params.session_id);
         if let Some(session) = removed {
             session.meta.cancel_turn();
