@@ -19,6 +19,12 @@ use super::{
 };
 use crate::config::OmsResult;
 
+fn supports_catalog_vision(model_id: &str) -> bool {
+    oms_model_catalog::bundled_catalog()
+        .find_model_for_request("openrouter", model_id)
+        .is_some_and(oms_model_catalog::CatalogModel::supports_vision)
+}
+
 #[cfg_attr(
     not(feature = "auth"),
     expect(
@@ -129,17 +135,18 @@ pub(super) async fn build_openrouter_provider(
 
     let capabilities = provider_capabilities(&cfg.endpoint_url, Some(&secret_handle))?;
 
-    let image_resolver = session_image_resolver(&store, session_id);
     let mut provider = OpenRouterProvider::new(cfg, broker)
         .map_err(|error| format!("failed to construct OpenRouterProvider: {error}"))?
         .with_epoch_provider(Arc::new(epochs))
         .with_replay_store(session_replay_store(&store, session_id, &redactor))
         .with_contribution_resolver(Arc::new(SqliteContributionResolver::new(
-            store,
+            store.clone(),
             session_id,
             Some(redactor.clone()),
-        )))
-        .with_image_resolver(image_resolver);
+        )));
+    if supports_catalog_vision(&spec.model_id) {
+        provider = provider.with_image_resolver(session_image_resolver(&store, session_id));
+    }
 
     if let Some(cb) = wrap_redacted_thinking_hook(thinking_hook, redactor.clone()) {
         provider = provider.with_thinking_callback(cb);
@@ -151,6 +158,28 @@ pub(super) async fn build_openrouter_provider(
         redactor,
         capabilities,
     })
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::supports_catalog_vision;
+    use crate::providers::ProviderKind;
+
+    #[test]
+    fn default_openrouter_model_supports_catalog_vision() {
+        assert!(supports_catalog_vision(
+            ProviderKind::OpenRouter.default_model()
+        ));
+    }
+
+    #[test]
+    fn catalog_vision_gate_fails_closed_and_normalizes_openrouter_routes() {
+        assert!(supports_catalog_vision(
+            "openrouter/anthropic/claude-sonnet-4-6:free@anthropic"
+        ));
+        assert!(!supports_catalog_vision("deepseek/deepseek-r1"));
+        assert!(!supports_catalog_vision("unknown/vendor-model"));
+    }
 }
 
 #[cfg(feature = "auth")]

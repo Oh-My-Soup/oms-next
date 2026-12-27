@@ -124,7 +124,7 @@ impl ProviderKind {
             Self::Google | Self::Vertex => "gemini-2.5-pro",
             Self::Bedrock => "us.anthropic.claude-sonnet-4-20250514-v1:0",
             Self::Ollama => "qwen3:32b",
-            Self::OpenRouter => "anthropic/claude-sonnet-4",
+            Self::OpenRouter => "anthropic/claude-sonnet-4-6",
             Self::Xai => "grok-4",
             Self::Copilot => "gpt-4.1",
         }
