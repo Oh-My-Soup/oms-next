@@ -16,7 +16,7 @@
     {"name": "oms-middleware-core", "revision": "d1326ebad490bf8249727ff220716bba30b33a64"},
     {"name": "oms-observer-observational", "revision": "feb4c0d9341be92dd9b832145d18aa5fa5e89e57"},
     {"name": "oms-platform", "revision": "5afdef2ba1bdc19d86d8d78440dc730a80c3bf81"},
-    {"name": "oms-provider-anthropic", "revision": "7bb1416247ff4e5e962df756da95b2c3b56792f2"},
+    {"name": "oms-provider-anthropic", "revision": "09d9e2b486ebd744cd49bea8ff9c3d034e1e4ac1"},
     {"name": "oms-provider-azure", "revision": "4adec8791c824ded63d0656b024982dedb82ebc5"},
     {"name": "oms-provider-bedrock", "revision": "ec8b01fa220b7edf09bb569d812041ec659a93bd"},
     {"name": "oms-provider-copilot", "revision": "4aac65c1e2c5194e67d58802b3f318a952c54376"},
