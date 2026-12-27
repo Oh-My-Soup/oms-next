@@ -68,6 +68,16 @@ jobs:
         with:
           siblings: ${{ inputs.siblings }}
 
+      # ubuntu-24.04-arm has 16 GiB RAM; linking workspace tests with full debug info OOMs (exit 143).
+      - name: Cap Cargo memory on Linux ARM64
+        if: matrix.name == 'Linux ARM64'
+        run: |
+          {
+            echo "CARGO_BUILD_JOBS=2"
+            echo "CARGO_PROFILE_DEV_DEBUG=0"
+            echo "CARGO_PROFILE_TEST_DEBUG=0"
+          } >> "$GITHUB_ENV"
+
       - name: Lint
         run: |
           cargo clippy $LOCKED --workspace --all-targets -- --deny warnings
