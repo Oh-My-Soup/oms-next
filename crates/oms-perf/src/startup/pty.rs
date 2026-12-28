@@ -1,7 +1,6 @@
 //! Real-PTY first-frame measurement and bounded terminal parsing.
 
 use std::{
-    collections::VecDeque,
     ffi::OsStr,
     fs::{File, OpenOptions},
     io::{Read, Write},
@@ -39,15 +38,15 @@ enum AnsiState {
 
 struct ByteMatcher {
     needle: &'static [u8],
-    tail: VecDeque<u8>,
+    matched: usize,
     found: bool,
 }
 
 impl ByteMatcher {
-    fn new(needle: &'static [u8]) -> Self {
+    const fn new(needle: &'static [u8]) -> Self {
         Self {
             needle,
-            tail: VecDeque::with_capacity(needle.len()),
+            matched: 0,
             found: needle.is_empty(),
         }
     }
@@ -56,13 +55,27 @@ impl ByteMatcher {
         if self.found {
             return;
         }
-        if self.tail.len() == self.needle.len() {
-            let _oldest = self.tail.pop_front();
+        while self.matched > 0 && self.needle.get(self.matched).copied() != Some(byte) {
+            self.matched = prefix_fallback(self.needle, self.matched);
         }
-        self.tail.push_back(byte);
-        self.found = self.tail.len() == self.needle.len()
-            && self.tail.iter().copied().eq(self.needle.iter().copied());
+        if self.needle.get(self.matched).copied() == Some(byte) {
+            self.matched += 1;
+            self.found = self.matched == self.needle.len();
+        }
     }
+}
+
+fn prefix_fallback(needle: &[u8], matched: usize) -> usize {
+    let mut candidate = matched.saturating_sub(1);
+    while candidate > 0 {
+        let prefix = needle.get(..candidate);
+        let suffix = needle.get(matched - candidate..matched);
+        if prefix == suffix {
+            return candidate;
+        }
+        candidate -= 1;
+    }
+    0
 }
 
 struct FirstFrameParser {
