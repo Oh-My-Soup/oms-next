@@ -31,9 +31,10 @@ mod unix {
     use tempfile::TempDir;
     use wait_timeout::ChildExt as _;
 
-    use crate::schema::{build_metadata, process_metadata, resource_metrics};
     use crate::{
-        BenchmarkResult, CaseResult, PerfError, SuiteIdentity, TimingResult, summarize_samples,
+        BenchmarkResult, CaseResult, PerfError, SuiteIdentity, TimingResult,
+        schema::{build_metadata, process_metadata, resource_metrics},
+        summarize_samples,
     };
 
     pub const CASE_COLD_TUI_FIRST_FRAME: &str = "startup.cold_tui.first_frame.v1";
