@@ -112,6 +112,18 @@ mutate_lock() {
   jq "$filter" "$TMP/valid.lock" >"$LOCK"
 }
 
+clone_revision() {
+  local name="$1"
+  local revision="$2"
+  local root="$3"
+  local path="$root/$name"
+
+  git init --quiet "$path"
+  git -C "$path" remote add origin "https://github.com/Oh-My-Soup/$name.git"
+  git -C "$path" fetch --quiet origin "$revision"
+  git -C "$path" checkout --quiet --detach "$revision"
+}
+
 mkdir -p "$PROJECT/scripts" "$ROOT" "$REMOTES"
 cp "$SOURCE_ROOT/scripts/revisions.sh" "$SCRIPT"
 chmod +x "$SCRIPT"
@@ -155,6 +167,32 @@ expected_subset="oms-a2a@$FIRST_REVISION oms-engine@$FIRST_REVISION"
 [[ "$("$SCRIPT" list oms-engine oms-a2a)" == "$expected_subset" ]] || fail "filtered list output was not lexical"
 expect_failure "repository not in revision lock: oms-unknown" "$SCRIPT" list oms-unknown
 
+readonly SYNTHETIC_REVISION="1111111111111111111111111111111111111111"
+candidate_output="$("$SCRIPT" candidate oms-engine "$SYNTHETIC_REVISION")"
+read -r -a candidate_listed <<<"$candidate_output"
+[[ "${#candidate_listed[@]}" == "${#REPOSITORIES[@]}" ]] ||
+  fail "candidate set did not emit one token per repository"
+for ((i = 0; i < ${#REPOSITORIES[@]}; i++)); do
+  expected_revision="$FIRST_REVISION"
+  if [[ "${REPOSITORIES[$i]}" == "oms-engine" ]]; then
+    expected_revision="$SYNTHETIC_REVISION"
+  fi
+  [[ "${candidate_listed[$i]}" == "${REPOSITORIES[$i]}@$expected_revision" ]] ||
+    fail "candidate substitution changed the wrong locked selection"
+done
+candidate_output="$("$SCRIPT" candidate oms-engine "$SYNTHETIC_REVISION" --exclude-candidate)"
+read -r -a candidate_listed <<<"$candidate_output"
+[[ "${#candidate_listed[@]}" == $((${#REPOSITORIES[@]} - 1)) ]] ||
+  fail "candidate exclusion emitted the wrong number of repositories"
+for selection in "${candidate_listed[@]}"; do
+  [[ "$selection" != oms-engine@* ]] || fail "excluded candidate remained in the selection"
+done
+expect_failure "candidate repository not in revision lock: oms-unknown" \
+  "$SCRIPT" candidate oms-unknown "$SYNTHETIC_REVISION"
+expect_failure "invalid candidate revision 'abc'" "$SCRIPT" candidate oms-engine abc
+expect_failure "invalid candidate revision 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'" \
+  "$SCRIPT" candidate oms-engine AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+
 mutate_lock '.schema = "wrong"'
 expect_failure "revision lock schema" "$SCRIPT" validate
 
@@ -164,6 +202,8 @@ expect_failure "oms-a2a: invalid revision 'abc'" "$SCRIPT" validate
 mutate_lock '.repositories[1] = .repositories[0]'
 expect_failure "duplicate repository: oms-a2a" "$SCRIPT" validate
 expect_failure "missing repository: oms-auth" "$SCRIPT" validate
+expect_failure "duplicate repository: oms-a2a" \
+  "$SCRIPT" candidate oms-engine "$SYNTHETIC_REVISION"
 
 mutate_lock '.repositories[0] as $first | .repositories[1] as $second | .repositories[0] = $second | .repositories[1] = $first'
 expect_failure "repositories out of lexical order: oms-a2a follows oms-auth" "$SCRIPT" validate
@@ -215,6 +255,61 @@ git -C "$SEED" add content
 git -C "$SEED" commit --quiet -m second
 git -C "$SEED" push --quiet origin main
 readonly SECOND_REVISION="$(git -C "$SEED" rev-parse HEAD)"
+
+readonly CANDIDATE_ROOT="$TMP/candidate-checkouts"
+mkdir "$CANDIDATE_ROOT"
+clone_revision oms-a2a "$SECOND_REVISION" "$CANDIDATE_ROOT"
+"$SCRIPT" checkout-candidate oms-a2a "$SECOND_REVISION" "$CANDIDATE_ROOT"
+for name in "${REPOSITORIES[@]}"; do
+  expected_revision="$FIRST_REVISION"
+  if [[ "$name" == "oms-a2a" ]]; then
+    expected_revision="$SECOND_REVISION"
+  fi
+  [[ "$(git -C "$CANDIDATE_ROOT/$name" rev-parse HEAD)" == "$expected_revision" ]] ||
+    fail "$name did not use the exact candidate-substituted revision"
+  [[ -z "$(git -C "$CANDIDATE_ROOT/$name" status --porcelain --untracked-files=normal)" ]] ||
+    fail "$name candidate-set checkout was dirty"
+done
+
+readonly STRICT_ROOT="$TMP/strict-checkouts"
+mkdir "$STRICT_ROOT"
+expect_failure "missing candidate checkout" \
+  "$SCRIPT" checkout-candidate oms-a2a "$SECOND_REVISION" "$STRICT_ROOT"
+[[ ! -e "$STRICT_ROOT/oms-auth" ]] || fail "missing candidate failure cloned a sibling"
+
+clone_revision oms-a2a "$FIRST_REVISION" "$STRICT_ROOT"
+expect_failure "refusing pre-existing checkout at $FIRST_REVISION; expected $SECOND_REVISION" \
+  "$SCRIPT" checkout-candidate oms-a2a "$SECOND_REVISION" "$STRICT_ROOT"
+[[ ! -e "$STRICT_ROOT/oms-auth" ]] || fail "wrong candidate failure cloned a sibling"
+
+git -C "$STRICT_ROOT/oms-a2a" fetch --quiet origin "$SECOND_REVISION"
+git -C "$STRICT_ROOT/oms-a2a" checkout --quiet --detach "$SECOND_REVISION"
+printf 'dirty\n' >"$STRICT_ROOT/oms-a2a/untracked"
+expect_failure "refusing pre-existing dirty checkout" \
+  "$SCRIPT" checkout-candidate oms-a2a "$SECOND_REVISION" "$STRICT_ROOT"
+[[ -f "$STRICT_ROOT/oms-a2a/untracked" ]] || fail "dirty candidate content was removed"
+[[ ! -e "$STRICT_ROOT/oms-auth" ]] || fail "dirty candidate failure cloned a sibling"
+rm "$STRICT_ROOT/oms-a2a/untracked"
+
+clone_revision oms-auth "$SECOND_REVISION" "$STRICT_ROOT"
+expect_failure "oms-auth: refusing pre-existing checkout at $SECOND_REVISION; expected $FIRST_REVISION" \
+  "$SCRIPT" checkout-candidate oms-a2a "$SECOND_REVISION" "$STRICT_ROOT"
+[[ "$(git -C "$STRICT_ROOT/oms-auth" rev-parse HEAD)" == "$SECOND_REVISION" ]] ||
+  fail "wrong pre-existing sibling was modified"
+[[ ! -e "$STRICT_ROOT/oms-context-discovery" ]] ||
+  fail "wrong pre-existing sibling failure cloned another repository"
+
+readonly ATOMIC_ROOT="$TMP/atomic-checkouts"
+mkdir "$ATOMIC_ROOT"
+clone_revision oms-a2a "$SECOND_REVISION" "$ATOMIC_ROOT"
+rm "$REMOTES/oms-context-discovery.git"
+expect_failure "oms-context-discovery: unable to fetch exact candidate-set revision" \
+  "$SCRIPT" checkout-candidate oms-a2a "$SECOND_REVISION" "$ATOMIC_ROOT"
+[[ ! -e "$ATOMIC_ROOT/oms-auth" ]] || fail "failed candidate checkout retained an earlier cloned sibling"
+[[ "$(git -C "$ATOMIC_ROOT/oms-a2a" rev-parse HEAD)" == "$SECOND_REVISION" ]] ||
+  fail "failed candidate checkout modified the candidate"
+expect_no_glob "$ATOMIC_ROOT/.oms-*.checkout.*"
+ln -s template.git "$REMOTES/oms-context-discovery.git"
 
 rm -rf "$ROOT/oms-a2a"
 "$SCRIPT" checkout "$ROOT"

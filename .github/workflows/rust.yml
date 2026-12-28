@@ -21,6 +21,55 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  compatibility:
+    name: oms-next compatibility
+    if: github.event_name == 'pull_request' && github.event.repository.name != 'oms-next'
+    runs-on: ${{ github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+        working-directory: oms-next
+    steps:
+      - name: Check out the reusable workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: oms-next
+          persist-credentials: false
+
+      - name: Check out the pull request candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: ${{ github.event.repository.name }}
+          persist-credentials: false
+
+      - name: Materialize the candidate-substituted revision set
+        env:
+          CANDIDATE_NAME: ${{ github.event.repository.name }}
+          CANDIDATE_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          printf 'workflow=%s@%s\n' "$WORKFLOW_REPOSITORY" "$WORKFLOW_SHA"
+          printf 'candidate=%s@%s\n' "$CANDIDATE_REPOSITORY" "$CANDIDATE_SHA"
+          printf 'revision-set=%s\n' \
+            "$(scripts/revisions.sh candidate "$CANDIDATE_NAME" "$CANDIDATE_SHA")"
+          scripts/revisions.sh checkout-candidate \
+            "$CANDIDATE_NAME" "$CANDIDATE_SHA" "$GITHUB_WORKSPACE"
+
+      - name: Install Rust
+        run: rustup toolchain install --profile minimal
+
+      - name: Check integrated workspace
+        run: cargo check --locked --workspace --all-targets --all-features
+
   format:
     name: Format
     runs-on: ubuntu-24.04

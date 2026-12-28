@@ -55,6 +55,7 @@ readonly EXPECTED_REPOSITORIES=(
   oms-worktree
 )
 LOCKED_REVISIONS=()
+CREATED_PATHS=()
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_dir="$(dirname -- "$script_dir")"
@@ -70,10 +71,19 @@ cleanup_temporary_path() {
   fi
 }
 
+cleanup_created_paths() {
+  local path
+  for path in "${CREATED_PATHS[@]}"; do
+    rm -rf -- "$path"
+  done
+  CREATED_PATHS=()
+}
+
 cleanup_and_exit() {
   local status=$?
   trap - EXIT HUP INT TERM
   cleanup_temporary_path
+  cleanup_created_paths
   exit "$status"
 }
 
@@ -90,7 +100,7 @@ is_repository_root() {
 }
 
 usage() {
-  echo "usage: scripts/revisions.sh {validate|list [repo ...]|verify [root]|checkout [root]|update [root]}" >&2
+  echo "usage: scripts/revisions.sh {validate|list [repo ...]|candidate <repo> <sha> [--exclude-candidate]|verify [root]|checkout [root]|checkout-candidate <repo> <sha> [root]|update [root]}" >&2
   exit 2
 }
 
@@ -215,6 +225,45 @@ validate_lock() {
   for ((i = 0; i < name_count; i++)); do
     LOCKED_REVISIONS[$i]="${revisions[$i]}"
   done
+}
+
+substitute_candidate() {
+  local candidate="$1"
+  local revision="$2"
+  local found=false
+  local i
+
+  for ((i = 0; i < ${#EXPECTED_REPOSITORIES[@]}; i++)); do
+    if [[ "${EXPECTED_REPOSITORIES[$i]}" == "$candidate" ]]; then
+      found=true
+      break
+    fi
+  done
+  if ! $found; then
+    echo "error: candidate repository not in revision lock: $candidate" >&2
+    return 1
+  fi
+  if [[ ! "$revision" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "error: $candidate: invalid candidate revision '$revision'; expected 40 lowercase hexadecimal characters" >&2
+    return 1
+  fi
+
+  LOCKED_REVISIONS[$i]="$revision"
+}
+
+list_candidate_repositories() {
+  local candidate="$1"
+  local exclude_candidate="$2"
+  local i name output=""
+
+  for ((i = 0; i < ${#EXPECTED_REPOSITORIES[@]}; i++)); do
+    name="${EXPECTED_REPOSITORIES[$i]}"
+    if $exclude_candidate && [[ "$name" == "$candidate" ]]; then
+      continue
+    fi
+    output+="${output:+ }$name@${LOCKED_REVISIONS[$i]}"
+  done
+  printf '%s\n' "$output"
 }
 
 list_repositories() {
@@ -392,6 +441,111 @@ checkout_repositories() {
   ! $failed
 }
 
+retry_fetch_revision() {
+  local path="$1"
+  local url="$2"
+  local revision="$3"
+  local delay status
+
+  for delay in 1 2 ""; do
+    status=0
+    git -C "$path" fetch --quiet --depth=1 origin "$revision" || status=$?
+    if ((status == 0)) || [[ -z "$delay" ]]; then
+      return "$status"
+    fi
+    sleep "$delay"
+  done
+}
+
+checkout_candidate_repositories() {
+  local root="$1"
+  local candidate="$2"
+  local dirty head i name path revision tmp url
+  local failed=false
+
+  if [[ ! -d "$root" ]]; then
+    echo "error: sibling root is not a directory: $root" >&2
+    return 1
+  fi
+
+  # Candidate compatibility runs never mutate an existing checkout. Validate every
+  # pre-existing root before cloning anything so candidate code cannot run first.
+  for ((i = 0; i < ${#EXPECTED_REPOSITORIES[@]}; i++)); do
+    name="${EXPECTED_REPOSITORIES[$i]}"
+    revision="${LOCKED_REVISIONS[$i]}"
+    path="$root/$name"
+    if [[ ! -e "$path" && ! -L "$path" ]]; then
+      if [[ "$name" == "$candidate" ]]; then
+        echo "error: $name: missing candidate checkout at $path (expected $revision)" >&2
+        failed=true
+      fi
+      continue
+    fi
+    if ! is_repository_root "$path"; then
+      echo "error: $name: refusing pre-existing non-Git path $path" >&2
+      failed=true
+      continue
+    fi
+    if ! dirty="$(git -C "$path" status --porcelain --untracked-files=normal 2>/dev/null)"; then
+      echo "error: $name: unable to inspect checkout at $path" >&2
+      failed=true
+      continue
+    fi
+    if [[ -n "$dirty" ]]; then
+      echo "error: $name: refusing pre-existing dirty checkout at $path" >&2
+      failed=true
+    fi
+    if ! head="$(git -C "$path" rev-parse --verify HEAD 2>/dev/null)"; then
+      head="<unborn>"
+    fi
+    if [[ "$head" != "$revision" ]]; then
+      echo "error: $name: refusing pre-existing checkout at $head; expected $revision" >&2
+      failed=true
+    fi
+  done
+  if $failed; then
+    return 1
+  fi
+
+  CREATED_PATHS=()
+  for ((i = 0; i < ${#EXPECTED_REPOSITORIES[@]}; i++)); do
+    name="${EXPECTED_REPOSITORIES[$i]}"
+    revision="${LOCKED_REVISIONS[$i]}"
+    path="$root/$name"
+    if [[ "$name" == "$candidate" || -e "$path" || -L "$path" ]]; then
+      continue
+    fi
+
+    temporary_path="$(mktemp -d "$root/.${name}.checkout.XXXXXX")"
+    tmp="$temporary_path"
+    url="https://github.com/$OWNER/$name.git"
+    if ! git -C "$tmp" init --quiet ||
+      ! git -C "$tmp" remote add origin "$url" ||
+      ! retry_fetch_revision "$tmp" "$url" "$revision" ||
+      ! git -C "$tmp" checkout --quiet --detach "$revision" ||
+      [[ "$(git -C "$tmp" rev-parse --verify HEAD 2>/dev/null)" != "$revision" ]]; then
+      echo "error: $name: unable to fetch exact candidate-set revision $revision from $url" >&2
+      cleanup_temporary_path
+      cleanup_created_paths
+      return 1
+    fi
+    if ! mv -- "$tmp" "$path"; then
+      echo "error: $name: unable to install candidate-set checkout at $path (expected $revision)" >&2
+      cleanup_temporary_path
+      cleanup_created_paths
+      return 1
+    fi
+    temporary_path=""
+    CREATED_PATHS+=("$path")
+  done
+
+  if ! verify_repositories "$root"; then
+    cleanup_created_paths
+    return 1
+  fi
+  CREATED_PATHS=()
+}
+
 update_lock() {
   local root="$1"
   local i name path revision tmp
@@ -463,6 +617,12 @@ case "$command_name" in
     shift
     list_repositories "$@"
     ;;
+  candidate)
+    [[ $# -eq 3 || ($# -eq 4 && "$4" == "--exclude-candidate") ]] || usage
+    validate_lock
+    substitute_candidate "$2" "$3"
+    list_candidate_repositories "$2" "$([[ $# -eq 4 ]] && echo true || echo false)"
+    ;;
   verify)
     [[ $# -le 2 ]] || usage
     validate_lock
@@ -472,6 +632,12 @@ case "$command_name" in
     [[ $# -le 2 ]] || usage
     validate_lock
     checkout_repositories "${2:-$default_root}"
+    ;;
+  checkout-candidate)
+    [[ $# -eq 3 || $# -eq 4 ]] || usage
+    validate_lock
+    substitute_candidate "$2" "$3"
+    checkout_candidate_repositories "${4:-$default_root}" "$2"
     ;;
   update)
     [[ $# -le 2 ]] || usage
