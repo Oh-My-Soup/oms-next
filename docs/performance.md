@@ -40,7 +40,7 @@ cargo run --release -p oms-perf -- --format json --iterations 20 > result.json
 cargo run --release -p oms-perf -- --case <name> --format json --iterations 20
 ```
 
-The Linux startup suite launches the actual release binary through `--oms-binary`; it does not
+The Unix startup suite launches the actual release binary through `--oms-binary`; it does not
 benchmark a mock entry point:
 
 ```bash
@@ -52,18 +52,20 @@ target/release/oms-perf startup \
   > startup-perf-result.json
 ```
 
-It reports three versioned informational cases: cold TUI spawn to the first rendered offline frame,
-warm TUI spawn to the same milestone after priming and reusing private state, and single-turn spawn
-until a loopback provider receives the completed result of one harmless `read_file` call. TUI
-measurement uses a real PTY. Every fixture has private temporary home, config, workspace, and data
-directories; the provider binds only to loopback, validates requests, and uses a synthetic key with
-ambient proxy and credential variables removed. Output capture, HTTP fixtures, per-process
-deadlines, and cleanup are bounded.
+It reports three versioned informational cases: a cold TUI spawn to the first rendered offline
+frame, a TUI spawn to the same milestone with a real persistent `config.toml` loaded and reused,
+and a single-turn spawn until a loopback provider receives the completed result of one harmless
+`read_file` call. The warmed fixture checks the expected non-empty configuration after priming and
+after every launch; it does not use a synthetic marker. TUI measurement uses a real PTY. Every
+fixture has private temporary home, config, workspace, and data directories; the provider binds
+only to loopback, validates requests, and uses a synthetic key with ambient proxy and credential
+variables removed. Output capture, HTTP fixtures, per-process deadlines, and cleanup are bounded.
 
-Startup case parameters include the milestone and fixture mode, deadline, PTY dimensions, capture
-limit, target and machine details, and the canonical binary path, size, and SHA-256 identity.
-Changing any parameter makes comparison treat the workload as incompatible. Startup timing remains
-informational: no numeric regression threshold or budget is enforced.
+Startup workload parameters include the milestone and fixture mode, deadline, capture limit, and
+PTY dimensions for the PTY cases. Binary and host identity do not participate in workload
+compatibility; exact source revision and revision-lock identity are build metadata, while runner
+identity is recorded by CI. Startup timing remains informational: no numeric regression threshold
+or budget is enforced.
 
 Comparison uses two result files and explicit relative or absolute budgets. It reports regressions, improvements, unchanged metrics, missing metrics, and incompatible workloads separately.
 
@@ -85,7 +87,7 @@ Once stable baselines exist, budgets are defined per runner class and case. A ba
 ## Roadmap evidence
 
 PERF-002 adds measured cold and warm startup plus first local tool dispatch against an actual
-release binary. The JSON artifact, exact revision lock, binary checksum, runner identity, raw
+release binary. The JSON artifact, exact source revision and revision lock, runner identity, raw
 samples, and workload parameters are retained by CI. This establishes evidence collection only;
 optimization and regression thresholds remain deferred until stable-runner variance is known.
 

@@ -93,9 +93,13 @@ jobs:
             all(.cases[];
               .measured_iterations == 3 and
               (.timing.samples_ns | length == 3) and
-              (.parameters.binary_sha256 | length == 64) and
               (.parameters.timeout_ms == 20000) and
-              (.parameters.milestone | type == "string")
+              (.parameters.milestone | type == "string") and
+              (.parameters | has("binary_sha256") | not) and
+              (if .id == "startup.first_local_tool_call.completed.v1"
+               then (.parameters | has("pty_columns") | not)
+               else .parameters.pty_columns == 120
+               end)
             )
           ' startup-perf-result.json >/dev/null
 
