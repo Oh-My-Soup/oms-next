@@ -73,6 +73,9 @@ cleanup_temporary_path() {
 
 cleanup_created_paths() {
   local path
+  if (( ${#CREATED_PATHS[@]} == 0 )); then
+    return
+  fi
   for path in "${CREATED_PATHS[@]}"; do
     rm -rf -- "$path"
   done
@@ -100,7 +103,7 @@ is_repository_root() {
 }
 
 usage() {
-  echo "usage: scripts/revisions.sh {validate|list [repo ...]|candidate <repo> <sha> [--exclude-candidate]|verify [root]|checkout [root]|checkout-candidate <repo> <sha> [root]|update [root]}" >&2
+  echo "usage: scripts/revisions.sh {validate|member <repo>|list [repo ...]|candidate <repo> <sha> [--exclude-candidate]|verify [root]|checkout [root]|checkout-candidate <repo> <sha> [root]|update [root]}" >&2
   exit 2
 }
 
@@ -225,6 +228,19 @@ validate_lock() {
   for ((i = 0; i < name_count; i++)); do
     LOCKED_REVISIONS[$i]="${revisions[$i]}"
   done
+}
+
+print_membership() {
+  local candidate="$1"
+  local name
+
+  for name in "${EXPECTED_REPOSITORIES[@]}"; do
+    if [[ "$name" == "$candidate" ]]; then
+      printf 'member=true\n'
+      return
+    fi
+  done
+  printf 'member=false\n'
 }
 
 substitute_candidate() {
@@ -443,11 +459,10 @@ checkout_repositories() {
 
 retry_fetch_revision() {
   local path="$1"
-  local url="$2"
-  local revision="$3"
+  local revision="$2"
   local delay status
 
-  for delay in 1 2 ""; do
+  for delay in 5 15 45 ""; do
     status=0
     git -C "$path" fetch --quiet --depth=1 origin "$revision" || status=$?
     if ((status == 0)) || [[ -z "$delay" ]]; then
@@ -521,9 +536,10 @@ checkout_candidate_repositories() {
     url="https://github.com/$OWNER/$name.git"
     if ! git -C "$tmp" init --quiet ||
       ! git -C "$tmp" remote add origin "$url" ||
-      ! retry_fetch_revision "$tmp" "$url" "$revision" ||
+      ! retry_fetch_revision "$tmp" "$revision" ||
       ! git -C "$tmp" checkout --quiet --detach "$revision" ||
-      [[ "$(git -C "$tmp" rev-parse --verify HEAD 2>/dev/null)" != "$revision" ]]; then
+      ! head="$(git -C "$tmp" rev-parse --verify HEAD 2>/dev/null)" ||
+      [[ "$head" != "$revision" ]]; then
       echo "error: $name: unable to fetch exact candidate-set revision $revision from $url" >&2
       cleanup_temporary_path
       cleanup_created_paths
@@ -612,6 +628,11 @@ case "$command_name" in
     [[ $# -eq 1 ]] || usage
     validate_lock
     ;;
+  member)
+    [[ $# -eq 2 ]] || usage
+    validate_lock
+    print_membership "$2"
+    ;;
   list)
     validate_lock
     shift
@@ -621,7 +642,11 @@ case "$command_name" in
     [[ $# -eq 3 || ($# -eq 4 && "$4" == "--exclude-candidate") ]] || usage
     validate_lock
     substitute_candidate "$2" "$3"
-    list_candidate_repositories "$2" "$([[ $# -eq 4 ]] && echo true || echo false)"
+    exclude_candidate=false
+    if [[ $# -eq 4 ]]; then
+      exclude_candidate=true
+    fi
+    list_candidate_repositories "$2" "$exclude_candidate"
     ;;
   verify)
     [[ $# -le 2 ]] || usage

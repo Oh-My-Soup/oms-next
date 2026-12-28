@@ -166,6 +166,14 @@ read -r -a listed <<<"$list_output"
 expected_subset="oms-a2a@$FIRST_REVISION oms-engine@$FIRST_REVISION"
 [[ "$("$SCRIPT" list oms-engine oms-a2a)" == "$expected_subset" ]] || fail "filtered list output was not lexical"
 expect_failure "repository not in revision lock: oms-unknown" "$SCRIPT" list oms-unknown
+[[ "$("$SCRIPT" member oms-engine)" == "member=true" ]] ||
+  fail "locked repository membership was not true"
+[[ "$(env BASH_COMPAT=3.2 bash "$SCRIPT" member oms-not-locked 2>"$OUTPUT")" == "member=false" ]] ||
+  fail "non-locked repository membership was not false"
+if grep -F "unbound variable" "$OUTPUT" >/dev/null; then
+  fail "empty created-path cleanup triggered an unbound-variable diagnostic"
+fi
+
 
 readonly SYNTHETIC_REVISION="1111111111111111111111111111111111111111"
 candidate_output="$("$SCRIPT" candidate oms-engine "$SYNTHETIC_REVISION")"
@@ -270,6 +278,51 @@ for name in "${REPOSITORIES[@]}"; do
   [[ -z "$(git -C "$CANDIDATE_ROOT/$name" status --porcelain --untracked-files=normal)" ]] ||
     fail "$name candidate-set checkout was dirty"
 done
+expect_no_glob "$CANDIDATE_ROOT/.oms-*.checkout.*"
+
+readonly TRANSIENT_ROOT="$TMP/transient-checkouts"
+readonly RETRY_BIN="$TMP/retry-bin"
+readonly RETRY_COUNT="$TMP/retry-count"
+readonly RETRY_SLEEP_LOG="$TMP/retry-sleep.log"
+readonly REAL_GIT="$(command -v git)"
+mkdir "$TRANSIENT_ROOT" "$RETRY_BIN"
+clone_revision oms-a2a "$SECOND_REVISION" "$TRANSIENT_ROOT"
+cat >"$RETRY_BIN/git" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+for argument in "$@"; do
+  if [[ "$argument" == "fetch" ]]; then
+    count=0
+    if [[ -f "$RETRY_COUNT" ]]; then
+      read -r count <"$RETRY_COUNT"
+    fi
+    if ((count < 3)); then
+      printf '%d\n' "$((count + 1))" >"$RETRY_COUNT"
+      exit 75
+    fi
+    break
+  fi
+done
+exec "$REAL_GIT" "$@"
+EOF
+cat >"$RETRY_BIN/sleep" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$1" >>"$RETRY_SLEEP_LOG"
+EOF
+chmod +x "$RETRY_BIN/git" "$RETRY_BIN/sleep"
+env PATH="$RETRY_BIN:$PATH" REAL_GIT="$REAL_GIT" RETRY_COUNT="$RETRY_COUNT" \
+  RETRY_SLEEP_LOG="$RETRY_SLEEP_LOG" \
+  "$SCRIPT" checkout-candidate oms-a2a "$SECOND_REVISION" "$TRANSIENT_ROOT"
+printf '5\n15\n45\n' >"$TMP/expected-retry-sleeps"
+cmp "$TMP/expected-retry-sleeps" "$RETRY_SLEEP_LOG" >/dev/null ||
+  fail "transient fetch did not use the 5/15/45 retry schedule"
+for name in "${REPOSITORIES[@]}"; do
+  [[ -d "$TRANSIENT_ROOT/$name/.git" ]] ||
+    fail "transient fetch recovery did not complete the candidate set"
+done
+expect_no_glob "$TRANSIENT_ROOT/.oms-*.checkout.*"
+
 
 readonly STRICT_ROOT="$TMP/strict-checkouts"
 mkdir "$STRICT_ROOT"

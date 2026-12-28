@@ -24,32 +24,77 @@ jobs:
   compatibility:
     name: oms-next compatibility
     if: github.event_name == 'pull_request' && github.event.repository.name != 'oms-next'
-    runs-on: ${{ github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-24.04' || vars.LINUX_X64_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
     defaults:
       run:
         shell: bash
-        working-directory: oms-next
     steps:
+      - name: Create isolated checkout root
+        run: |
+          root="$(mktemp -d "${RUNNER_TEMP:?}/oms-compatibility.XXXXXX")"
+          printf 'COMPATIBILITY_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
+
       - name: Check out the reusable workflow revision
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          path: oms-next
-          persist-credentials: false
+        env:
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          retry() {
+            local delay status
+            for delay in 5 15 45 ""; do
+              status=0
+              "$@" || status=$?
+              if ((status == 0)) || [[ -z "$delay" ]]; then return "$status"; fi
+              sleep "$delay"
+            done
+          }
+
+          path="$COMPATIBILITY_ROOT/oms-next"
+          git init --quiet "$path"
+          git -C "$path" remote add origin "https://github.com/$WORKFLOW_REPOSITORY.git"
+          retry git -C "$path" fetch --quiet --depth=1 origin "$WORKFLOW_SHA"
+          git -C "$path" checkout --quiet --detach "$WORKFLOW_SHA"
+          head="$(git -C "$path" rev-parse --verify HEAD)"
+          [[ "$head" == "$WORKFLOW_SHA" ]]
+
+      - name: Detect revision-lock membership
+        id: membership
+        env:
+          CANDIDATE_NAME: ${{ github.event.repository.name }}
+        run: |
+          cd "$COMPATIBILITY_ROOT/oms-next"
+          scripts/revisions.sh member "$CANDIDATE_NAME" | tee -a "$GITHUB_OUTPUT"
 
       - name: Check out the pull request candidate
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ github.event.pull_request.head.repo.full_name }}
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: ${{ github.event.repository.name }}
-          persist-credentials: false
+        if: steps.membership.outputs.member == 'true'
+        env:
+          CANDIDATE_NAME: ${{ github.event.repository.name }}
+          CANDIDATE_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          retry() {
+            local delay status
+            for delay in 5 15 45 ""; do
+              status=0
+              "$@" || status=$?
+              if ((status == 0)) || [[ -z "$delay" ]]; then return "$status"; fi
+              sleep "$delay"
+            done
+          }
+
+          path="$COMPATIBILITY_ROOT/$CANDIDATE_NAME"
+          git init --quiet "$path"
+          git -C "$path" remote add origin "https://github.com/$CANDIDATE_REPOSITORY.git"
+          retry git -C "$path" fetch --quiet --depth=1 origin "$CANDIDATE_SHA"
+          git -C "$path" checkout --quiet --detach "$CANDIDATE_SHA"
+          head="$(git -C "$path" rev-parse --verify HEAD)"
+          [[ "$head" == "$CANDIDATE_SHA" ]]
 
       - name: Materialize the candidate-substituted revision set
+        if: steps.membership.outputs.member == 'true'
         env:
           CANDIDATE_NAME: ${{ github.event.repository.name }}
           CANDIDATE_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
@@ -57,18 +102,32 @@ jobs:
           WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
           WORKFLOW_SHA: ${{ job.workflow_sha }}
         run: |
+          cd "$COMPATIBILITY_ROOT/oms-next"
           printf 'workflow=%s@%s\n' "$WORKFLOW_REPOSITORY" "$WORKFLOW_SHA"
           printf 'candidate=%s@%s\n' "$CANDIDATE_REPOSITORY" "$CANDIDATE_SHA"
-          printf 'revision-set=%s\n' \
-            "$(scripts/revisions.sh candidate "$CANDIDATE_NAME" "$CANDIDATE_SHA")"
+          revision_set="$(scripts/revisions.sh candidate "$CANDIDATE_NAME" "$CANDIDATE_SHA")"
+          printf 'revision-set=%s\n' "$revision_set"
           scripts/revisions.sh checkout-candidate \
-            "$CANDIDATE_NAME" "$CANDIDATE_SHA" "$GITHUB_WORKSPACE"
+            "$CANDIDATE_NAME" "$CANDIDATE_SHA" "$COMPATIBILITY_ROOT"
 
       - name: Install Rust
-        run: rustup toolchain install --profile minimal
+        if: steps.membership.outputs.member == 'true'
+        run: |
+          cd "$COMPATIBILITY_ROOT/oms-next"
+          rustup toolchain install --profile minimal
 
       - name: Check integrated workspace
-        run: cargo check --locked --workspace --all-targets --all-features
+        if: steps.membership.outputs.member == 'true'
+        run: |
+          cd "$COMPATIBILITY_ROOT/oms-next"
+          cargo check --locked --workspace --all-targets --all-features
+
+      - name: Remove isolated checkouts
+        if: always()
+        run: |
+          if [[ -n "${COMPATIBILITY_ROOT:-}" ]]; then
+            rm -rf -- "$COMPATIBILITY_ROOT"
+          fi
 
   format:
     name: Format

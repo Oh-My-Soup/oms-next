@@ -19,6 +19,7 @@ Run these from `oms-next`:
 
 ```bash
 scripts/revisions.sh validate
+scripts/revisions.sh member oms-tool-web
 scripts/revisions.sh list
 scripts/revisions.sh candidate oms-tool-web 0123456789abcdef0123456789abcdef01234567
 scripts/revisions.sh candidate oms-tool-web 0123456789abcdef0123456789abcdef01234567 --exclude-candidate
@@ -28,7 +29,7 @@ scripts/revisions.sh checkout-candidate oms-tool-web 0123456789abcdef0123456789a
 scripts/revisions.sh update ..
 ```
 
-`validate` checks the document without touching repositories. `list` emits exact `repository@commit` tokens for CI. `candidate` emits the same lexically ordered set after replacing exactly one expected repository with a full lowercase commit ID; `--exclude-candidate` omits that already checked-out repository. It does not rewrite the lock.
+`validate` checks the document without touching repositories. `member` validates the document and emits `member=true` or `member=false` for one repository. `list` emits exact `repository@commit` tokens for CI. `candidate` emits the same lexically ordered set after replacing exactly one expected repository with a full lowercase commit ID; `--exclude-candidate` omits that already checked-out repository. It does not rewrite the lock.
 
 `verify` compares existing sibling checkouts with the lock. `checkout` materializes the locked source set and refuses dirty checkouts. `checkout-candidate` verifies the candidate is already clean and at the requested commit, refuses every pre-existing wrong or dirty sibling, then clones each missing sibling from `Oh-My-Soup` at its exact selected commit. A failed candidate checkout removes all sibling directories created by that invocation. `update` records local `origin/main` refs after validating that every expected sibling exists.
 
@@ -47,9 +48,9 @@ A future integration bot can automate steps 1–5, but it must still submit an o
 
 ## Compatibility behavior
 
-Each module pull request that calls the shared Rust workflow gets one `oms-next compatibility` job. The job checks out the exact repository and commit that supplied the reusable workflow, then checks out the pull request's exact head repository and commit in its canonical sibling directory. The pull request commit replaces only that module's locked revision; every other repository remains at `oms-revisions.lock`.
+Each module pull request that calls the shared Rust workflow gets one `oms-next compatibility` job. After validating the lock, the job reports whether the caller is a lock member and skips compatibility cleanly for non-members. For a member, it checks out the exact repository and commit that supplied the reusable workflow, then checks out the pull request's exact head repository and commit in its canonical sibling directory. The pull request commit replaces only that module's locked revision; every other repository remains at `oms-revisions.lock`.
 
-Fork pull requests always run this job on a GitHub-hosted Linux runner. Same-repository pull requests may use the organization's configured Linux runner. Both paths have read-only repository permission, persist no checkout credentials, and execute no candidate build code until the repository name, full commit ID, candidate checkout, and complete sibling set have been validated.
+Compatibility always runs on GitHub-hosted `ubuntu-24.04`. Every repository is staged under a unique directory in `$RUNNER_TEMP`, and an unconditional final step removes that directory after success, failure, or a non-member skip. The job has read-only repository permission, persists no checkout credentials, and executes no candidate build code until the repository name, full commit ID, candidate checkout, and complete sibling set have been validated.
 
 Normal `oms-next` integration and release runs continue to use the immutable locked source set. The ordinary focused module jobs may select coordinated same-named organization branches, but the centralized compatibility job never does: it accepts one exact candidate commit and uses locked commits for every sibling.
 
