@@ -6,12 +6,14 @@ use std::{
     io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::ExitCode,
+    time::Duration,
 };
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use oms_perf::{
     BenchmarkResult, ComparisonBudget, ComparisonReport, MAX_ITERATIONS, MAX_RESULT_BYTES,
-    MAX_WARMUP_ITERATIONS, PerfError, RunConfig, compare_results, run_suite,
+    MAX_WARMUP_ITERATIONS, PerfError, RunConfig, StartupConfig, compare_results, run_startup_suite,
+    run_suite,
 };
 use serde::Serialize;
 
@@ -52,8 +54,42 @@ struct BenchmarkArgs {
     format: OutputFormat,
 }
 
+#[derive(Debug, Args)]
+struct StartupArgs {
+    /// Actual optimized oms-next executable to launch for every measurement.
+    #[arg(long, value_name = "PATH")]
+    oms_binary: PathBuf,
+
+    #[arg(
+        long,
+        default_value_t = 1,
+        value_parser = clap::value_parser!(u32).range(0..=i64::from(MAX_WARMUP_ITERATIONS))
+    )]
+    warmup: u32,
+
+    #[arg(
+        long,
+        default_value_t = 3,
+        value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_ITERATIONS))
+    )]
+    iterations: u32,
+
+    /// Deadline for each spawned TUI or single-turn process.
+    #[arg(
+        long,
+        default_value_t = 20,
+        value_parser = clap::value_parser!(u64).range(1..=120)
+    )]
+    timeout_secs: u64,
+
+    #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
+    format: OutputFormat,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Measure actual release-binary startup milestones without external network access.
+    Startup(StartupArgs),
     Compare {
         baseline: PathBuf,
         candidate: PathBuf,
@@ -105,6 +141,15 @@ fn execute(cli: Cli) -> Result<(), PerfError> {
                 },
             )?;
             emit_comparison(&report, format)
+        }
+        Some(Command::Startup(args)) => {
+            let result = run_startup_suite(&StartupConfig {
+                oms_binary: args.oms_binary,
+                warmup_iterations: args.warmup,
+                measured_iterations: args.iterations,
+                timeout: Duration::from_secs(args.timeout_secs),
+            })?;
+            emit_result(&result, args.format)
         }
         None => {
             let result = run_suite(&RunConfig {
@@ -301,6 +346,32 @@ mod tests {
             &(MAX_WARMUP_ITERATIONS + 1).to_string(),
         ]);
         assert!(rejected_warmup.is_err());
+    }
+
+    #[test]
+    fn startup_cli_requires_binary_and_bounds_timeout() {
+        let accepted = Cli::try_parse_from([
+            "oms-perf",
+            "startup",
+            "--oms-binary",
+            "/tmp/oms-next",
+            "--timeout-secs",
+            "120",
+        ]);
+        assert!(accepted.is_ok());
+
+        assert!(Cli::try_parse_from(["oms-perf", "startup"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "oms-perf",
+                "startup",
+                "--oms-binary",
+                "/tmp/oms-next",
+                "--timeout-secs",
+                "121",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

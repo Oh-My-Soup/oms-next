@@ -40,6 +40,31 @@ cargo run --release -p oms-perf -- --format json --iterations 20 > result.json
 cargo run --release -p oms-perf -- --case <name> --format json --iterations 20
 ```
 
+The Linux startup suite launches the actual release binary through `--oms-binary`; it does not
+benchmark a mock entry point:
+
+```bash
+cargo build --release --features preset-openai --bin oms-next
+cargo build --release -p oms-perf
+target/release/oms-perf startup \
+  --oms-binary target/release/oms-next \
+  --format json --warmup 1 --iterations 3 --timeout-secs 20 \
+  > startup-perf-result.json
+```
+
+It reports three versioned informational cases: cold TUI spawn to the first rendered offline frame,
+warm TUI spawn to the same milestone after priming and reusing private state, and single-turn spawn
+until a loopback provider receives the completed result of one harmless `read_file` call. TUI
+measurement uses a real PTY. Every fixture has private temporary home, config, workspace, and data
+directories; the provider binds only to loopback, validates requests, and uses a synthetic key with
+ambient proxy and credential variables removed. Output capture, HTTP fixtures, per-process
+deadlines, and cleanup are bounded.
+
+Startup case parameters include the milestone and fixture mode, deadline, PTY dimensions, capture
+limit, target and machine details, and the canonical binary path, size, and SHA-256 identity.
+Changing any parameter makes comparison treat the workload as incompatible. Startup timing remains
+informational: no numeric regression threshold or budget is enforced.
+
 Comparison uses two result files and explicit relative or absolute budgets. It reports regressions, improvements, unchanged metrics, missing metrics, and incompatible workloads separately.
 
 The CLI accepts at most 10,000 measured iterations and 10,000 warmup iterations. Comparison inputs are capped at 1 MiB and rejected before unbounded deserialization. Library callers receive typed `PerfError` variants for invalid limits, oversized or malformed result files, incompatible schemas, checksum changes, and non-finite comparison arithmetic.
@@ -57,6 +82,16 @@ Timing does not gate merges until a stable runner has enough history to establis
 
 Once stable baselines exist, budgets are defined per runner class and case. A baseline update is an explicit reviewed change. Cross-project comparisons must publish the harness versions, fixture, machine, operating system, build profile, warmup, sample count, and raw output.
 
+## Roadmap evidence
+
+PERF-002 adds measured cold and warm startup plus first local tool dispatch against an actual
+release binary. The JSON artifact, exact revision lock, binary checksum, runner identity, raw
+samples, and workload parameters are retained by CI. This establishes evidence collection only;
+optimization and regression thresholds remain deferred until stable-runner variance is known.
+
 ## Planned expansion
 
-The suite should grow toward cold and warm startup, idle and active RSS, allocations, context compilation, session resume/fork/compaction, tool dispatch and cancellation, SQLite write amplification, binary size, module startup, and release-artifact smoke tests. Optimization work begins only after a workload identifies a material cost.
+The suite should grow toward idle and active RSS, allocations, context compilation, session
+resume/fork/compaction, tool dispatch cancellation, SQLite write amplification, binary size,
+module startup, and release-artifact smoke tests. Optimization work begins only after a workload
+identifies a material cost.
