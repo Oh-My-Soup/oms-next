@@ -20,6 +20,8 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
 
+# `MACOS_ARM64_RUNNER` is a variable of the organization or the repo with the label of another
+# runner. Without it, GitHub runs this job. The code of a fork always stays on the runners of GitHub.
 jobs:
   format:
     name: Format
@@ -56,7 +58,8 @@ jobs:
           - { name: Linux x64, runner: ubuntu-24.04 }
           - { name: Linux ARM64, runner: ubuntu-24.04-arm }
           - { name: macOS x64, runner: macos-26-intel }
-          - { name: macOS ARM64, runner: macos-26 }
+          - name: macOS ARM64
+            runner: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'macos-26' || vars.MACOS_ARM64_RUNNER || 'macos-26' }}
           - { name: Windows x64, runner: windows-2025 }
           - { name: Windows ARM64, runner: windows-11-arm }
     defaults:
