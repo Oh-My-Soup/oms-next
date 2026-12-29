@@ -215,7 +215,13 @@ pub(super) fn measure_tui_first_frame(
     let reader_thread = thread::spawn(move || {
         let mut chunk = [0_u8; 4096];
         loop {
-            let count = reader.read(&mut chunk).unwrap_or(0);
+            let count = loop {
+                match reader.read(&mut chunk) {
+                    Ok(count) => break count,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break 0,
+                }
+            };
             let mut state = reader_shared
                 .state
                 .lock()

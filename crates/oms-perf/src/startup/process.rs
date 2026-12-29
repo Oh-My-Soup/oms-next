@@ -159,7 +159,7 @@ pub(super) fn capture_reader(
         let mut chunk = [0_u8; 4096];
         loop {
             match reader.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
                 Ok(count) => {
                     let Some(read) = chunk.get(..count) else {
                         break;
@@ -169,6 +169,8 @@ pub(super) fn capture_reader(
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .extend(read);
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
             }
         }
     });

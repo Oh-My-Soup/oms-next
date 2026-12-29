@@ -14,7 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    io::Errno,
+};
 use serde_json::Value;
 
 use super::{
@@ -185,10 +188,15 @@ fn finish_failed_tool_measurement(
     stdout_thread: JoinHandle<()>,
     stderr_thread: JoinHandle<()>,
 ) -> Result<Duration, PerfError> {
-    let status = process.wait_or_kill(Duration::ZERO).map_or_else(
-        |error| format!("already reaped or cleanup failed: {error}"),
-        |value| value.to_string(),
-    );
+    let status = match failure {
+        MilestoneFailure::ChildExited(status) => status.to_string(),
+        MilestoneFailure::ChannelClosed(_) | MilestoneFailure::Deadline => {
+            process.wait_or_kill(Duration::ZERO).map_or_else(
+                |error| format!("cleanup failed: {error}"),
+                |value| value.to_string(),
+            )
+        }
+    };
     let provider_detail = provider.finish().map_or_else(
         |error| error.to_string(),
         |()| "provider completed".to_owned(),
@@ -313,8 +321,11 @@ fn accept_loopback(
         let timeout = Timespec::try_from(remaining.min(ACCEPT_POLL_INTERVAL))
             .map_err(|error| format!("convert provider poll timeout: {error}"))?;
         let mut descriptors = [PollFd::new(listener, PollFlags::IN)];
-        poll(&mut descriptors, Some(&timeout))
-            .map_err(|error| format!("poll provider listener: {error}"))?;
+        match poll(&mut descriptors, Some(&timeout)) {
+            Ok(_) => {}
+            Err(Errno::INTR) => continue,
+            Err(error) => return Err(format!("poll provider listener: {error}")),
+        }
         if !descriptors
             .iter()
             .any(|descriptor| descriptor.revents().intersects(PollFlags::IN))
@@ -322,12 +333,25 @@ fn accept_loopback(
             continue;
         }
         match listener.accept() {
-            Ok((stream, peer)) if peer.ip().is_loopback() => return Ok(stream),
+            Ok((stream, peer)) if peer.ip().is_loopback() => {
+                return configure_loopback_request_socket(stream);
+            }
             Ok((_stream, peer)) => return Err(format!("refused non-loopback peer {peer}")),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
             Err(error) => return Err(format!("accept failed: {error}")),
         }
     }
+}
+
+fn configure_loopback_request_socket(stream: TcpStream) -> Result<TcpStream, String> {
+    stream
+        .set_nonblocking(false)
+        .map_err(|error| format!("configure blocking request socket: {error}"))?;
+    Ok(stream)
 }
 
 fn nonzero_remaining(deadline: Instant, action: &str) -> Result<Duration, String> {
@@ -351,9 +375,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
         if let Some(index) = find_subslice(&bytes, b"\r\n\r\n") {
             break index + 4;
         }
-        let count = stream
-            .read(&mut chunk)
-            .map_err(|error| format!("read request headers: {error}"))?;
+        let count = read_request_bytes(stream, &mut chunk, "read request headers")?;
         if count == 0 {
             return Err("connection ended before HTTP headers".to_owned());
         }
@@ -403,9 +425,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
         return Err(format!("request exceeded {HTTP_LIMIT} bytes"));
     }
     while bytes.len() < header_end + content_length {
-        let count = stream
-            .read(&mut chunk)
-            .map_err(|error| format!("read request body: {error}"))?;
+        let count = read_request_bytes(stream, &mut chunk, "read request body")?;
         if count == 0 {
             return Err("connection ended before HTTP body".to_owned());
         }
@@ -426,6 +446,20 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
         authorization,
         body,
     })
+}
+
+fn read_request_bytes(
+    stream: &mut TcpStream,
+    buffer: &mut [u8],
+    context: &str,
+) -> Result<usize, String> {
+    loop {
+        match stream.read(buffer) {
+            Ok(count) => return Ok(count),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(format!("{context}: {error}")),
+        }
+    }
 }
 
 fn validate_provider_request(request: &HttpRequest, index: usize) -> Result<(), String> {
@@ -490,7 +524,7 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, os::unix::fs::PermissionsExt as _};
+    use std::{fs, os::unix::fs::PermissionsExt as _, thread};
 
     use super::*;
 
@@ -513,6 +547,75 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("tool completion milestone");
         provider.finish().expect("valid protocol");
+    }
+
+    #[test]
+    fn provider_parses_delayed_split_request_from_nonblocking_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let address = listener.local_addr().expect("listener address");
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect(address).expect("connect fake provider");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("client timeout");
+            thread::sleep(Duration::from_millis(25));
+            let body = serde_json::json!({
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "Read benchmark.txt"}],
+                "tools": [{"type": "function", "function": {"name": "read_file"}}]
+            })
+            .to_string();
+            let headers = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {LOCAL_API_KEY}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream
+                .write_all(headers.as_bytes())
+                .expect("write request headers");
+            let split = body.len() / 2;
+            stream
+                .write_all(&body.as_bytes()[..split])
+                .expect("write first body fragment");
+            thread::sleep(Duration::from_millis(25));
+            stream
+                .write_all(&body.as_bytes()[split..])
+                .expect("write second body fragment");
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).expect("read response");
+            assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (stream, peer) = loop {
+            match listener.accept() {
+                Ok(accepted) => break accepted,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "accept timed out");
+                    thread::yield_now();
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        };
+        stream
+            .set_nonblocking(true)
+            .expect("emulate inherited nonblocking mode");
+        let mut stream =
+            configure_loopback_request_socket(stream).expect("configure blocking request socket");
+        assert!(peer.ip().is_loopback());
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("server read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .expect("server write timeout");
+        let request = read_http_request(&mut stream).expect("parse split request");
+        validate_provider_request(&request, 0).expect("validate split request");
+        write_sse_response(&mut stream, tool_call_sse()).expect("write response");
+        drop(stream);
+        client.join().expect("client thread");
     }
 
     #[test]
