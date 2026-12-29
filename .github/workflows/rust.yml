@@ -21,6 +21,116 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  compatibility:
+    name: oms-next compatibility
+    if: github.event_name == 'pull_request' && github.event.repository.name != 'oms-next'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Create isolated checkout root
+        run: |
+          root="$(mktemp -d "${RUNNER_TEMP:?}/oms-compatibility.XXXXXX")"
+          printf 'COMPATIBILITY_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
+
+      - name: Check out the reusable workflow revision
+        env:
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          retry() {
+            local delay status
+            for delay in 5 15 45 ""; do
+              status=0
+              "$@" || status=$?
+              if ((status == 0)) || [[ -z "$delay" ]]; then return "$status"; fi
+              sleep "$delay"
+            done
+          }
+
+          path="$COMPATIBILITY_ROOT/oms-next"
+          git init --quiet "$path"
+          git -C "$path" remote add origin "https://github.com/$WORKFLOW_REPOSITORY.git"
+          retry git -C "$path" fetch --quiet --depth=1 origin "$WORKFLOW_SHA"
+          git -C "$path" checkout --quiet --detach "$WORKFLOW_SHA"
+          head="$(git -C "$path" rev-parse --verify HEAD)"
+          [[ "$head" == "$WORKFLOW_SHA" ]]
+
+      - name: Detect revision-lock membership
+        id: membership
+        env:
+          CANDIDATE_NAME: ${{ github.event.repository.name }}
+        run: |
+          cd "$COMPATIBILITY_ROOT/oms-next"
+          scripts/revisions.sh member "$CANDIDATE_NAME" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Check out the pull request candidate
+        if: steps.membership.outputs.member == 'true'
+        env:
+          CANDIDATE_NAME: ${{ github.event.repository.name }}
+          CANDIDATE_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          retry() {
+            local delay status
+            for delay in 5 15 45 ""; do
+              status=0
+              "$@" || status=$?
+              if ((status == 0)) || [[ -z "$delay" ]]; then return "$status"; fi
+              sleep "$delay"
+            done
+          }
+
+          path="$COMPATIBILITY_ROOT/$CANDIDATE_NAME"
+          git init --quiet "$path"
+          git -C "$path" remote add origin "https://github.com/$CANDIDATE_REPOSITORY.git"
+          retry git -C "$path" fetch --quiet --depth=1 origin "$CANDIDATE_SHA"
+          git -C "$path" checkout --quiet --detach "$CANDIDATE_SHA"
+          head="$(git -C "$path" rev-parse --verify HEAD)"
+          [[ "$head" == "$CANDIDATE_SHA" ]]
+
+      - name: Materialize the candidate-substituted revision set
+        if: steps.membership.outputs.member == 'true'
+        env:
+          CANDIDATE_NAME: ${{ github.event.repository.name }}
+          CANDIDATE_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          cd "$COMPATIBILITY_ROOT/oms-next"
+          printf 'workflow=%s@%s\n' "$WORKFLOW_REPOSITORY" "$WORKFLOW_SHA"
+          printf 'candidate=%s@%s\n' "$CANDIDATE_REPOSITORY" "$CANDIDATE_SHA"
+          revision_set="$(scripts/revisions.sh candidate "$CANDIDATE_NAME" "$CANDIDATE_SHA")"
+          printf 'revision-set=%s\n' "$revision_set"
+          scripts/revisions.sh checkout-candidate \
+            "$CANDIDATE_NAME" "$CANDIDATE_SHA" "$COMPATIBILITY_ROOT"
+
+      - name: Install Rust
+        if: steps.membership.outputs.member == 'true'
+        run: |
+          cd "$COMPATIBILITY_ROOT/oms-next"
+          rustup toolchain install --profile minimal
+
+      - name: Check integrated workspace
+        if: steps.membership.outputs.member == 'true'
+        run: |
+          cd "$COMPATIBILITY_ROOT/oms-next"
+          # Candidate manifest deltas intentionally resolve only in the disposable
+          # $COMPATIBILITY_ROOT overlay; ordinary oms-next CI and release builds stay locked.
+          cargo check --workspace --all-targets --all-features
+
+      - name: Remove isolated checkouts
+        if: always()
+        run: |
+          if [[ -n "${COMPATIBILITY_ROOT:-}" ]]; then
+            rm -rf -- "$COMPATIBILITY_ROOT"
+          fi
+
   format:
     name: Format
     runs-on: ubuntu-24.04
