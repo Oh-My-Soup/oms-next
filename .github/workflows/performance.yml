@@ -46,13 +46,22 @@ jobs:
           cache: "false"
           siblings: ${{ needs.revisions.outputs.siblings }}
 
-      - name: Run deterministic smoke benchmark
+      - name: Build release benchmark and measured binary
         env:
           OMS_GIT_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           export OMS_REVISION_LOCK_SHA256
           OMS_REVISION_LOCK_SHA256="$(sha256sum oms-revisions.lock | awk '{print $1}')"
-          cargo run --locked --release -p oms-perf -- \
+          cargo build --locked --release --features preset-openai --bin oms-next
+          cargo build --locked --release -p oms-perf
+
+      - name: Run deterministic core smoke benchmark
+        env:
+          OMS_GIT_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          export OMS_REVISION_LOCK_SHA256
+          OMS_REVISION_LOCK_SHA256="$(sha256sum oms-revisions.lock | awk '{print $1}')"
+          target/release/oms-perf \
             --format json --warmup 1 --iterations 5 > perf-result.json
           jq -e --arg lock "$OMS_REVISION_LOCK_SHA256" '
             .schema_version == "oms-perf/v1" and
@@ -62,10 +71,43 @@ jobs:
             all(.cases[]; .measured_iterations == 5 and (.timing.samples_ns | length == 5))
           ' perf-result.json >/dev/null
 
+      - name: Run actual release startup smoke benchmark
+        env:
+          OMS_GIT_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          export OMS_REVISION_LOCK_SHA256
+          OMS_REVISION_LOCK_SHA256="$(sha256sum oms-revisions.lock | awk '{print $1}')"
+          target/release/oms-perf startup \
+            --oms-binary target/release/oms-next \
+            --format json --warmup 1 --iterations 3 --timeout-secs 20 \
+            > startup-perf-result.json
+          jq -e --arg lock "$OMS_REVISION_LOCK_SHA256" '
+            .schema_version == "oms-perf/v1" and
+            .suite.id == "oms-release-startup" and
+            .build.revision_lock_sha256 == $lock and
+            (.cases | map(.id) | sort) == ([
+              "startup.cold_tui.first_frame.v1",
+              "startup.first_local_tool_call.completed.v1",
+              "startup.warm_tui.first_frame.v1"
+            ] | sort) and
+            all(.cases[];
+              .measured_iterations == 3 and
+              (.timing.samples_ns | length == 3) and
+              (.parameters.timeout_ms == 20000) and
+              (.parameters.milestone | type == "string") and
+              (.parameters | has("binary_sha256") | not) and
+              (if .id == "startup.first_local_tool_call.completed.v1"
+               then (.parameters | has("pty_columns") | not)
+               else .parameters.pty_columns == 120
+               end)
+            )
+          ' startup-perf-result.json >/dev/null
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: oms-perf-${{ runner.os }}-${{ runner.arch }}
           path: |
             oms-next/perf-result.json
+            oms-next/startup-perf-result.json
             oms-next/oms-revisions.lock
           if-no-files-found: error

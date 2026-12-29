@@ -2548,9 +2548,11 @@ dependencies = [
  "oms-redaction-kernel",
  "oms-sdk",
  "oms-storage-sqlite",
+ "rustix 1.1.7",
  "semver",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
 ]
