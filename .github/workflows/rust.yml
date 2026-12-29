@@ -120,7 +120,9 @@ jobs:
         if: steps.membership.outputs.member == 'true'
         run: |
           cd "$COMPATIBILITY_ROOT/oms-next"
-          cargo check --locked --workspace --all-targets --all-features
+          # Candidate manifest deltas intentionally resolve only in the disposable
+          # $COMPATIBILITY_ROOT overlay; ordinary oms-next CI and release builds stay locked.
+          cargo check --workspace --all-targets --all-features
 
       - name: Remove isolated checkouts
         if: always()

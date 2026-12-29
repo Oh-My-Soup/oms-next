@@ -174,6 +174,28 @@ if grep -F "unbound variable" "$OUTPUT" >/dev/null; then
   fail "empty created-path cleanup triggered an unbound-variable diagnostic"
 fi
 
+readonly RUST_WORKFLOW="$SOURCE_ROOT/.github/workflows/rust.yml"
+readonly SETUP_ACTION="$SOURCE_ROOT/.github/actions/setup/action.yml"
+readonly RELEASE_WORKFLOW="$SOURCE_ROOT/.github/workflows/release.yml"
+compatibility_job="$(sed -n '/^  compatibility:/,/^  format:/p' "$RUST_WORKFLOW")"
+ordinary_jobs="$(sed -n '/^  format:/,$p' "$RUST_WORKFLOW")"
+[[ "$compatibility_job" == *'cargo check --workspace --all-targets --all-features'* ]] ||
+  fail "compatibility did not allow candidate manifest resolution"
+[[ "$compatibility_job" != *'cargo check --locked'* ]] ||
+  fail "compatibility unexpectedly required the source lock after candidate substitution"
+[[ "$compatibility_job" == *'$COMPATIBILITY_ROOT overlay; ordinary oms-next CI and release builds stay locked.'* ]] ||
+  fail "compatibility lock exemption was not limited to the disposable overlay"
+grep -F 'if [ -f Cargo.lock ]; then echo "LOCKED=--locked" >> "$GITHUB_ENV"; fi' \
+  "$SETUP_ACTION" >/dev/null ||
+  fail "ordinary shared CI no longer enables fail-closed Cargo locking"
+[[ "$ordinary_jobs" == *'cargo clippy $LOCKED --workspace --all-targets'* ]] ||
+  fail "ordinary shared lint no longer honors Cargo locking"
+[[ "$ordinary_jobs" == *'cargo test $LOCKED --workspace --all-features --no-fail-fast'* ]] ||
+  fail "ordinary shared tests no longer honor Cargo locking"
+grep -F 'cargo build --locked --release --features full --target "$TARGET"' \
+  "$RELEASE_WORKFLOW" >/dev/null ||
+  fail "ordinary release builds no longer fail closed on stale lock state"
+
 
 readonly SYNTHETIC_REVISION="1111111111111111111111111111111111111111"
 candidate_output="$("$SCRIPT" candidate oms-engine "$SYNTHETIC_REVISION")"
@@ -353,11 +375,23 @@ expect_failure "oms-auth: refusing pre-existing checkout at $SECOND_REVISION; ex
   fail "wrong pre-existing sibling failure cloned another repository"
 
 readonly ATOMIC_ROOT="$TMP/atomic-checkouts"
-mkdir "$ATOMIC_ROOT"
+readonly EXHAUSTION_BIN="$TMP/exhaustion-bin"
+readonly EXHAUSTION_SLEEP_LOG="$TMP/exhaustion-sleep.log"
+mkdir "$ATOMIC_ROOT" "$EXHAUSTION_BIN"
+cat >"$EXHAUSTION_BIN/sleep" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$1" >>"$EXHAUSTION_SLEEP_LOG"
+EOF
+chmod +x "$EXHAUSTION_BIN/sleep"
 clone_revision oms-a2a "$SECOND_REVISION" "$ATOMIC_ROOT"
 rm "$REMOTES/oms-context-discovery.git"
 expect_failure "oms-context-discovery: unable to fetch exact candidate-set revision" \
+  env PATH="$EXHAUSTION_BIN:$PATH" EXHAUSTION_SLEEP_LOG="$EXHAUSTION_SLEEP_LOG" \
   "$SCRIPT" checkout-candidate oms-a2a "$SECOND_REVISION" "$ATOMIC_ROOT"
+printf '5\n15\n45\n' >"$TMP/expected-exhaustion-sleeps"
+cmp "$TMP/expected-exhaustion-sleeps" "$EXHAUSTION_SLEEP_LOG" >/dev/null ||
+  fail "exhausted fetch did not use the 5/15/45 retry schedule"
 [[ ! -e "$ATOMIC_ROOT/oms-auth" ]] || fail "failed candidate checkout retained an earlier cloned sibling"
 [[ "$(git -C "$ATOMIC_ROOT/oms-a2a" rev-parse HEAD)" == "$SECOND_REVISION" ]] ||
   fail "failed candidate checkout modified the candidate"

@@ -52,6 +52,8 @@ Each module pull request that calls the shared Rust workflow gets one `oms-next 
 
 Compatibility always runs on GitHub-hosted `ubuntu-24.04`. Every repository is staged under a unique directory in `$RUNNER_TEMP`, and an unconditional final step removes that directory after success, failure, or a non-member skip. The job has read-only repository permission, persists no checkout credentials, and executes no candidate build code until the repository name, full commit ID, candidate checkout, and complete sibling set have been validated.
 
+The integrated Cargo check is the sole lock-command exemption. A candidate may change its manifest relative to the revision recorded in `Cargo.lock`, so compatibility intentionally lets Cargo resolve that delta inside the disposable `$COMPATIBILITY_ROOT` overlay. The resulting lock state is deleted with the overlay and is never used as release input. All ordinary `oms-next` CI and release commands remain locked and fail closed when their checked-in lock state is stale.
+
 Normal `oms-next` integration and release runs continue to use the immutable locked source set. The ordinary focused module jobs may select coordinated same-named organization branches, but the centralized compatibility job never does: it accepts one exact candidate commit and uses locked commits for every sibling.
 
 Module repositories continue to own focused CI against their declared path dependencies and do not embed `oms-next` lock revisions in generated workflows. `oms-next` owns the compatibility lock, candidate-substitution checks, and full assembly/release evidence. A lock advance therefore changes one integration file instead of rewriting workflows across the organization.
