@@ -16,13 +16,13 @@ use crate::PerfError;
 const REAP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const TERMINATE_GRACE: Duration = Duration::from_millis(250);
 
-pub(super) struct ProcessTree {
+pub(crate) struct ProcessTree {
     child: Option<Child>,
     process_group: Pid,
 }
 
 impl ProcessTree {
-    pub(super) fn new(child: Child) -> Self {
+    pub(crate) fn new(child: Child) -> Self {
         let process_group = Pid::from_child(&child);
         Self {
             child: Some(child),
@@ -30,14 +30,25 @@ impl ProcessTree {
         }
     }
 
-    pub(super) fn child_mut(&mut self) -> Result<&mut Child, PerfError> {
+    pub(crate) fn child_mut(&mut self) -> Result<&mut Child, PerfError> {
         self.child.as_mut().ok_or_else(|| PerfError::Workload {
             context: "access oms-next process",
             detail: "process was already reaped".to_owned(),
         })
     }
 
-    pub(super) fn try_wait(&mut self) -> Result<Option<ExitStatus>, PerfError> {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn pid(&self) -> Result<u32, PerfError> {
+        self.child
+            .as_ref()
+            .map(Child::id)
+            .ok_or_else(|| PerfError::Workload {
+                context: "identify oms-next process",
+                detail: "process was already reaped".to_owned(),
+            })
+    }
+
+    pub(crate) fn try_wait(&mut self) -> Result<Option<ExitStatus>, PerfError> {
         let Some(child) = self.child.as_mut() else {
             return Ok(None);
         };
@@ -50,7 +61,7 @@ impl ProcessTree {
         Ok(status)
     }
 
-    pub(super) fn wait_or_kill(&mut self, grace: Duration) -> Result<ExitStatus, PerfError> {
+    pub(crate) fn wait_or_kill(&mut self, grace: Duration) -> Result<ExitStatus, PerfError> {
         if self.child.is_none() {
             return Err(PerfError::Workload {
                 context: "wait for oms-next process",

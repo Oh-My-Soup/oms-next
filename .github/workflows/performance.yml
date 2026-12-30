@@ -52,7 +52,7 @@ jobs:
         run: |
           export OMS_REVISION_LOCK_SHA256
           OMS_REVISION_LOCK_SHA256="$(sha256sum oms-revisions.lock | awk '{print $1}')"
-          cargo build --locked --release --features preset-openai --bin oms-next
+          cargo build --locked --release --features preset-openai,mesh --bin oms-next
           cargo build --locked --release -p oms-perf
 
       - name: Run deterministic core smoke benchmark
@@ -103,11 +103,49 @@ jobs:
             )
           ' startup-perf-result.json >/dev/null
 
+      - name: Run actual release process-tree memory smoke benchmark
+        env:
+          OMS_GIT_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          export OMS_REVISION_LOCK_SHA256
+          OMS_REVISION_LOCK_SHA256="$(sha256sum oms-revisions.lock | awk '{print $1}')"
+          target/release/oms-perf memory \
+            --oms-binary target/release/oms-next \
+            --format json --warmup 0 --iterations 1 \
+            --turns 2 --subagents 1 --timeout-secs 60 \
+            > memory-perf-result.json
+          jq -e --arg lock "$OMS_REVISION_LOCK_SHA256" '
+            .schema_version == "oms-perf-memory/v1" and
+            .suite.id == "oms-release-memory" and
+            .build.revision_lock_sha256 == $lock and
+            .measurement.support == "supported" and
+            .measurement.unit == "bytes" and
+            (.cases | map(.id) | sort) == ([
+              "memory.active_session.rss.v1",
+              "memory.idle_tui.rss.v1",
+              "memory.long_session.rss_growth.v1",
+              "memory.subagents.rss_curve.v1"
+            ] | sort) and
+            all(.cases[];
+              .measured_iterations == 1 and
+              (.iterations | length == 1) and
+              all(.iterations[].checkpoints[];
+                .rss_bytes > 0 and .process_count > 0
+              ) and
+              all(.summaries[]; .count == 1)
+            ) and
+            (.cases[] | select(.id == "memory.long_session.rss_growth.v1")
+              | .iterations[0].checkpoints | map(.coordinate.value)) == [0, 1, 2] and
+            (.cases[] | select(.id == "memory.subagents.rss_curve.v1")
+              | .iterations[0].checkpoints | map(.coordinate.value)) == [0, 1]
+          ' memory-perf-result.json >/dev/null
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: oms-perf-${{ runner.os }}-${{ runner.arch }}
           path: |
             oms-next/perf-result.json
             oms-next/startup-perf-result.json
+            oms-next/memory-perf-result.json
             oms-next/oms-revisions.lock
           if-no-files-found: error

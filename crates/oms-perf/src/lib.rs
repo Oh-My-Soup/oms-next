@@ -3,6 +3,7 @@
 
 mod compare;
 mod error;
+mod memory;
 mod schema;
 mod startup;
 mod workloads;
@@ -13,6 +14,15 @@ pub use compare::{
     CaseComparison, ComparisonBudget, ComparisonReport, ComparisonStatus, compare_results,
 };
 pub use error::PerfError;
+pub use memory::{
+    CASE_ACTIVE_SESSION_RSS, CASE_IDLE_TUI_RSS, CASE_LONG_SESSION_RSS_GROWTH,
+    CASE_SUBAGENTS_RSS_CURVE, MEMORY_MAX_ITERATIONS, MEMORY_MAX_SUBAGENTS, MEMORY_MAX_TIMEOUT_SECS,
+    MEMORY_MAX_TURNS, MEMORY_MAX_WARMUP_ITERATIONS, MEMORY_RESULT_SCHEMA_VERSION, MEMORY_SUITE_ID,
+    MEMORY_SUITE_VERSION, MemoryBenchmarkResult, MemoryCaseResult, MemoryCheckpointSample,
+    MemoryCheckpointSummary, MemoryConfig, MemoryCoordinate, MemoryIterationResult,
+    MemoryMeasurement, MemorySuiteParameters, MemorySupport, run_memory_suite,
+    summarize_memory_iterations,
+};
 pub use schema::{
     BenchmarkResult, BuildMetadata, CaseResult, MetricSupport, OptionalResourceMetric,
     ProcessMetadata, RESULT_SCHEMA_VERSION, ResourceMetrics, SUITE_ID, SUITE_VERSION,

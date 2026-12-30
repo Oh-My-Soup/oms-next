@@ -20,9 +20,9 @@ pub struct StartupConfig {
 }
 
 #[cfg(unix)]
-mod fixture;
+pub(crate) mod fixture;
 #[cfg(unix)]
-mod process;
+pub(crate) mod process;
 #[cfg(unix)]
 mod provider;
 #[cfg(unix)]
@@ -46,8 +46,8 @@ mod unix {
     const CAPTURE_LIMIT: usize = 64 * 1024;
 
     #[derive(Debug, Clone)]
-    pub(super) struct BinaryIdentity {
-        pub(super) path: std::path::PathBuf,
+    pub(crate) struct BinaryIdentity {
+        pub(crate) path: std::path::PathBuf,
     }
 
     struct StartupCaseSpec<'a> {

@@ -10,17 +10,17 @@ const TOOL_FILE: &str = "benchmark.txt";
 const TOOL_CONTENT: &str = "oms-perf-local-tool-ok";
 const WARM_CONFIG: &[u8] = b"theme = \"amethyst\"\ncomposer_shape = \"box\"\n";
 
-pub(super) struct StartupFixture {
+pub(crate) struct StartupFixture {
     _root: TempDir,
     home: PathBuf,
     config_home: PathBuf,
     data_home: PathBuf,
-    pub(super) workspace: PathBuf,
-    pub(super) data_dir: PathBuf,
+    pub(crate) workspace: PathBuf,
+    pub(crate) data_dir: PathBuf,
 }
 
 impl StartupFixture {
-    pub(super) fn new(label: &str) -> Result<Self, PerfError> {
+    pub(crate) fn new(label: &str) -> Result<Self, PerfError> {
         let root = tempfile::Builder::new()
             .prefix(&format!("oms-perf-{label}-"))
             .tempdir()
@@ -76,7 +76,7 @@ impl StartupFixture {
         Ok(())
     }
 
-    pub(super) fn isolate(&self, command: &mut Command) {
+    pub(crate) fn isolate(&self, command: &mut Command) {
         command
             .env_clear()
             .env("HOME", &self.home)
