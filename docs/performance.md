@@ -85,7 +85,21 @@ Every checkpoint sums `Rss` from `/proc/<pid>/smaps_rollup` across a stable, ide
 
 The provider is loopback-only and validates the deterministic request sequence. The idle and initial active PTY gates require their rendered startup milestones. Each long-session checkpoint requires its unique response sentinel and the corresponding durable main-session message count; each subagent checkpoint requires the unique finished-agent completion sentinel and a distinct durable subagent session with a completed exchange. One absolute deadline covers each process iteration, and every exit path reaps the process group and joins its bounded provider and reader threads.
 
-RSS curves are not allocation counts, leak rates, or per-component attribution. In particular, a resident-subagent curve must not be reduced to a scalar “bytes per subagent.” Exact allocation work requires a separate instrumented worker and must distinguish Rust global-allocator requests from native allocations such as bundled SQLite.
+RSS curves are not allocation counts, leak rates, or per-component attribution. In particular, a resident-subagent curve must not be reduced to a scalar “bytes per subagent.” Allocation evidence is collected separately because Rust allocator counters and process RSS answer different questions.
+
+The allocation suite runs each measured operation in a fresh dedicated worker so `stats_alloc` never perturbs timing or RSS cases:
+
+```bash
+cargo build --release -p oms-perf
+target/release/oms-perf allocations \
+  --worker target/release/oms-perf-alloc-worker \
+  --format json --iterations 20 --timeout-secs 60 \
+  > allocation-perf-result.json
+```
+
+`oms-perf-allocation/v1` records raw allocator calls and requested byte counts for `PromptPlanner::plan_for_session`, `SessionStore::load_transcript`, one real streamed `SessionCoordinator::run_turn`, and one real trusted-static-tool `SessionCoordinator::run_turn`. Each worker primes its runtime and fixture, measures exactly one named operation, keeps the output alive through the allocator snapshot, verifies deterministic semantic evidence, and serializes only after measurement. The parent applies a single deadline, bounded 64 KiB stdout/stderr capture, process-tree cleanup, exact case filtering, protocol validation, and checksum consistency across fresh workers.
+
+These values are Rust global-allocator requests observed by `stats_alloc 0.1.10` over `std::alloc::System`, not heap residency, peak memory, bytes copied, or total process allocations. They include allocations from every Rust thread active during the operation and exclude native allocations that bypass Rust’s global allocator, including bundled SQLite internals. Instrumented timing is invalid and is deliberately absent. Allocation evidence remains informational until stable runners establish variance.
 
 Comparison uses two result files and explicit relative or absolute budgets. It reports regressions, improvements, unchanged metrics, missing metrics, and incompatible workloads separately.
 

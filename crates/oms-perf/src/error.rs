@@ -94,6 +94,62 @@ pub enum PerfError {
         source: Box<dyn Error + Send + Sync>,
     },
 
+    #[error(
+        "allocation timeout must be a whole number of seconds between 1 and {max_seconds}, got {milliseconds} ms"
+    )]
+    InvalidAllocationTimeout { milliseconds: u64, max_seconds: u64 },
+
+    #[error("failed to spawn allocation worker {} for '{case}': {source}", worker.display())]
+    AllocationWorkerSpawn {
+        worker: PathBuf,
+        case: String,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("failed to wait for allocation worker for '{case}': {source}")]
+    AllocationWorkerWait {
+        case: String,
+        #[source]
+        source: io::Error,
+    },
+
+    #[error("allocation worker {stream} for '{case}' exceeds the {max_bytes}-byte capture limit")]
+    AllocationWorkerOutputTooLarge {
+        case: String,
+        stream: &'static str,
+        max_bytes: usize,
+    },
+
+    #[error(
+        "allocation worker for '{case}' exceeded its {timeout_seconds}-second timeout and was reaped"
+    )]
+    AllocationWorkerTimeout { case: String, timeout_seconds: u64 },
+
+    #[error("allocation worker for '{case}' exited with {status}: {stderr}")]
+    AllocationWorkerExit {
+        case: String,
+        status: String,
+        stderr: String,
+    },
+
+    #[error("allocation worker for '{case}' returned malformed JSON: {source}")]
+    AllocationWorkerJson {
+        case: String,
+        #[source]
+        source: serde_json::Error,
+    },
+
+    #[error("allocation worker protocol violation for '{case}': {detail}")]
+    AllocationWorkerProtocol { case: String, detail: String },
+
+    #[error("allocation semantic checksum changed for '{case}': expected {expected}, got {actual}")]
+    AllocationChecksumMismatch {
+        case: String,
+        expected: String,
+        actual: String,
+    },
+
     #[error("{context}: {detail}")]
     Workload {
         context: &'static str,
