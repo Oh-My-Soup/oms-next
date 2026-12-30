@@ -117,7 +117,7 @@ fn serve(
         })?;
         let request = read_request(&mut stream, deadline)?;
         validate_request(&request, expectation, index)?;
-        write_response(&mut stream, &expectation.response)?;
+        write_response(&mut stream, &expectation.response, deadline)?;
     }
     Ok(())
 }
@@ -181,7 +181,7 @@ fn read_request(stream: &mut TcpStream, deadline: Instant) -> Result<HttpRequest
         if let Some(index) = find_subslice(&bytes, b"\r\n\r\n") {
             break index + 4;
         }
-        read_more(stream, &mut bytes, &mut chunk, "request headers")?;
+        read_more(stream, &mut bytes, &mut chunk, deadline, "request headers")?;
     };
     let headers = std::str::from_utf8(
         bytes
@@ -236,7 +236,7 @@ fn read_request(stream: &mut TcpStream, deadline: Instant) -> Result<HttpRequest
         return Err(format!("request exceeded {HTTP_REQUEST_LIMIT} bytes"));
     }
     while bytes.len() < total {
-        read_more(stream, &mut bytes, &mut chunk, "request body")?;
+        read_more(stream, &mut bytes, &mut chunk, deadline, "request body")?;
     }
     let body = serde_json::from_slice(
         bytes
@@ -255,9 +255,17 @@ fn read_more(
     stream: &mut TcpStream,
     bytes: &mut Vec<u8>,
     chunk: &mut [u8],
+    deadline: Instant,
     part: &str,
 ) -> Result<(), String> {
     let count = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("deadline expired while reading provider {part}"));
+        }
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(|error| format!("set provider {part} timeout: {error}"))?;
         match stream.read(chunk) {
             Ok(count) => break count,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -319,7 +327,14 @@ fn validate_request(
     Ok(())
 }
 
-fn write_response(stream: &mut TcpStream, text: &str) -> Result<(), String> {
+fn write_response(stream: &mut TcpStream, text: &str, deadline: Instant) -> Result<(), String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("deadline expired before writing provider response".to_owned());
+    }
+    stream
+        .set_write_timeout(Some(remaining))
+        .map_err(|error| format!("set provider response timeout: {error}"))?;
     let content =
         serde_json::to_string(text).map_err(|error| format!("encode response text: {error}"))?;
     let body = format!(
@@ -438,5 +453,24 @@ mod tests {
         let error = read_request(&mut stream, Instant::now() + Duration::from_secs(1)).unwrap_err();
         assert!(error.contains("exceeded"));
         client.join().expect("client");
+    }
+
+    #[test]
+    fn request_reader_checks_absolute_deadline_before_each_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        let address = listener.local_addr().expect("address");
+        let _client = TcpStream::connect(address).expect("connect");
+        let (mut server, _) = listener.accept().expect("accept");
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 1];
+        let error = read_more(
+            &mut server,
+            &mut bytes,
+            &mut chunk,
+            Instant::now(),
+            "test bytes",
+        )
+        .expect_err("expired absolute deadline must fail before reading");
+        assert!(error.contains("deadline expired"));
     }
 }

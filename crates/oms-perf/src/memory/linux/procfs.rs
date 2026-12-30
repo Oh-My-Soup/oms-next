@@ -145,34 +145,41 @@ fn discover_tree(
 
 fn read_stat(proc_root: &Path, pid: u32) -> Result<ProcessStat, String> {
     let path = proc_root.join(pid.to_string()).join("stat");
-    let text =
-        fs::read_to_string(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
-    parse_stat(&text).map_err(|problem| format!("parse {}: {problem}", path.display()))
+    let bytes = fs::read(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    parse_stat(&bytes).map_err(|problem| format!("parse {}: {problem}", path.display()))
 }
 
-fn parse_stat(text: &str) -> Result<ProcessStat, String> {
-    let open = text
-        .find('(')
+fn parse_stat(bytes: &[u8]) -> Result<ProcessStat, String> {
+    let open = bytes
+        .iter()
+        .position(|byte| *byte == b'(')
         .ok_or_else(|| "missing command opening parenthesis".to_owned())?;
-    let close = text
-        .rfind(')')
+    let close = bytes
+        .iter()
+        .rposition(|byte| *byte == b')')
         .ok_or_else(|| "missing command closing parenthesis".to_owned())?;
     if close <= open {
         return Err("invalid command parentheses".to_owned());
     }
-    let pid = text
-        .get(..open)
-        .ok_or_else(|| "PID field is not on a UTF-8 boundary".to_owned())?
-        .trim()
-        .parse::<u32>()
-        .map_err(|error| format!("invalid PID: {error}"))?;
+    let pid = std::str::from_utf8(
+        bytes
+            .get(..open)
+            .ok_or_else(|| "missing PID bytes".to_owned())?,
+    )
+    .map_err(|error| format!("PID field was not UTF-8: {error}"))?
+    .trim()
+    .parse::<u32>()
+    .map_err(|error| format!("invalid PID: {error}"))?;
     let fields_start = close
         .checked_add(1)
         .ok_or_else(|| "command closing offset overflowed".to_owned())?;
-    let mut fields = text
-        .get(fields_start..)
-        .ok_or_else(|| "stat fields are not on a UTF-8 boundary".to_owned())?
-        .split_whitespace();
+    let fields = std::str::from_utf8(
+        bytes
+            .get(fields_start..)
+            .ok_or_else(|| "missing stat field bytes".to_owned())?,
+    )
+    .map_err(|error| format!("stat fields were not UTF-8: {error}"))?;
+    let mut fields = fields.split_whitespace();
     let parent_pid = fields
         .nth(1)
         .ok_or_else(|| "missing parent PID field".to_owned())?
@@ -259,7 +266,7 @@ mod tests {
 
     #[test]
     fn proc_parsers_handle_parentheses_units_and_overflow() {
-        let parsed = parse_stat(&stat(12, "odd ) name", 7, 99)).expect("stat");
+        let parsed = parse_stat(stat(12, "odd ) name", 7, 99).as_bytes()).expect("stat");
         assert_eq!(parsed.identity.pid, 12);
         assert_eq!(parsed.parent_pid, 7);
         assert_eq!(parsed.identity.start_time_ticks, 99);
@@ -267,6 +274,18 @@ mod tests {
         assert!(parse_smaps_rollup("Rss: 7 MB\n").is_err());
         assert!(parse_smaps_rollup(&format!("Rss: {} kB\n", u64::MAX)).is_err());
         assert!(parse_smaps_rollup("Rss: 1 kB\nRss: 2 kB\n").is_err());
+        let mut invalid_comm = stat(12, "bad-name", 7, 99).into_bytes();
+        let open = invalid_comm
+            .iter()
+            .position(|byte| *byte == b'(')
+            .expect("command opener");
+        *invalid_comm
+            .get_mut(open.saturating_add(1))
+            .expect("command byte") = 0xff;
+        let parsed = parse_stat(&invalid_comm).expect("non-UTF-8 command name is ignored");
+        assert_eq!(parsed.identity.pid, 12);
+        assert_eq!(parsed.parent_pid, 7);
+        assert_eq!(parsed.identity.start_time_ticks, 99);
     }
 
     #[test]
