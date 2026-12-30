@@ -8,9 +8,12 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
-    time::Instant,
+    thread,
+    time::{Duration, Instant},
 };
 
+use oms_contracts::SessionId;
+use oms_storage_sqlite::{SessionListItem, SqliteSessionStore};
 use procfs::ProcessTreeRss;
 use provider::{ExpectedRequest, MemoryProvider};
 use pty::TuiSession;
@@ -174,8 +177,8 @@ fn case_parameters(config: &MemoryConfig, case_id: &str) -> BTreeMap<String, ser
                 serde_json::json!(long_checkpoints(config.turns)),
             );
             parameters.insert(
-                "post_response_model_footer".to_owned(),
-                serde_json::json!(ACTIVE_MARKER),
+                "persisted_main_message_count_required".to_owned(),
+                serde_json::json!(true),
             );
         }
         CASE_SUBAGENTS_RSS_CURVE => {
@@ -185,7 +188,7 @@ fn case_parameters(config: &MemoryConfig, case_id: &str) -> BTreeMap<String, ser
             );
             parameters.insert("mesh_required".to_owned(), serde_json::json!(true));
             parameters.insert(
-                "post_finish_completion_sentinel".to_owned(),
+                "persisted_subagent_session_required".to_owned(),
                 serde_json::json!(true),
             );
         }
@@ -249,6 +252,8 @@ fn long_iteration(
     let mut session = TuiSession::spawn(binary, &fixture, Some(provider.endpoint()), "none")?;
     let collector = ProcessTreeRss::new(session.pid()?)?;
     session.wait_for_frame(0, ACTIVE_MARKER, deadline, "wait for long-session runtime")?;
+    let store = open_active_store(&fixture)?;
+    let main_session_id = single_active_session(&store)?;
 
     let checkpoints: BTreeSet<_> = long_checkpoints(turns).into_iter().collect();
     let mut samples = vec![sample(&collector, "turn", 0)?];
@@ -258,9 +263,26 @@ fn long_iteration(
         let response_marker = long_response_marker(turn);
         session.wait_for_markers(
             mark,
-            &[response_marker.as_bytes(), ACTIVE_MARKER.as_bytes()],
+            &[response_marker.as_bytes()],
             deadline,
-            "wait for long-session response and model footer",
+            "wait for long-session response sentinel",
+        )?;
+        let expected_messages =
+            u64::from(turn)
+                .checked_mul(2)
+                .ok_or_else(|| PerfError::Workload {
+                    context: "calculate long-session message checkpoint",
+                    detail: "message count overflowed".to_owned(),
+                })?;
+        wait_for_session_state(
+            &store,
+            deadline,
+            "wait for long-session persistence",
+            |sessions| {
+                sessions.iter().any(|item| {
+                    item.session_id == main_session_id && item.message_count >= expected_messages
+                })
+            },
         )?;
         if checkpoints.contains(&turn) {
             samples.push(sample(&collector, "turn", turn)?);
@@ -287,6 +309,8 @@ fn subagent_iteration(
     let mut session = TuiSession::spawn(binary, &fixture, Some(provider.endpoint()), "mesh")?;
     let collector = ProcessTreeRss::new(session.pid()?)?;
     session.wait_for_frame(0, ACTIVE_MARKER, deadline, "wait for subagent runtime")?;
+    let store = open_active_store(&fixture)?;
+    let main_session_id = single_active_session(&store)?;
 
     let mut samples = vec![sample(&collector, "resident_agents", 0)?];
     for number in 1..=subagents {
@@ -301,11 +325,77 @@ fn subagent_iteration(
             deadline,
             "wait for resident subagent completion sentinel",
         )?;
+        wait_for_session_state(
+            &store,
+            deadline,
+            "wait for resident subagent persistence",
+            |sessions| {
+                sessions
+                    .iter()
+                    .filter(|item| item.session_id != main_session_id && item.message_count >= 2)
+                    .count()
+                    >= usize::try_from(number).unwrap_or(usize::MAX)
+            },
+        )?;
         samples.push(sample(&collector, "resident_agents", number)?);
     }
     session.shutdown(deadline)?;
     provider.finish()?;
     Ok(samples)
+}
+
+fn open_active_store(fixture: &StartupFixture) -> Result<SqliteSessionStore, PerfError> {
+    SqliteSessionStore::open(fixture.data_dir.join("sessions.sqlite"))
+        .map_err(|source| PerfError::operation("open memory benchmark session store", source))
+}
+
+fn single_active_session(store: &SqliteSessionStore) -> Result<SessionId, PerfError> {
+    let sessions = store
+        .list_sessions(2, 0)
+        .map_err(|source| PerfError::operation("list initial memory benchmark session", source))?;
+    match sessions.as_slice() {
+        [session] => Ok(session.session_id),
+        _ => Err(PerfError::Workload {
+            context: "identify active memory benchmark session",
+            detail: format!(
+                "expected exactly one main session before measured turns, found {}",
+                sessions.len()
+            ),
+        }),
+    }
+}
+
+fn wait_for_session_state(
+    store: &SqliteSessionStore,
+    deadline: Instant,
+    context: &'static str,
+    ready: impl Fn(&[SessionListItem]) -> bool,
+) -> Result<(), PerfError> {
+    loop {
+        let sessions = store
+            .list_sessions(
+                usize::try_from(super::MEMORY_MAX_SUBAGENTS)
+                    .unwrap_or(8)
+                    .saturating_add(1),
+                0,
+            )
+            .map_err(|source| PerfError::operation(context, source))?;
+        if ready(&sessions) {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let observed = sessions
+                .iter()
+                .map(|item| (item.session_id.as_u64(), item.message_count))
+                .collect::<Vec<_>>();
+            return Err(PerfError::Workload {
+                context,
+                detail: format!("deadline expired with persisted session counts {observed:?}"),
+            });
+        }
+        thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
 }
 
 fn sample(
@@ -383,7 +473,7 @@ fn semantic_checksum(case_id: &str, turns: u32, subagents: u32) -> String {
             for turn in 1..=turns {
                 hash.feed(&long_prompt(turn));
                 hash.feed(&long_response(turn));
-                hash.feed("model_footer_redraw");
+                hash.feed("persisted_turn_message_count");
             }
             for checkpoint in long_checkpoints(turns) {
                 hash.feed(&format!("checkpoint:{checkpoint}"));
@@ -396,7 +486,7 @@ fn semantic_checksum(case_id: &str, turns: u32, subagents: u32) -> String {
                 hash.feed(&name);
                 hash.feed(&subagent_task(number));
                 hash.feed(&subagent_response(number));
-                hash.feed("completion_sentinel_rendered");
+                hash.feed("persisted_subagent_session");
             }
         }
         _ => {}
