@@ -15,6 +15,7 @@ use rustix::process::{Pid, Signal, kill_process_group};
 use crate::{AllocationWorkerObservation, PerfError};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+#[cfg(unix)]
 const TERMINATE_GRACE: Duration = Duration::from_millis(250);
 
 pub(super) fn run_worker(
