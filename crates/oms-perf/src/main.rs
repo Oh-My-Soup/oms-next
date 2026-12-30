@@ -11,10 +11,12 @@ use std::{
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use oms_perf::{
-    BenchmarkResult, ComparisonBudget, ComparisonReport, MAX_ITERATIONS, MAX_RESULT_BYTES,
-    MAX_WARMUP_ITERATIONS, MEMORY_MAX_ITERATIONS, MEMORY_MAX_SUBAGENTS, MEMORY_MAX_TIMEOUT_SECS,
-    MEMORY_MAX_TURNS, MEMORY_MAX_WARMUP_ITERATIONS, MemoryBenchmarkResult, MemoryConfig, PerfError,
-    RunConfig, StartupConfig, compare_results, run_memory_suite, run_startup_suite, run_suite,
+    ALLOCATION_MAX_ITERATIONS, ALLOCATION_MAX_TIMEOUT_SECS, AllocationBenchmarkResult,
+    AllocationConfig, BenchmarkResult, ComparisonBudget, ComparisonReport, MAX_ITERATIONS,
+    MAX_RESULT_BYTES, MAX_WARMUP_ITERATIONS, MEMORY_MAX_ITERATIONS, MEMORY_MAX_SUBAGENTS,
+    MEMORY_MAX_TIMEOUT_SECS, MEMORY_MAX_TURNS, MEMORY_MAX_WARMUP_ITERATIONS, MemoryBenchmarkResult,
+    MemoryConfig, PerfError, RunConfig, StartupConfig, compare_results, run_allocation_suite,
+    run_memory_suite, run_startup_suite, run_suite,
 };
 use serde::Serialize;
 
@@ -132,12 +134,41 @@ struct MemoryArgs {
     format: OutputFormat,
 }
 
+#[derive(Debug, Args)]
+struct AllocationArgs {
+    /// Dedicated `oms-perf-alloc-worker` executable instrumented with `stats_alloc`.
+    #[arg(long, value_name = "PATH")]
+    worker: PathBuf,
+
+    #[arg(
+        long,
+        default_value_t = 1,
+        value_parser = clap::value_parser!(u32).range(1..=i64::from(ALLOCATION_MAX_ITERATIONS))
+    )]
+    iterations: u32,
+
+    #[arg(long)]
+    case: Option<String>,
+
+    #[arg(
+        long,
+        default_value_t = 30,
+        value_parser = clap::value_parser!(u64).range(1..=ALLOCATION_MAX_TIMEOUT_SECS)
+    )]
+    timeout_secs: u64,
+
+    #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
+    format: OutputFormat,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Measure actual release-binary startup milestones without external network access.
     Startup(StartupArgs),
     /// Measure real optimized oms-next process-tree resident memory on Linux.
     Memory(MemoryArgs),
+    /// Measure Rust global-allocator requests in one fresh instrumented worker per operation.
+    Allocations(AllocationArgs),
     Compare {
         baseline: PathBuf,
         candidate: PathBuf,
@@ -209,6 +240,15 @@ fn execute(cli: Cli) -> Result<(), PerfError> {
                 timeout: Duration::from_secs(args.timeout_secs),
             })?;
             emit_memory_result(&result, args.format)
+        }
+        Some(Command::Allocations(args)) => {
+            let result = run_allocation_suite(&AllocationConfig {
+                worker: args.worker,
+                measured_iterations: args.iterations,
+                timeout: Duration::from_secs(args.timeout_secs),
+                case: args.case,
+            })?;
+            emit_allocation_result(&result, args.format)
         }
         None => {
             let result = run_suite(&RunConfig {
@@ -326,6 +366,41 @@ fn emit_memory_result(
                     )
                     .map_err(|source| PerfError::WriteOutput { source })?;
                 }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn emit_allocation_result(
+    result: &AllocationBenchmarkResult,
+    format: OutputFormat,
+) -> Result<(), PerfError> {
+    match format {
+        OutputFormat::Json => emit_json(result),
+        OutputFormat::Human => {
+            let mut stdout = io::stdout().lock();
+            writeln!(
+                stdout,
+                "{} v{} ({})",
+                result.suite.id, result.suite.version, result.schema_version
+            )
+            .map_err(|source| PerfError::WriteOutput { source })?;
+            writeln!(
+                stdout,
+                "{}; native allocations included: {}",
+                result.measurement.scope, result.measurement.includes_native_allocations
+            )
+            .map_err(|source| PerfError::WriteOutput { source })?;
+            for case in &result.cases {
+                writeln!(
+                    stdout,
+                    "{}  n={}  checksum={}",
+                    case.id,
+                    case.samples.len(),
+                    case.semantic_checksum
+                )
+                .map_err(|source| PerfError::WriteOutput { source })?;
             }
             Ok(())
         }
@@ -515,6 +590,43 @@ mod tests {
                     "memory",
                     "--oms-binary",
                     "/tmp/oms-next",
+                    flag,
+                    &value.to_string(),
+                ])
+                .is_err(),
+                "{flag} accepted {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn allocation_cli_requires_worker_and_enforces_every_bound() {
+        let accepted = Cli::try_parse_from([
+            "oms-perf",
+            "allocations",
+            "--worker",
+            "/tmp/oms-perf-alloc-worker",
+            "--iterations",
+            &ALLOCATION_MAX_ITERATIONS.to_string(),
+            "--timeout-secs",
+            &ALLOCATION_MAX_TIMEOUT_SECS.to_string(),
+            "--format",
+            "json",
+        ]);
+        assert!(accepted.is_ok());
+        assert!(Cli::try_parse_from(["oms-perf", "allocations"]).is_err());
+        for (flag, value) in [
+            ("--iterations", 0),
+            ("--iterations", u64::from(ALLOCATION_MAX_ITERATIONS) + 1),
+            ("--timeout-secs", 0),
+            ("--timeout-secs", ALLOCATION_MAX_TIMEOUT_SECS + 1),
+        ] {
+            assert!(
+                Cli::try_parse_from([
+                    "oms-perf",
+                    "allocations",
+                    "--worker",
+                    "/tmp/oms-perf-alloc-worker",
                     flag,
                     &value.to_string(),
                 ])

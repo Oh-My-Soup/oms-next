@@ -5,19 +5,33 @@ edition = "2021"
 rust-version = "1.100.1"
 license = "MIT"
 description = "Deterministic performance harness for OMS hot paths"
+autobins = false
+
+[[bin]]
+name = "oms-perf"
+path = "src/main.rs"
+
+[[bin]]
+name = "oms-perf-alloc-worker"
+path = "src/bin/oms_perf_alloc_worker.rs"
 
 [dependencies]
 oms-contracts = { path = "../../../oms-contracts/crates/oms-contracts" }
+oms-memory-local = { path = "../../../oms-engine/crates/oms-memory-local" }
 oms-redaction-kernel = { path = "../../../oms-engine/crates/oms-redaction-kernel" }
 oms-sdk = { path = "../../../oms-contracts/crates/oms-sdk" }
+oms-runtime = { path = "../../../oms-engine/crates/oms-runtime" }
+oms-security-runtime = { path = "../../../oms-engine/crates/oms-security-runtime" }
 oms-storage-sqlite = { path = "../../../oms-engine/crates/oms-storage-sqlite" }
 
+async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["rt"] }
+stats_alloc = "=0.1.10"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["event", "process", "pty", "termios"] }
