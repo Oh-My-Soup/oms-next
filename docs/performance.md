@@ -67,6 +67,26 @@ compatibility; exact source revision and revision-lock identity are build metada
 identity is recorded by CI. Startup timing remains informational: no numeric regression threshold
 or budget is enforced.
 
+The Linux memory suite uses the same optimized binary and private fixture model, with the `mesh` feature enabled for the resident-subagent case:
+
+```bash
+cargo build --release --features preset-openai,mesh --bin oms-next
+cargo build --release -p oms-perf
+target/release/oms-perf memory \
+  --oms-binary target/release/oms-next \
+  --format json --warmup 1 --iterations 3 \
+  --turns 32 --subagents 4 --timeout-secs 120 \
+  > memory-perf-result.json
+```
+
+`oms-perf-memory/v1` is separate from the timing contract. It records raw RSS and process-count samples for an idle offline TUI, a fully created active runtime before its first provider request, one long-lived session at turn checkpoints, and completed resident local subagents. Long-session checkpoints are zero, powers of two, and the requested final turn; subagent checkpoints include zero and every completed resident agent.
+
+Every checkpoint sums `Rss` from `/proc/<pid>/smaps_rollup` across a stable, identity-verified descendant tree of at most 64 processes. The collector rechecks process identities and membership around each sample and retries an unstable snapshot at most three times. Shared mappings can therefore be counted once per process; the result retains `process_count` and states that aggregation explicitly. Non-Linux systems return an unsupported error and emit no zero-valued result.
+
+The provider is loopback-only and validates the deterministic request sequence. The idle and initial active PTY gates require their rendered startup milestones. Each long-session checkpoint requires its unique response sentinel followed by a newly rendered model footer; each subagent checkpoint requires the unique completion sentinel shown only in the finished-agent notification. One absolute deadline covers each process iteration, and every exit path reaps the process group and joins its bounded provider and reader threads.
+
+RSS curves are not allocation counts, leak rates, or per-component attribution. In particular, a resident-subagent curve must not be reduced to a scalar “bytes per subagent.” Exact allocation work requires a separate instrumented worker and must distinguish Rust global-allocator requests from native allocations such as bundled SQLite.
+
 Comparison uses two result files and explicit relative or absolute budgets. It reports regressions, improvements, unchanged metrics, missing metrics, and incompatible workloads separately.
 
 The CLI accepts at most 10,000 measured iterations and 10,000 warmup iterations. Comparison inputs are capped at 1 MiB and rejected before unbounded deserialization. Library callers receive typed `PerfError` variants for invalid limits, oversized or malformed result files, incompatible schemas, checksum changes, and non-finite comparison arithmetic.
