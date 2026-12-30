@@ -24,7 +24,7 @@ use super::{
 };
 use crate::{PerfError, SuiteIdentity, startup::fixture::StartupFixture};
 
-const ACTIVE_MARKER: &str = "openai/gpt-4o-mini";
+const ACTIVE_MARKER: &str = "openai/gpt-4o-";
 const IDLE_MARKER: &str = "offline";
 
 pub(super) fn run(config: &MemoryConfig) -> Result<MemoryBenchmarkResult, PerfError> {
@@ -150,7 +150,7 @@ fn case_parameters(config: &MemoryConfig, case_id: &str) -> BTreeMap<String, ser
             serde_json::json!("fresh private state per iteration"),
         ),
         (
-            "composer_border_required".to_owned(),
+            "post_milestone_render_required".to_owned(),
             serde_json::json!(true),
         ),
     ]);
@@ -174,8 +174,8 @@ fn case_parameters(config: &MemoryConfig, case_id: &str) -> BTreeMap<String, ser
                 serde_json::json!(long_checkpoints(config.turns)),
             );
             parameters.insert(
-                "post_response_composer_redraw".to_owned(),
-                serde_json::json!(true),
+                "post_response_model_footer".to_owned(),
+                serde_json::json!(ACTIVE_MARKER),
             );
         }
         CASE_SUBAGENTS_RSS_CURVE => {
@@ -185,7 +185,7 @@ fn case_parameters(config: &MemoryConfig, case_id: &str) -> BTreeMap<String, ser
             );
             parameters.insert("mesh_required".to_owned(), serde_json::json!(true));
             parameters.insert(
-                "post_finish_composer_redraw".to_owned(),
+                "post_finish_completion_sentinel".to_owned(),
                 serde_json::json!(true),
             );
         }
@@ -256,11 +256,11 @@ fn long_iteration(
         let prompt = long_prompt(turn);
         let mark = session.send_line(&prompt)?;
         let response_marker = long_response_marker(turn);
-        session.wait_for_redraw(
+        session.wait_for_markers(
             mark,
-            &[response_marker.as_bytes()],
+            &[response_marker.as_bytes(), ACTIVE_MARKER.as_bytes()],
             deadline,
-            "wait for long-session response",
+            "wait for long-session response and model footer",
         )?;
         if checkpoints.contains(&turn) {
             samples.push(sample(&collector, "turn", turn)?);
@@ -295,12 +295,11 @@ fn subagent_iteration(
         let command = format!("/swarm add {name} {task}");
         let mark = session.send_line(&command)?;
         let response = subagent_response(number);
-        let finished = format!("{name} has finished:");
-        session.wait_for_redraw(
+        session.wait_for_markers(
             mark,
-            &[finished.as_bytes(), response.as_bytes()],
+            &[response.as_bytes()],
             deadline,
-            "wait for resident subagent finish",
+            "wait for resident subagent completion sentinel",
         )?;
         samples.push(sample(&collector, "resident_agents", number)?);
     }
@@ -350,7 +349,7 @@ fn long_response_marker(turn: u32) -> String {
 }
 
 fn long_response(turn: u32) -> String {
-    format!("PERF-LONG-{turn:04}-DONE fixed deterministic reply")
+    format!("{} fixed deterministic reply", long_response_marker(turn))
 }
 
 fn subagent_name(number: u32) -> String {
@@ -384,7 +383,7 @@ fn semantic_checksum(case_id: &str, turns: u32, subagents: u32) -> String {
             for turn in 1..=turns {
                 hash.feed(&long_prompt(turn));
                 hash.feed(&long_response(turn));
-                hash.feed("composer_redraw");
+                hash.feed("model_footer_redraw");
             }
             for checkpoint in long_checkpoints(turns) {
                 hash.feed(&format!("checkpoint:{checkpoint}"));
@@ -395,10 +394,9 @@ fn semantic_checksum(case_id: &str, turns: u32, subagents: u32) -> String {
             for number in 1..=subagents {
                 let name = subagent_name(number);
                 hash.feed(&name);
-                hash.feed(&format!("{name} has finished:"));
                 hash.feed(&subagent_task(number));
                 hash.feed(&subagent_response(number));
-                hash.feed("finished_and_composer_redraw");
+                hash.feed("completion_sentinel_rendered");
             }
         }
         _ => {}

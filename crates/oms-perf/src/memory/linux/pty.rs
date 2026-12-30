@@ -108,6 +108,17 @@ impl TerminalCapture {
         self.has_markers_then_redraw(after, &[marker])
     }
 
+    fn has_markers(&self, after: u64, markers: &[&[u8]]) -> bool {
+        let mut cursor = self.relative_start(after);
+        for marker in markers {
+            let Some(marker_at) = self.find_visible(marker, cursor) else {
+                return false;
+            };
+            cursor = marker_at.saturating_add(marker.len());
+        }
+        true
+    }
+
     fn relative_start(&self, offset: u64) -> usize {
         usize::try_from(offset.saturating_sub(self.first_offset))
             .unwrap_or(usize::MAX)
@@ -336,7 +347,7 @@ impl TuiSession {
         }
     }
 
-    pub(super) fn wait_for_redraw(
+    pub(super) fn wait_for_markers(
         &mut self,
         after: u64,
         markers: &[&[u8]],
@@ -349,7 +360,7 @@ impl TuiSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
-            if capture.has_markers_then_redraw(after, markers) {
+            if capture.has_markers(after, markers) {
                 return Ok(());
             }
             if capture.ended {
@@ -372,7 +383,7 @@ impl TuiSession {
                 return Err(PerfError::Workload {
                     context,
                     detail: format!(
-                        "deadline expired before markers {markers:?} and subsequent composer redraw; bounded terminal output={diagnostic:?}"
+                        "deadline expired before ordered markers {markers:?}; bounded terminal output={diagnostic:?}"
                     ),
                 });
             }
@@ -453,6 +464,15 @@ mod tests {
         assert!(!capture.has_marker_then_redraw(mark, b"DONE"));
         capture.feed("╰─".as_bytes());
         assert!(capture.has_marker_then_redraw(mark, b"DONE"));
+    }
+
+    #[test]
+    fn ordered_markers_require_the_rendered_footer_after_the_response() {
+        let mut capture = TerminalCapture::new();
+        capture.feed(b"DONE");
+        assert!(!capture.has_markers(0, &[b"DONE", b"openai/gpt-4o-mini"]));
+        capture.feed(b" openai/gpt-4o-mini");
+        assert!(capture.has_markers(0, &[b"DONE", b"openai/gpt-4o-mini"]));
     }
 
     #[test]
