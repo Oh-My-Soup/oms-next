@@ -96,7 +96,7 @@ fn serve(
             if Instant::now() >= deadline {
                 return Err("active-session provider reached the case deadline".to_owned());
             }
-            if let Some(mut stream) = accept(&listener, deadline, stop)? {
+            if let Some(mut stream) = accept(listener, deadline, stop)? {
                 let request = read_request(&mut stream, deadline)?;
                 return Err(format!(
                     "provider request arrived before the active-session memory sample: {}",
@@ -108,7 +108,7 @@ fn serve(
     }
 
     for (index, expectation) in expected.iter().enumerate() {
-        let mut stream = accept(&listener, deadline, stop)?.ok_or_else(|| {
+        let mut stream = accept(listener, deadline, stop)?.ok_or_else(|| {
             format!(
                 "provider stopped before request {} of {}",
                 index + 1,

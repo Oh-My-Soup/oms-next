@@ -24,7 +24,7 @@ use super::{
 };
 use crate::{PerfError, SuiteIdentity, startup::fixture::StartupFixture};
 
-const ACTIVE_MARKER: &str = "Ready (normal)";
+const ACTIVE_MARKER: &str = "openai/gpt-4o-mini";
 const IDLE_MARKER: &str = "offline";
 
 pub(super) fn run(config: &MemoryConfig) -> Result<MemoryBenchmarkResult, PerfError> {
@@ -255,10 +255,10 @@ fn long_iteration(
     for turn in 1..=turns {
         let prompt = long_prompt(turn);
         let mark = session.send_line(&prompt)?;
-        let response = long_response(turn);
+        let response_marker = long_response_marker(turn);
         session.wait_for_redraw(
             mark,
-            &[response.as_bytes()],
+            &[response_marker.as_bytes()],
             deadline,
             "wait for long-session response",
         )?;
@@ -343,6 +343,10 @@ fn long_checkpoints(turns: u32) -> Vec<u32> {
 
 fn long_prompt(turn: u32) -> String {
     format!("PERF-LONG-{turn:04}-PROMPT fixed deterministic payload 0123456789abcdef")
+}
+
+fn long_response_marker(turn: u32) -> String {
+    format!("PERF-LONG-{turn:04}-DONE")
 }
 
 fn long_response(turn: u32) -> String {
