@@ -140,6 +140,41 @@ jobs:
               | .iterations[0].checkpoints | map(.coordinate.value)) == [0, 1]
           ' memory-perf-result.json >/dev/null
 
+      - name: Run instrumented allocator-request smoke benchmark
+        env:
+          OMS_GIT_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          export OMS_REVISION_LOCK_SHA256
+          OMS_REVISION_LOCK_SHA256="$(sha256sum oms-revisions.lock | awk '{print $1}')"
+          target/release/oms-perf allocations \
+            --worker target/release/oms-perf-alloc-worker \
+            --format json --iterations 1 --timeout-secs 60 \
+            > allocation-perf-result.json
+          jq -e --arg lock "$OMS_REVISION_LOCK_SHA256" '
+            .schema_version == "oms-perf-allocation/v1" and
+            .suite.id == "oms-rust-allocator-requests" and
+            .build.revision_lock_sha256 == $lock and
+            .measurement.support == "supported" and
+            .measurement.includes_native_allocations == false and
+            .parameters.fresh_worker_per_operation == true and
+            (.cases | map(.id) | sort) == ([
+              "alloc.prompt.plan_for_session.v1",
+              "alloc.runtime.one_static_tool_turn.v1",
+              "alloc.runtime.streamed_turn.v1",
+              "alloc.storage.load_transcript.v1"
+            ] | sort) and
+            all(.cases[];
+              (.semantic_checksum | length == 64) and
+              (.semantic_bytes | length > 0) and
+              (.samples | length == 1) and
+              all(.samples[];
+                .allocation_calls > 0 and
+                .allocated_bytes > 0 and
+                (.net_reallocated_bytes | type == "number")
+              )
+            )
+          ' allocation-perf-result.json >/dev/null
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: oms-perf-${{ runner.os }}-${{ runner.arch }}
@@ -147,5 +182,6 @@ jobs:
             oms-next/perf-result.json
             oms-next/startup-perf-result.json
             oms-next/memory-perf-result.json
+            oms-next/allocation-perf-result.json
             oms-next/oms-revisions.lock
           if-no-files-found: error
