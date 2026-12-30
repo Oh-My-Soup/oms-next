@@ -37,6 +37,7 @@ impl ProcessTree {
         })
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn pid(&self) -> Result<u32, PerfError> {
         self.child
             .as_ref()
